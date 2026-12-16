@@ -246,6 +246,90 @@ describe('search', () => {
     }
   });
 
+  test('IDX-3 内层建出或重建全文索引后回滚，外层之后的写入与提交照常，业务表的行保留', () => {
+    const connection = open();
+    connection.exec('CREATE TABLE notes (v TEXT NOT NULL)');
+    const note = (v: string) => connection.prepare('INSERT INTO notes (v) VALUES (?)').run(v);
+    const texts = openTextIndexes(connection, { name: 'kb' });
+    const text = (version: string) => texts.use({ fields: ['body'], tokenizerVersion: version });
+    const put = (version: string, id: string) =>
+      text(version).put({ id, revision: 'r1', terms: { body: ['x'] } });
+    const vector = openVectorIndexes(connection, { name: 'kb' }).use(vectorIdentity);
+    const rolledBack = (work: () => void) =>
+      expect(() =>
+        connection.atomic(() => {
+          work();
+          throw new Error('inner');
+        })
+      ).toThrow('inner');
+    const found = (version: string) => {
+      text(version).markReady();
+      return ids(text(version).search({ terms: ['x'], limit: 10 }));
+    };
+
+    // 新身份的第一次 put 在内层回滚：外层继续写业务表、全文、向量与嵌套的 atomic，然后提交。
+    connection.atomic(() => {
+      note('first-put');
+      rolledBack(() => put('new', 'inner'));
+      note('first-put-after');
+      put('new', 'outer');
+      vector.put({ id: 'outer', revision: 'r1', vector: unit(0) });
+      connection.atomic(() => note('first-put-nested'));
+    });
+    // 外层在内层回滚后直接提交；三层时中间层回滚（最内层的 put 已释放）。
+    connection.atomic(() => {
+      note('direct');
+      rolledBack(() => put('direct', 'inner'));
+    });
+    connection.atomic(() => {
+      rolledBack(() => connection.atomic(() => put('three', 'inner')));
+      note('three');
+    });
+
+    // 已提交的身份在内层先 drop 再 put，回滚后外层继续写入并提交；以及外层直接提交。
+    put('committed', 'kept');
+    connection.atomic(() => {
+      rolledBack(() => {
+        texts.drop(text('committed').id);
+        put('committed', 'inner');
+      });
+      note('rebuilt');
+      put('committed', 'outer');
+    });
+    connection.atomic(() => {
+      note('rebuilt-direct');
+      rolledBack(() => {
+        texts.drop(text('committed').id);
+        put('committed', 'inner');
+      });
+    });
+
+    expect(
+      connection
+        .prepare<{ v: string }>('SELECT v FROM notes ORDER BY rowid')
+        .all()
+        .map((row) => row.v)
+    ).toEqual([
+      'first-put',
+      'first-put-after',
+      'first-put-nested',
+      'direct',
+      'three',
+      'rebuilt',
+      'rebuilt-direct',
+    ]);
+    expect(found('new')).toEqual(['outer']);
+    expect(texts.list().map((info) => info.identity.tokenizerVersion)).toEqual(
+      expect.arrayContaining(['new', 'committed'])
+    );
+    expect(found('direct')).toEqual([]);
+    expect(found('three')).toEqual([]);
+    expect(found('committed')).toEqual(['kept', 'outer']);
+    vector.markReady();
+    expect(ids(vector.search({ vector: unit(0), limit: 10 }))).toEqual(['outer']);
+    expect(connection.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+  });
+
   test('IDX-3 顶层的 put、remove、markReady、drop 各经过一次 atomic，上报一条 sqlite.atomic 事实', () => {
     const facts: string[] = [];
     const connection = open({ onFact: (fact) => facts.push(`${fact.op}:${fact.outcome}`) });

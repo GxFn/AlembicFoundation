@@ -615,7 +615,7 @@ function openVectorIndexes(connection: SqliteConnection,
 
 - `IDX-1` 身份相同得到同一个索引，身份不同则内容互不可见。`use()` 不写库，第一次 `put` 或 `markReady` 时才建表和登记。
 - `IDX-2` 没有 `markReady` 的索引，`search` 返回 `not-ready`。只读连接上索引尚不存在时也是如此；其他连接建好并标记后，同一个对象的下一次搜索即可使用。
-- `IDX-3` `put` 整体替换同一 `id` 的旧内容。`put`、`remove`、`markReady`、`drop` 都经过 `atomic()`，随调用方的外层事务一起提交或回滚。
+- `IDX-3` `put` 整体替换同一 `id` 的旧内容。`put`、`remove`、`markReady`、`drop` 都经过 `atomic()`，随调用方的外层事务一起提交或回滚。内层回滚只撤销内层，外层之后的写入与提交照常，包括内层中第一次 `put` 建出索引、先 `drop` 再 `put` 重建索引的情形。
 - `IDX-4` `among` 在排序截断之前生效。满足条件的命中不少于 `limit` 时，恰好返回 `limit` 条。
 - `IDX-5` `score` 越大越好，只在同一次查询内可比较，同分按 `id` 的码点次序升序，与 JavaScript 默认比较在辅助平面字符上不同。`exhausted` 为真表示满足条件的命中已全部返回。
 - `IDX-6` 搜索反映调用时本连接可见的内容，包括当前事务中尚未提交的写入。事务回滚后，再次搜索不会看到已撤销的内容。

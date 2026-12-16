@@ -236,3 +236,4 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | search | `verify` 的次序；未登记的索引上 `remove` 与 `verify` | `missing`、`stale` 按 `expected` 的次序，`orphan` 按 `id` 升序；未登记时 `remove` 不做任何事，`verify` 报全部缺失 |
 | 2026-12-15 | search | `drop` 收到未登记的 id | 不做任何事，也不拼进 SQL |
 | 2026-12-15 | search | 测试缺口：顶层写入不经过 `atomic()`、向量单独 `remove` 不递增 `version`、未登记时 `remove` 不检查、登记表不用 `AUTOINCREMENT`、空词元先于就绪检查、权重 0 当作 1、`orphan` 倒序都发现不了（评审与挑错的变异） | 补测试（`IDX-1`、`IDX-2`、`IDX-3`、`IDX-6`、`IDX-7`、`IDX-8`、`FTS-3`），每条先把实现改坏确认能发现。`IDX-7` 写明 `missing`、`stale` 按 `expected` 的次序，`orphan` 按 `id` 升序 |
+| 2026-12-15 | search | 新身份的第一次 `put` 在内层 `atomic()` 回滚，或对已提交的身份在内层先 `drop` 再 `put` 后回滚：同一外层事务之后的 `SAVEPOINT` 与 `COMMIT` 都失败，业务写入全部丢失（评审 p4、挑错 sqlite-vtab-drop-recreate，只用 `node:sqlite` 即可复现，FTS4 同样如此） | 建表后先开关一次空保存点再写入，注释写明 `IDX-3` 与复现。`IDX-3` 补写内层回滚后外层照常写入与提交，测试覆盖两种情形、外层直接提交与三层中间层回滚，断言业务表的行保留 |

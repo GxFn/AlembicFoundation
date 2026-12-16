@@ -170,6 +170,10 @@ function catalog<I>(
   const ensure = (id: string, identity: string, create: string) => {
     if (!state(id)) {
       connection.exec(`CREATE TABLE IF NOT EXISTS ${registry} ${REGISTRY}; ${create}`);
+      // IDX-3：FTS5 表在保存点内建出并写入后回滚到该保存点，同一事务之后的 SAVEPOINT 与 COMMIT
+      // 都会失败（SQLite 3.54.1，只用 node:sqlite 即可复现：BEGIN; SAVEPOINT s; 建表; 写入;
+      // ROLLBACK TO s; RELEASE s; SAVEPOINT s 得到 SQL logic error）。建表后先开关一次空保存点就不会。
+      connection.atomic(() => undefined);
       connection.prepare(`INSERT INTO ${registry} (id, identity) VALUES (?, ?)`).run(id, identity);
     }
   };
