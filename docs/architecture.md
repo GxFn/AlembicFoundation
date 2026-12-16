@@ -361,7 +361,7 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用。
 - `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
 - `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
-- `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。
+- `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。在 `exec()` 自行开启的事务中调用最外层 `atomic()` 抛 `TypeError`：`atomic()` 是唯一的事务入口。
 - `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。
 - `SQL-7` 回调抛错时回滚，并原样抛出该错误。
 - `SQL-8` `atomic()` 取写锁、`openSqlite()` 切换日志模式时，等待超过 `busyTimeoutMs` 得到 `BUSY`，没有写入任何内容；打开时得到 `BUSY` 的连接已关闭。

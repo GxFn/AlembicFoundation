@@ -127,20 +127,26 @@ export function openSqlite(options: {
       // OBS-3：观测失败不能影响操作结果。
     }
   };
+  let depth = 0; // 正在执行的 atomic() 回调层数：大于 0 时的 atomic() 是嵌套调用（SQL-5）
   // SQL-6：异步回调的后半段会落在事务之外，只能拒绝。
   const call = <T>(work: () => T): T => {
-    const result = work();
-    if (typeof (result as { then?: unknown } | null)?.then === 'function') {
-      throw new TypeError('atomic work must be synchronous');
+    depth++;
+    try {
+      const result = work();
+      if (typeof (result as { then?: unknown } | null)?.then === 'function') {
+        throw new TypeError('atomic work must be synchronous');
+      }
+      return result;
+    } finally {
+      depth--;
     }
-    return result;
   };
   // SQL-9：回调自行结束了事务，无法确认它提交了什么。
   const unknown = (cause?: unknown) =>
     new Fault('OUTCOME_UNKNOWN', 'sqlite transaction outcome unknown', { cause });
 
   function nested<T>(work: () => T): T {
-    db.exec(`SAVEPOINT ${SAVEPOINT}`);
+    use().exec(`SAVEPOINT ${SAVEPOINT}`);
     try {
       const result = call(work);
       if (!use().isTransaction) {
@@ -158,11 +164,16 @@ export function openSqlite(options: {
   }
 
   function atomic<T>(work: () => T): T {
+    if (depth > 0) {
+      return nested(work);
+    }
     if (closed) {
       report('CLOSED', false, 0, 0);
     }
     if (use().isTransaction) {
-      return nested(work);
+      // SQL-5：atomic() 是唯一的事务入口，不接管 exec() 开启的事务。
+      report('FAILED', false, 0, 0);
+      throw new TypeError('sqlite atomic() inside a transaction started by exec()');
     }
     const submitted = performance.now();
     try {

@@ -142,7 +142,7 @@
     "sqlite": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/sqlite",
-      "maxLines": 256,
+      "maxLines": 266,
       "imports": ["node:sqlite", "node:fs/promises", "node:url", "@alembic/foundation/fault"],
       "faults": ["BUSY", "CLOSED", "OUTCOME_UNKNOWN"],
       "contracts": {
@@ -150,7 +150,7 @@
         "SQL-2": "打开后外键、锁等待和日志模式已生效，打开途中失败先关闭连接再抛错，:memory: 的日志模式固定为 memory",
         "SQL-3": "run 的 lastInsertRowid 总是 bigint、changes 总是 number，写入生效后不因行号过大抛错",
         "SQL-4": "读取默认 number 且超出安全整数抛错，bigints 返回 bigint，arrays 按列顺序返回数组",
-        "SQL-5": "最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部",
+        "SQL-5": "最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部，exec 开启的事务中调用最外层 atomic 抛 TypeError",
         "SQL-6": "回调返回 Promise 时回滚并抛 TypeError",
         "SQL-7": "回调抛错时回滚并原样抛出该错误",
         "SQL-8": "atomic 取写锁、openSqlite 切换日志模式等待超过 busyTimeoutMs 得到 BUSY，没有写入，打开时得到 BUSY 的连接已关闭",

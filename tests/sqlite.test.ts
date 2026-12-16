@@ -179,6 +179,24 @@ describe('sqlite', () => {
     ]);
   });
 
+  test('SQL-5 在 exec 开启的事务中调用最外层 atomic 抛 TypeError，不接管该事务 OBS-1', () => {
+    const facts: Fact[] = [];
+    const connection = table(open({ onFact: (f) => facts.push(f) }));
+    connection.exec('BEGIN');
+    insert(connection, 'manual');
+    let ran = false;
+    expect(() =>
+      connection.atomic(() => {
+        ran = true;
+      })
+    ).toThrow(TypeError);
+    expect(ran).toBe(false);
+    expect(connection.inTransaction).toBe(true);
+    connection.exec('ROLLBACK');
+    expect(values(connection)).toEqual([]);
+    expect(facts.map((f) => [f.outcome, f.dispatched])).toEqual([['FAILED', false]]);
+  });
+
   test('SQL-6 回调返回 Promise 时回滚并抛 TypeError，内外层都如此', () => {
     const connection = table(open());
     expect(() =>
