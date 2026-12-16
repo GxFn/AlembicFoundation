@@ -357,7 +357,7 @@ function openSqlite(options: {
 function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误码
 ```
 
-- `SQL-1` 只读打开时，文件不存在则失败且不创建任何文件，连接不会改动数据库文件（临时表不属于数据库文件）。可写打开且 `create` 为假时，文件不存在同样失败且不创建，判断与打开之间没有时间差。`readOnly` 表示打开时请求的模式。
+- `SQL-1` 只读打开时，文件不存在则失败且不创建任何文件，连接不会改动数据库文件（临时表不属于数据库文件）。可写打开且 `create` 为假时，文件不存在同样失败且不创建，判断与打开之间没有时间差。`readOnly` 表示打开时请求的模式。`path` 永远按文件路径解释，`file:` 开头的路径也按普通文件名处理，`':memory:'` 保持原义；`backup()` 的目标路径同样按文件路径解释。
 - `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用。
 - `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
 - `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。

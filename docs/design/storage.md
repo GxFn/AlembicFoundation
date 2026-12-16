@@ -19,7 +19,7 @@
 
 ## 2 实现要点
 
-- 可写且不创建时，用 `file:` URI 的 `mode=rw` 打开（`SQL-1`），所以需要 `node:url`。
+- 路径一律用 `pathToFileURL` 转成 `file:` URL 再打开，按模式加 `mode=ro`、`rw` 或 `rwc`（`SQL-1`），所以需要 `node:url`。node:sqlite 把 `file:` 开头的字符串当作 URI：`file:x.db?mode=memory` 会打开内存库，`file:plain.db` 会建出 `plain.db`；转成 URL 后 `?`、`#`、`%` 都被编码，名字按字面使用。`mode=rw` 让“文件必须存在”与打开成为同一步。URL 在打开时解析一次，备份的只读连接沿用；备份的临时目标同样转成 URL。
 - 切换日志模式要把读锁升级为独占锁，SQLite 为避免死锁此时不调用忙等待，立即报忙：两个进程同时首次打开新库时约三成失败。`openSqlite()` 在 `busyTimeoutMs` 内每 5 ms 重试一次（同步等待用 `Atomics.wait`），超时先关闭连接再得到 `BUSY`（`SQL-8`）。已是目标模式时 SQLite 不取锁，第一次就成功。
 - `run()` 临时打开该语句的 `setReadBigInts`，执行后恢复，再把 `changes` 转回 number（`SQL-3`、决定 S6）。
 - 嵌套 `atomic()` 的保存点按层编号（`alembic_atomic1`、`alembic_atomic2`……）。回调释放了调用方在它之前开的保存点时，最内层的保存点随之释放：同名时 `RELEASE` 会落到外层的保存点而静默成功，按层编号则 `RELEASE` 失败，按 `SQL-9` 得到 `OUTCOME_UNKNOWN`。

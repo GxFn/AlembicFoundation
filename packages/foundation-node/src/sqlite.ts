@@ -57,12 +57,15 @@ export function openSqlite(options: {
     throw new RangeError('invalid sqlite busyTimeoutMs');
   }
   const readOnly = mode === 'read';
-  let location: string | URL = path;
-  if (!readOnly && !create && path !== ':memory:') {
-    // SQL-1：mode=rw 让“文件必须存在”与打开成为同一步，没有先查再开的时间差。
-    location = pathToFileURL(path);
-    location.search = 'mode=rw';
-  }
+  // SQL-1：path 永远按文件路径解释。node:sqlite 把 file: 开头的字符串当作 URI，所以一律转成 file: URL，
+  // 打开时解析一次，备份的只读连接沿用。mode=rw 让“文件必须存在”与打开成为同一步，没有时间差。
+  const file = pathToFileURL(path);
+  const at = (access: 'ro' | 'rw' | 'rwc') => {
+    const url = new URL(file);
+    url.search = `mode=${access}`;
+    return url;
+  };
+  const location = path === ':memory:' ? path : at(readOnly ? 'ro' : create ? 'rwc' : 'rw');
   const db = new DatabaseSync(location, {
     readOnly,
     timeout: busyTimeoutMs,
@@ -105,11 +108,11 @@ export function openSqlite(options: {
     await null;
     const temp = `${targetPath}.${Math.random().toString(36).slice(2)}.tmp`;
     try {
-      const source = new DatabaseSync(path, { readOnly: true, timeout: busyTimeoutMs });
+      const source = new DatabaseSync(at('ro'), { readOnly: true, timeout: busyTimeoutMs });
       try {
         // 先用语句取读锁：等待超时的错误码在这里保留，node 的 backup() 会把它报成 0。
         source.exec('BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1');
-        await backup(source, temp, { rate: ALL_PAGES });
+        await backup(source, pathToFileURL(temp), { rate: ALL_PAGES }); // 目标同样按文件路径（SQL-1）
       } finally {
         source.close();
       }

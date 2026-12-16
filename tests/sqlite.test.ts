@@ -101,6 +101,36 @@ describe('sqlite', () => {
     expect(files()).toEqual(before);
   });
 
+  test('SQL-1 path 永远按文件路径解释：file: 开头的相对路径在当前目录建出同名文件，备份目标同样', async () => {
+    // node:sqlite 把 file: 开头的字符串当作 URI：这个名字原本会打开一个内存库，不建任何文件。
+    const name = 'file:x.db?mode=memory';
+    const target = 'file:copy.db?mode=memory';
+    const previous = process.cwd();
+    process.chdir(dir);
+    try {
+      const created = table(open({ path: name }));
+      insert(created, 'kept');
+      await created.close();
+      expect(readdirSync(dir)).toEqual([name]);
+      // 只读打开与“必须已存在”的可写打开读到的是同一个文件。
+      for (const mode of ['read', 'write'] as const) {
+        const again = openSqlite({ path: name, mode, busyTimeoutMs: 0 });
+        expect(again.path).toBe(name);
+        expect(values(again)).toEqual(['kept']);
+        await again.backup(target);
+        await again.close();
+      }
+      expect(readdirSync(dir).sort()).toEqual([target, name].sort());
+      const copy = openSqlite({ path: target, mode: 'read', busyTimeoutMs: 0 });
+      expect(values(copy)).toEqual(['kept']);
+      await copy.close();
+      // 去掉 file: 前缀的同名文件没有被建出来。
+      expect(existsSync(join(dir, 'x.db'))).toBe(false);
+    } finally {
+      process.chdir(previous);
+    }
+  });
+
   test('SQL-2 打开后外键、锁等待和日志模式已生效，打开途中失败先关闭连接', async () => {
     const writer = table(open({ busyTimeoutMs: 1234 }));
     expect(pragma(writer, 'foreign_keys')).toBe(1);
