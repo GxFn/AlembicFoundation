@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isFault } from '@alembic/foundation/fault';
@@ -44,6 +52,11 @@ const values = (connection: SqliteConnection) =>
     .prepare<{ v: string }>('SELECT v FROM t ORDER BY id')
     .all()
     .map((r) => r.v);
+const insertPair = (connection: SqliteConnection) => {
+  const add = connection.prepare("INSERT INTO t(v) VALUES ('w')");
+  add.run();
+  add.run();
+};
 const pragma = (connection: SqliteConnection, name: string) =>
   Object.values(connection.prepare(`PRAGMA ${name}`).get()!)[0];
 
@@ -397,5 +410,142 @@ describe('sqlite', () => {
     const copy = open({ path: target, mode: 'read' });
     expect(pragma(copy, 'integrity_check')).toBe('ok');
     expect(values(copy)).toEqual(['kept']);
+  });
+
+  test('SQL-12 本连接的事务不影响备份：在 atomic 回调或未结束的事务中调用，副本只含已提交的内容', async () => {
+    for (const journalMode of ['wal', 'delete'] as const) {
+      const copy = (name: string) => join(dir, `${journalMode}-${name}.sqlite`);
+      const connection = table(open({ path: copy('source'), journalMode }));
+      insert(connection, 'base');
+      let pending: Promise<void> | undefined;
+      expect(() =>
+        connection.atomic(() => {
+          insert(connection, 'undone');
+          pending = connection.backup(copy('undone'));
+          throw new Error('undo');
+        })
+      ).toThrow('undo');
+      await pending;
+      connection.atomic(() => {
+        insert(connection, 'kept');
+        pending = connection.backup(copy('kept'));
+      });
+      await pending;
+      connection.exec('BEGIN IMMEDIATE');
+      insert(connection, 'open');
+      await connection.backup(copy('open'));
+      connection.exec('ROLLBACK');
+      const read = (name: string) => {
+        const result = open({ path: copy(name), mode: 'read' });
+        expect(pragma(result, 'integrity_check')).toBe('ok');
+        return values(result);
+      };
+      expect(read('undone')).toEqual(['base']);
+      expect([['base'], ['base', 'kept']]).toContainEqual(read('kept'));
+      expect(read('open')).toEqual(['base', 'kept']);
+    }
+  });
+
+  test('SQL-12 备份在途时本连接与其他连接继续写入，备份照常完成，副本只含完整的事务', async () => {
+    const connection = open();
+    connection.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, b BLOB)');
+    connection.atomic(() => {
+      const add = connection.prepare("INSERT INTO t(v, b) VALUES ('base', randomblob(4000))");
+      for (let i = 0; i < 2000; i++) {
+        add.run();
+      }
+    });
+    const other = open();
+    const target = join(dir, 'copy.sqlite');
+    let settled = false;
+    const done = connection.backup(target).finally(() => {
+      settled = true;
+    });
+    let writes = 0;
+    while (!settled) {
+      for (const writer of [connection, other]) {
+        writer.atomic(() => {
+          insertPair(writer);
+        });
+        writes += 2;
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await done;
+    const copy = open({ path: target, mode: 'read' });
+    expect(pragma(copy, 'integrity_check')).toBe('ok');
+    const count = (v: string) =>
+      copy.prepare<{ n: number }>('SELECT count(*) AS n FROM t WHERE v = ?').get(v)!.n;
+    expect(count('base')).toBe(2000);
+    // 每个事务写两行：副本里只有完整的事务。
+    expect(count('w') % 2).toBe(0);
+    expect(count('w')).toBeLessThanOrEqual(writes);
+  });
+
+  test('SQL-12 等待读锁超过 busyTimeoutMs 得到 BUSY，目标保持原状且不留临时文件，成功时替换目标', async () => {
+    const connection = table(open({ journalMode: 'delete', busyTimeoutMs: 100 }));
+    insert(connection, 'x');
+    const target = join(dir, 'copy.sqlite');
+    writeFileSync(target, 'previous');
+    const holder = open({ journalMode: 'delete' });
+    holder.exec('BEGIN EXCLUSIVE');
+    const before = readdirSync(dir).sort();
+    const started = performance.now();
+    const error = await connection.backup(target).then(
+      () => undefined,
+      (e: unknown) => e
+    );
+    expect(isFault(error, 'BUSY')).toBe(true);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(100);
+    expect(readFileSync(target, 'utf8')).toBe('previous');
+    expect(readdirSync(dir).sort()).toEqual(before);
+    holder.exec('ROLLBACK');
+    await connection.backup(target);
+    expect(readdirSync(dir).sort()).toEqual(before);
+    expect(values(open({ path: target, mode: 'read' }))).toEqual(['x']);
+    // 复制完成后改名失败（目标是非空目录）：删除已写出的临时文件，目标保持原状。
+    const folder = join(dir, 'folder');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'keep'), 'kept');
+    const listing = readdirSync(dir).sort();
+    await expect(connection.backup(folder)).rejects.toThrow();
+    expect(readdirSync(dir).sort()).toEqual(listing);
+    expect(readdirSync(folder)).toEqual(['keep']);
+  });
+
+  test('SQL-12 :memory: 连接调用 backup 以 TypeError 拒绝', async () => {
+    const memory = open({ path: ':memory:' });
+    const target = join(dir, 'memory.sqlite');
+    const result = memory.backup(target);
+    await expect(result).rejects.toThrow(TypeError);
+    expect(existsSync(target)).toBe(false);
+  });
+
+  test('SQL-10 备份在途时 close 等备份结束才兑现，之后可以独占打开，关闭开始后的备份得到 CLOSED', async () => {
+    const path = join(dir, 'db.sqlite');
+    const setup = open({ path });
+    setup.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)');
+    setup.atomic(() => {
+      const add = setup.prepare('INSERT INTO t(b) VALUES (randomblob(4000))');
+      for (let i = 0; i < 2000; i++) {
+        add.run();
+      }
+    });
+    await setup.close();
+    const connection = open({ path });
+    const target = join(dir, 'copy.sqlite');
+    const running = connection.backup(target);
+    const closing = connection.close();
+    await expect(connection.backup(join(dir, 'late.sqlite'))).rejects.toSatisfy((e) =>
+      isFault(e, 'CLOSED')
+    );
+    await closing;
+    expect(existsSync(target)).toBe(true);
+    // 关闭兑现后没有任何连接占着库：可以切换到 delete 日志模式。
+    expect(pragma(open({ path, journalMode: 'delete' }), 'journal_mode')).toBe('delete');
+    await running;
+    const copy = open({ path: target, mode: 'read' });
+    expect(pragma(copy, 'integrity_check')).toBe('ok');
+    expect(copy.prepare<{ n: number }>('SELECT count(*) AS n FROM t').get()!.n).toBe(2000);
   });
 });

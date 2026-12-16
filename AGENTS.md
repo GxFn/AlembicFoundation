@@ -80,7 +80,7 @@ npm run api:update             # 公开接口有意变化时更新快照，提�
 | `@alembic/foundation-node/scope` | 资源寿命、`signal`、`acquire`、`abort` | fault | CLOSED |
 | `@alembic/foundation-node/gate` | 并发额度，先进先出队列 | fault、`node:async_hooks` | BUSY、CLOSED |
 | `@alembic/foundation-node/worker` | 专属线程串行执行 | fault、`node:worker_threads` | 四个码全部 |
-| `@alembic/foundation-node/sqlite` | SQLite 连接、`atomic` 事务、备份 | fault、`node:sqlite`、`node:url` | BUSY、CLOSED、OUTCOME_UNKNOWN |
+| `@alembic/foundation-node/sqlite` | SQLite 连接、`atomic` 事务、备份 | fault、`node:sqlite`、`node:fs/promises`、`node:url` | BUSY、CLOSED、OUTCOME_UNKNOWN |
 | `@alembic/foundation-node/receipts` | 同一操作只执行一次的凭据 | 无（只引用 sqlite 的类型） | 无 |
 | `@alembic/foundation-node/process` | 受控子进程，进程组清理，输出上限 | `node:child_process` | 无 |
 | `@alembic/foundation-node/git` | Git 只读查询，不写 `.git`，隔离用户配置 | process、`node:fs/promises` | 无 |

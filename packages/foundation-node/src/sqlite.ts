@@ -1,3 +1,4 @@
+import { rename, rm } from 'node:fs/promises';
 import { backup, DatabaseSync, type StatementSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { Fault } from '@alembic/foundation/fault';
@@ -29,15 +30,16 @@ export interface SqliteConnection {
 const CACHE_SIZE = 128; // 决定 S7：固定值，不做成选项
 const SAVEPOINT = 'alembic_atomic'; // 保存点严格后进先出，同名时总是落到最内层
 const RETRY_MS = 5; // 切换日志模式时两次尝试的间隔
+const ALL_PAGES = 2 ** 31 - 1; // node 接受的最大步长：备份一步复制全部页
 
 export function sqliteErrorCode(error: unknown): number | undefined {
   const code = (error as { errcode?: unknown } | null | undefined)?.errcode;
   return typeof code === 'number' ? code : undefined;
 }
-// SQL-8：只有锁等待超时转为 BUSY，其余 SQLite 错误原样抛出。
+// SQL-8、SQL-12：只有锁等待超时转为 BUSY，其余 SQLite 错误原样抛出。
 const busy = (error: unknown) =>
   ((sqliteErrorCode(error) ?? 0) & 0xff) === 5
-    ? new Fault('BUSY', 'sqlite write lock wait timed out', { cause: error })
+    ? new Fault('BUSY', 'sqlite lock wait timed out', { cause: error })
     : error;
 
 export function openSqlite(options: {
@@ -85,6 +87,7 @@ export function openSqlite(options: {
   }
 
   const statements = new Map<string, StatementSync>();
+  const copies = new Set<Promise<void>>(); // 进行中的备份，close() 等它们结束（SQL-10）
   let closed = false;
   let closing: Promise<void> | undefined;
   const use = () => {
@@ -93,6 +96,28 @@ export function openSqlite(options: {
     }
     return db;
   };
+  // SQL-12：用自己的只读连接在一个读事务里一步复制全部页，本连接的事务与并发写入都不影响它。
+  // 先写目标所在目录的临时文件，成功后改名替换目标。
+  async function copyTo(targetPath: string) {
+    // 让出一次：在 atomic() 回调中调用时，等该事务提交后再取读锁；delete 日志模式下读者会挡住提交。
+    await null;
+    const temp = `${targetPath}.${Math.random().toString(36).slice(2)}.tmp`;
+    try {
+      const source = new DatabaseSync(path, { readOnly: true, timeout: busyTimeoutMs });
+      try {
+        // 先用语句取读锁：等待超时的错误码在这里保留，node 的 backup() 会把它报成 0。
+        source.exec('BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1');
+        await backup(source, temp, { rate: ALL_PAGES });
+      } finally {
+        source.close();
+      }
+      await rename(temp, targetPath);
+    } catch (error) {
+      // SQL-12：失败时删除临时文件，目标保持原状；等读锁超时按 SQL-8 得到 BUSY。
+      await rm(temp, { force: true });
+      throw busy(error);
+    }
+  }
   // 回调可能在事务中关闭连接（SQL-10），关闭后不能再读事务状态。
   const active = () => !closed && db.isTransaction;
   const report = (outcome: Outcome, dispatched: boolean, waitMs: number, runMs: number) => {
@@ -230,7 +255,17 @@ export function openSqlite(options: {
     atomic,
     dataVersion: () => Number(prepare('PRAGMA data_version').get()!.data_version),
     async backup(targetPath) {
-      await backup(use(), targetPath);
+      use();
+      if (path === ':memory:') {
+        throw new TypeError('sqlite :memory: database has no file to back up');
+      }
+      const copy = copyTo(targetPath);
+      copies.add(copy);
+      try {
+        await copy;
+      } finally {
+        copies.delete(copy);
+      }
     },
     close() {
       closing ??= (async () => {
@@ -244,6 +279,7 @@ export function openSqlite(options: {
         } finally {
           db.close();
         }
+        await Promise.allSettled(copies); // SQL-10：备份用自己的连接，继续完成后才兑现
         if (open) {
           throw new Error('sqlite connection closed with an open transaction; rolled back');
         }

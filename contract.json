@@ -142,8 +142,8 @@
     "sqlite": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/sqlite",
-      "maxLines": 228,
-      "imports": ["node:sqlite", "node:url", "@alembic/foundation/fault"],
+      "maxLines": 259,
+      "imports": ["node:sqlite", "node:fs/promises", "node:url", "@alembic/foundation/fault"],
       "faults": ["BUSY", "CLOSED", "OUTCOME_UNKNOWN"],
       "contracts": {
         "SQL-1": "只读或不创建时文件不存在则失败且不建文件，只读连接任何写入都失败",
@@ -155,9 +155,9 @@
         "SQL-7": "回调抛错时回滚并原样抛出该错误",
         "SQL-8": "atomic 取写锁、openSqlite 切换日志模式等待超过 busyTimeoutMs 得到 BUSY，没有写入，打开时得到 BUSY 的连接已关闭",
         "SQL-9": "提交失败无法确认或回调自行结束事务得到 OUTCOME_UNKNOWN，事务仍打开时先回滚再按原错误处理",
-        "SQL-10": "close 可重复调用，之后任何调用（含关闭前准备好的语句）得到 CLOSED，关闭时事务未结束则回滚并拒绝，连接仍关闭",
+        "SQL-10": "close 可重复调用，之后任何调用（含关闭前准备好的语句）得到 CLOSED，关闭时事务未结束则回滚并拒绝，连接仍关闭，锁在关闭开始时释放，等进行中的备份结束才兑现",
         "SQL-11": "dataVersion 只在其他连接提交后变化",
-        "SQL-12": "backup 产生可独立打开且完整性检查通过的副本，只读连接可作来源"
+        "SQL-12": "backup 用自己的只读连接复制某一时刻已提交的完整内容，不受本连接事务与写入影响，读锁超时得到 BUSY，先写临时文件再改名，失败时目标保持原状"
       }
     },
     "receipts": {

@@ -62,7 +62,7 @@
 - `cache → fault`
 - `scope、gate、worker → fault`
 - `gate → node:async_hooks`，`context → node:async_hooks`，`worker → node:worker_threads`
-- `sqlite → node:sqlite、node:url、fault`；`receipts` 没有运行时导入，只引用 `sqlite` 的类型
+- `sqlite → node:sqlite、node:fs/promises、node:url、fault`；`receipts` 没有运行时导入，只引用 `sqlite` 的类型
 - `process → node:child_process`
 - `git → process、node:fs/promises`
 - `input → node:fs/promises、node:crypto`
@@ -323,7 +323,7 @@ function serveWorker<Init, Req, Res>(
 
 ### 5.10 sqlite
 
-运行时只导入 `node:sqlite`、`node:url` 与 `/fault`。
+运行时只导入 `node:sqlite`、`node:fs/promises`、`node:url` 与 `/fault`。备份需要临时文件的改名与删除。
 
 ```ts
 type SqlValue = null | number | bigint | string | Uint8Array;
@@ -366,13 +366,15 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-7` 回调抛错时回滚，并原样抛出该错误。
 - `SQL-8` `atomic()` 取写锁、`openSqlite()` 切换日志模式时，等待超过 `busyTimeoutMs` 得到 `BUSY`，没有写入任何内容；打开时得到 `BUSY` 的连接已关闭。
 - `SQL-9` 提交失败且无法确认结果时得到 `OUTCOME_UNKNOWN`。事务仍然打开时先回滚，再按原错误处理。回调自行结束了事务，也得到 `OUTCOME_UNKNOWN`。
-- `SQL-10` `close()` 可重复调用，之后的任何调用得到 `CLOSED`，包括关闭前已准备好的语句。关闭时事务未结束则先回滚，`close()` 以说明原因的错误拒绝，连接仍然关闭。
+- `SQL-10` `close()` 可重复调用，之后的任何调用得到 `CLOSED`，包括关闭前已准备好的语句。关闭时事务未结束则先回滚，`close()` 以说明原因的错误拒绝，连接仍然关闭。本连接的锁在 `close()` 开始时释放；进行中的 `backup()` 继续完成，`close()` 等它们结束后才兑现。关闭开始后调用 `backup()` 得到 `CLOSED`。
 - `SQL-11` `dataVersion()` 只在其他连接提交后变化。它只能提示“有变化”，不能当作业务版本号。
-- `SQL-12` `backup()` 产生可独立打开且完整性检查通过的副本，只读连接也可以作为来源。
+- `SQL-12` `backup()` 用自己的只读连接复制某一时刻已提交的完整内容，副本可独立打开且完整性检查通过。本连接的事务与并发写入不影响备份，可以在 `atomic()` 回调中调用，只读连接也可以作为来源。等待读锁超过 `busyTimeoutMs` 得到 `BUSY`。先写目标所在目录的临时文件，成功后改名替换目标；失败时删除临时文件，目标路径保持原状。`':memory:'` 连接调用时抛 `TypeError`（以拒绝报告）。
 
 除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。
 
 连接是同步的，会阻塞所在线程。大批写入、全量扫描和建索引，应由宿主把连接放进 `/worker` 的入口文件中执行。`/sqlite` 不自行创建线程。
+
+已知限制：进程在备份途中被杀死时，临时文件留在目标目录。
 
 ### 5.11 receipts
 
