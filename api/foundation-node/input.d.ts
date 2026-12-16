@@ -13,6 +13,29 @@ export type ReadOutcome = {
     kind: 'changed';
 };
 export type EntryKind = 'file' | 'directory' | 'symlink' | 'other';
+export type ListOutcome = {
+    kind: 'directory';
+    entries: {
+        name: string;
+        kind: EntryKind;
+    }[];
+    undecodable: Uint8Array[];
+} | {
+    kind: 'missing';
+} | {
+    kind: 'refused';
+    reason: 'outside-root' | 'name-mismatch' | 'not-directory';
+};
+export type StatOutcome = {
+    kind: EntryKind;
+    size: number;
+    mode: number;
+} | {
+    kind: 'missing';
+} | {
+    kind: 'refused';
+    reason: 'outside-root' | 'name-mismatch';
+};
 export interface InputRoot {
     readonly path: string;
     readFile(relativePath: string, options: {
@@ -21,14 +44,7 @@ export interface InputRoot {
     }): Promise<ReadOutcome>;
     listDirectory(relativePath: string, options?: {
         signal?: AbortSignal;
-    }): Promise<{
-        name: string;
-        kind: EntryKind;
-    }[] | null>;
-    stat(relativePath: string): Promise<{
-        kind: EntryKind;
-        size: number;
-        mode: number;
-    } | null>;
+    }): Promise<ListOutcome>;
+    stat(relativePath: string): Promise<StatOutcome>;
 }
 export declare function openInputRoot(path: string): Promise<InputRoot>;

@@ -175,7 +175,7 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | git | 仓库根的路径含换行时 `openRepository` 抛 ENOENT（挑错 g8） | 三个目录分开查询。`--path-format=absolute` 已给出真实路径，去掉 `realpath`，git 不再导入 `node:fs/promises` |
 | 2026-12-15 | git | 无作用的覆盖（按 6.1 删除） | 删去 `core.untrackedCache`、`color.ui`、`diff.noprefix`、`diff.relative`、`log.showSignature` 的覆盖与 `--no-ext-diff`、`--no-textconv`、`--no-color`；`GIT_TERMINAL_PROMPT=0` 找不到起作用的场景，删去；`LC_ALL=C` 是按英文解析 stderr 的前提，保留 |
 | 2026-12-15 | git、input | 架构第 7 节列出的允许导入多于实际所需 | 只登记实际使用的：git 不用 `node:path`，input 不用 `node:fs`、`node:path`（常量取自 `node:fs/promises`） |
-| 2026-12-15 | input | `listDirectory`、`stat` 遇到根外或名字不符的路径 | 返回 `null`，不读取根外内容 |
+| 2026-12-15 | input | `listDirectory`、`stat` 遇到根外或名字不符的路径 | 返回 `null`，不读取根外内容（裁定修改：改为如实区分的结果，见下方） |
 | 2026-12-15 | input | `mode` 含不含类型位 | 只含权限位（`& 0o7777`），类型由 `kind` 表达 |
 | 2026-12-15 | input | 读取途中被替换是否需要读后再查路径 | 不需要。替换或删除会改变旧 inode 的 ctime，比对 fstat 的 ctime 已能发现 |
 | 2026-12-15 | sqlite | 关闭前准备好的语句，关闭后调用 `run()` 得到 node 的 `ERR_INVALID_STATE` | 与其他调用一样得到 `CLOSED`：先检查连接，再设语句选项（`SQL-10`） |
@@ -203,3 +203,11 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | sqlite | node:sqlite 把 `file:` 开头的字符串当作 URI：`file:x.db?mode=memory` 打开内存库、不建文件，`file:plain.db` 建出 `plain.db`；备份目标同样受影响 | `path` 永远按文件路径解释，`file:` 开头的也按普通文件名处理，`':memory:'` 保持原义（`SQL-1`）；备份的目标路径同样如此 |
 | 2026-12-15 | sqlite、receipts | 测试缺口：回调返回不是 Promise 的 thenable（挑错变异 S40）、`prune` 不经过 `atomic()`（R09）、凭据主键含指纹（R13）都发现不了 | 补测试：`SQL-6`、`ONCE-4` 的 thenable 同样抛 `TypeError`；`ONCE-8` 补写删除在 `atomic()` 中执行，等写锁超过 `busyTimeoutMs` 得到 `BUSY`；在 `work` 中以同一标识、另一指纹重入时外层同样违反唯一约束、全部回滚，再次提交得到 `applied`（编号沿用 `ONCE-5`，这条规则写在 5.11 列表后的段落中） |
 | 2026-12-15 | sqlite | 搜索在自动提交下逐条读取，另一线程删除并重建索引时语句之间看到不同的结构：M5 实测 13.3 万次搜索中 1,140 次抛 `no such table` | 新增 `SQL-14` `read()`：不在事务中时用延迟的 `BEGIN` 开读事务，回调中的读取看到同一时刻已提交的内容，结束时提交，回调抛错或提交失败时回滚并原样抛出；已在事务中时直接执行；类型与运行时都拒绝返回 Promise 的回调；关闭后 `CLOSED`；不上报事实；读事务中的写入由 SQLite 决定是否升级，应改用 `atomic()` |
+| 2026-12-15 | input | `listDirectory`、`stat` 用 `null` 混同不存在与拒绝 | 改为 `ListOutcome`、`StatOutcome`，如实区分 `missing` 与 `refused`；名字严格按 UTF-8 解码，无法解码的原始名字放进 `undecodable`。写入架构 5.14 |
+| 2026-12-15 | input | 磁盘上为 NFD 的名字，Git 以 NFC 报告，读取得到 `name-mismatch`（评审 p9、挑错 g9） | 改写 `INPUT-3`：NFC 规范化后相同即视为同名，大小写不同仍得到 `name-mismatch`。改为按字面路径逐段 `readdir` 核对，不再逐段 `realpath` |
+| 2026-12-15 | input | 定位之后、打开之前路径被删或被换成链接时抛 `ENOENT`、`ELOOP` 或得到 `not-file`（评审 p13、p14） | 改写 `INPUT-6`：定位之后的 `ENOENT`、`ENOTDIR`、`ELOOP` 与类型变化得到 `changed`，`stat`、`listDirectory` 得到 `missing`。`realpath` 的 `EINVAL` 实测只来自 macOS 上并发把符号链接换成普通文件，`readFile` 归入 `changed`，`stat`、`listDirectory` 原样抛出。见 `design/runtime.md` 第 4 节 |
+| 2026-12-15 | input | 根为 `/` 时所有路径都在根外（挑错 i1） | 根内路径的前缀是根加 `/`，根是 `/` 时就是 `/` |
+| 2026-12-15 | input | `maxBytes` 不合法只在文件存在时抛错；已取消的 `signal` 遇到空文件或不存在的路径被忽略（挑错 i3） | `maxBytes` 须为非负安全整数，否则在访问文件系统之前以 `RangeError` 拒绝；`readFile`、`listDirectory` 在开始时和每次 IO 之前检查 `signal` |
+| 2026-12-15 | input | `openInputRoot` 的路径不是目录 | 以系统错误拒绝（`opendir` 得到 `ENOTDIR`） |
+| 2026-12-15 | input | 读取前后比较的字段（按 6.1 删除） | 删去 `mtime`：改变它的操作都会改变 ctime。`size` 保留：Linux 粗粒度时间下能发现同一时间刻内长度变化的写入。读到末尾仍不够大小直接得到 `changed`（原为停止读取，再由 `size` 比对发现） |
+| 2026-12-15 | input | 检查与打开之间中间目录被换成指向根外的链接（挑错 i2） | 写入已知限制，不修。防住它需要逐段 `openat`，Node 不提供 |

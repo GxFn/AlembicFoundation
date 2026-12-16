@@ -61,12 +61,18 @@
 
 ## 4 input 实现要点
 
-- 先 `realpath`：`ENOENT`、`ENOTDIR` 得到 `missing`，其余错误原样抛出。真实路径不在根内得到 `outside-root`。
-- 真实路径与按字面拼出的路径不同时（大小写别名、规范化别名或根内符号链接），逐段用 `readdir` 核对存储的名字，不同得到 `name-mismatch`。
-- 打开前先 `lstat` 判断类型，不是普通文件就不打开。打开使用 `O_NOFOLLOW | O_NONBLOCK`，比对打开前后的 `dev`、`ino`。
-- 读取前后比对 fstat 的 `size`、`mtimeNs`、`ctimeNs`。等长改写会改变 ctime；原子替换或删除会改变旧 inode 的链接数，ctime 同样改变，所以不需要读后再查路径。文件被换走又换回原样的情形不在检测范围内。
-- 每次读取前检查 `signal`。`mode` 只取权限位。
-- `listDirectory` 与 `stat` 遇到根外或名字不符的路径返回 `null`；`listDirectory` 的路径不是目录时同样返回 `null`。
+- 参数先校验，都在访问文件系统之前：路径不合法抛 `TypeError`，`maxBytes` 不是非负安全整数以 `RangeError` 拒绝。`readFile`、`listDirectory` 的每一步 IO 之前检查 `signal`。
+- 定位先 `realpath`。`ENOENT`、`ENOTDIR` 得到 `missing`，其余错误原样抛出（例如 `ELOOP`）。真实路径不以“根加 `/`”开头且不等于根时得到 `outside-root`；根是 `/` 时前缀就是 `/`。
+- 真实路径与按字面拼出的路径不同时（大小写别名、规范化别名或根内符号链接），按字面路径逐段 `readdir`，核对目录里存储的名字：NFC 规范化后逐码元相同才算相符，否则得到 `name-mismatch`。`readdir` 跟随符号链接，不必逐段 `realpath`。核对途中目录消失同样得到 `missing`。
+- macOS 的 `realpath(3)` 对每一段先 `lstat` 再 `readlink`，两步之间符号链接被换成普通文件时 `readlink` 报 `EINVAL`。实测：并发把一个名字在普通文件与符号链接之间来回替换，约 2 万次调用中出现 43 次 `EINVAL`；在普通文件之间、符号链接之间替换或删除重建都不出现。所以 `EINVAL` 只来自并发替换，`readFile` 归入 `changed`；`stat`、`listDirectory` 没有 `changed`，原样抛出。Linux 的 glibc 把 `readlink` 的 `EINVAL` 当作“不是链接”，不会报出。
+- 读取先 `lstat`。定位之后的 `ENOENT`、`ENOTDIR`、`ELOOP` 都得到 `changed`；定位给出的是真实路径，末级此时是符号链接同样得到 `changed`。不是普通文件就不打开（`not-file`）。打开使用 `O_NOFOLLOW | O_NONBLOCK`：前者挡住检查后被换成链接的末级（包括指向同一 inode 的链接），后者挡住被换成 FIFO 时的阻塞。比对打开前后的 `dev`、`ino`。
+- 大小超过 `maxBytes` 得到 `too-large`，不读取内容。内容读进恰好大小的 `Uint8Array`。读到末尾仍不够 fstat 给出的大小，说明途中被截断，得到 `changed`；不检查就会一直读到 0 字节而空转。
+- 读完再 fstat，比对 `size` 与 `ctimeNs`。等长改写会改变 ctime；原子替换或删除会改变旧 inode 的链接数，ctime 同样改变，所以不需要读后再查路径。`mtime` 不再比较：改变 mtime 的操作都会改变 ctime。`size` 保留：Linux 的文件时间粒度较粗，同一时间刻内长度变化的写入不改变 ctime。文件被换走又换回原样的情形不在检测范围内。
+- `mode` 只取权限位。
+- `listDirectory` 用 `readdir(..., { withFileTypes: true, encoding: 'buffer' })` 取原始名字，能按 UTF-8 无损往返的进 `entries`，其余复制进 `undecodable`。`entries` 按 UTF-16 码元排序，`undecodable` 按字节排序。定位之后目录消失得到 `missing`，`ENOTDIR` 得到 `not-directory`（中间目录被换成文件时同样如此）。
+- `stat` 用 `lstat`，定位之后路径消失得到 `missing`。
+- `openInputRoot` 取根的真实路径，再用 `opendir` 确认它是目录。
+- 竞争只出现在两步 IO 之间。测试在 `node:fs/promises` 上挂钩子（改默认导出对象，再调用 `module.syncBuiltinESMExports()`），在指定的一步之前确定地注入变化。`realpath` 内部的替换无法这样注入，测试用钩子做同样的替换并给出同样的错误。
 
 Core 在此之上实现录制、核验与重放，快照条目改用码元排序。
 

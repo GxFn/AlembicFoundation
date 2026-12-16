@@ -218,18 +218,18 @@
     "input": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/input",
-      "maxLines": 158,
+      "maxLines": 179,
       "imports": ["node:fs/promises", "node:crypto"],
       "faults": [],
       "contracts": {
         "INPUT-1": "路径只能是 POSIX 相对路径，含 .、..、空段、反斜杠或盘符时抛 TypeError",
         "INPUT-2": "真实路径不在根内时得到 outside-root 且内容不被读取，根内符号链接照常跟随",
-        "INPUT-3": "名字与磁盘上逐码元相同才读取，否则得到 name-mismatch",
+        "INPUT-3": "名字在 NFC 规范化后与磁盘上逐码元相同才读取，大小写不同得到 name-mismatch",
         "INPUT-4": "目录、FIFO、设备得到 not-file，调用不会阻塞",
-        "INPUT-5": "文件大于 maxBytes 时得到 too-large，不读取内容",
-        "INPUT-6": "读取途中被修改或替换时得到 changed，不自动重读",
-        "INPUT-7": "digest 是原始字节的 sha256",
-        "INPUT-8": "目录条目按 UTF-16 码元排序，目录不存在时返回 null",
+        "INPUT-5": "文件大于 maxBytes 时得到 too-large，不读取内容；maxBytes 不合法以 RangeError 拒绝",
+        "INPUT-6": "读取途中被修改、替换或删除时得到 changed，不自动重读；定位后路径消失时 stat、listDirectory 得到 missing",
+        "INPUT-7": "digest 是原始字节的 sha256，bytes 独占缓冲区",
+        "INPUT-8": "目录条目按 UTF-16 码元排序，名字严格按 UTF-8 解码，无法解码的放进 undecodable，不是目录得到 not-directory",
         "INPUT-9": "上述结果之外的 IO 错误原样抛出"
       }
     }
