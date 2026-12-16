@@ -188,15 +188,17 @@ function catalog<I>(
         connection.prepare(`UPDATE ${registry} SET ready = 1 WHERE id = ?`).run(id);
       });
     },
-    // IDX-7：只报告，不修复。
+    // IDX-7：只报告，不修复。IDX-6：库中的条目在一个读快照中读出，expected 在快照之外遍历。
     verify(id: string, expected: Iterable<Expected>) {
       const stored = new Map(
-        state(id)
-          ? connection
-              .prepare<Expected>(`SELECT id, revision FROM ${items(id)} ORDER BY id`)
-              .all()
-              .map((row) => [row.id, row.revision])
-          : []
+        connection.read(() =>
+          state(id)
+            ? connection
+                .prepare<Expected>(`SELECT id, revision FROM ${items(id)} ORDER BY id`)
+                .all()
+                .map((row): [string, string] => [row.id, row.revision])
+            : []
+        )
       );
       const wanted = new Set<string>();
       const missing: string[] = [];
@@ -212,24 +214,26 @@ function catalog<I>(
       }
       return { missing, stale, orphan: [...stored.keys()].filter((key) => !wanted.has(key)) };
     },
-    list(): IndexInfo<I>[] {
-      if (!exists()) {
-        return [];
-      }
-      const count = (id: string) =>
-        connection.prepare<{ n: number }>(`SELECT count(*) AS n FROM ${items(id)}`).get()!.n;
-      return connection
-        .prepare<{ id: string; identity: string; ready: number }>(
-          `SELECT id, identity, ready FROM ${registry} ORDER BY id`
-        )
-        .all()
-        .map((row) => ({
-          id: row.id,
-          identity: JSON.parse(row.identity) as I,
-          ready: row.ready === 1,
-          items: count(row.id),
-        }));
-    },
+    // IDX-6：登记行与各表的条目数在同一个读快照中读出。
+    list: () =>
+      connection.read((): IndexInfo<I>[] => {
+        if (!exists()) {
+          return [];
+        }
+        const count = (id: string) =>
+          connection.prepare<{ n: number }>(`SELECT count(*) AS n FROM ${items(id)}`).get()!.n;
+        return connection
+          .prepare<{ id: string; identity: string; ready: number }>(
+            `SELECT id, identity, ready FROM ${registry} ORDER BY id`
+          )
+          .all()
+          .map((row) => ({
+            id: row.id,
+            identity: JSON.parse(row.identity) as I,
+            ready: row.ready === 1,
+            items: count(row.id),
+          }));
+      }),
     // IDX-8：只删除登记过的身份，拼进表名的 id 因此总是自己算出的十六进制串。
     drop(id: string) {
       connection.atomic(() => {
@@ -315,28 +319,31 @@ export function openTextIndexes(
         observed(onFact, 'search.text', (dispatch) => {
           checkLimit(limit);
           checkTokens(terms);
-          if (!shared.state(id)?.ready) {
-            return { status: 'not-ready' };
-          }
-          dispatch();
-          if (terms.length === 0) {
-            return { status: 'ok', hits: [], exhausted: true }; // FTS-2
-          }
-          // FTS-2：每个词元加双引号，内部双引号加倍，任何词元都不会被当作查询语法。
-          const match = terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' OR ');
-          const rows = connection
-            .prepare<Hit>(select(among !== undefined))
-            .all(
-              ...fields.map((field) => weights?.[field] ?? 1),
-              match,
-              ...(among === undefined ? [] : [JSON.stringify([...among])]),
-              limit + 1
-            );
-          return {
-            status: 'ok',
-            hits: rows.slice(0, limit).map((row) => ({ ...row })),
-            exhausted: rows.length <= limit,
-          };
+          // IDX-6：就绪检查与查询在同一个读快照中。
+          return connection.read((): SearchResult => {
+            if (!shared.state(id)?.ready) {
+              return { status: 'not-ready' };
+            }
+            dispatch();
+            if (terms.length === 0) {
+              return { status: 'ok', hits: [], exhausted: true }; // FTS-2
+            }
+            // FTS-2：每个词元加双引号，内部双引号加倍，任何词元都不会被当作查询语法。
+            const match = terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+            const rows = connection
+              .prepare<Hit>(select(among !== undefined))
+              .all(
+                ...fields.map((field) => weights?.[field] ?? 1),
+                match,
+                ...(among === undefined ? [] : [JSON.stringify([...among])]),
+                limit + 1
+              );
+            return {
+              status: 'ok',
+              hits: rows.slice(0, limit).map((row) => ({ ...row })),
+              exhausted: rows.length <= limit,
+            };
+          });
         }),
     };
   }
@@ -379,7 +386,7 @@ export function openVectorIndexes(
     let cached: Matrix | undefined;
 
     // 登记的 serial 与 version 都没变才沿用内存矩阵。
-    function matrix(state: State): Matrix {
+    function matrix(state: State, keep: boolean): Matrix {
       if (cached?.serial === state.serial && cached.version === state.version) {
         return cached;
       }
@@ -403,8 +410,8 @@ export function openVectorIndexes(
         values,
         inverse,
       };
-      // IDX-6：事务中读到的矩阵用完即弃。回滚后 version 会退回并被下一次写入重新使用。
-      if (!connection.inTransaction) {
+      // IDX-6：调用方事务中读到的矩阵用完即弃。回滚后 version 会退回并被下一次写入重新使用。
+      if (keep) {
         cached = loaded;
       }
       return loaded;
@@ -445,50 +452,54 @@ export function openVectorIndexes(
         observed(onFact, 'search.vector', (dispatch) => {
           checkLimit(limit);
           const length = norm(vector, dimension);
-          const state = shared.state(id);
-          if (!state?.ready) {
-            return { status: 'not-ready' };
-          }
-          dispatch();
-          const query = Float64Array.from(vector, (value) => value / length);
-          const { ids, revisions, values, inverse } = matrix(state);
-          // 行按 id 升序载入，按行号顺序扫描：同分时先到的 id 较小，排在前面（IDX-5）。
-          const top: number[] = [];
-          const scores: number[] = [];
-          let matched = 0;
-          for (let row = 0; row < ids.length; row++) {
-            if (among !== undefined && !among.has(ids[row]!)) {
-              continue; // IDX-4：过滤先于截断
+          // IDX-6：调用前不在事务中，read() 开启的快照只含已提交内容，读到的矩阵可以留下。
+          const keep = !connection.inTransaction;
+          return connection.read((): SearchResult => {
+            const state = shared.state(id);
+            if (!state?.ready) {
+              return { status: 'not-ready' };
             }
-            matched++;
-            let dot = 0;
-            for (let j = 0, offset = row * dimension; j < dimension; j++) {
-              dot += values[offset + j]! * query[j]!;
+            dispatch();
+            const query = Float64Array.from(vector, (value) => value / length);
+            const { ids, revisions, values, inverse } = matrix(state, keep);
+            // 行按 id 升序载入，按行号顺序扫描：同分时先到的 id 较小，排在前面（IDX-5）。
+            const top: number[] = [];
+            const scores: number[] = [];
+            let matched = 0;
+            for (let row = 0; row < ids.length; row++) {
+              if (among !== undefined && !among.has(ids[row]!)) {
+                continue; // IDX-4：过滤先于截断
+              }
+              matched++;
+              let dot = 0;
+              for (let j = 0, offset = row * dimension; j < dimension; j++) {
+                dot += values[offset + j]! * query[j]!;
+              }
+              const score = dot * inverse[row]!;
+              if (top.length === limit && score <= scores[limit - 1]!) {
+                continue;
+              }
+              let at = top.length;
+              while (at > 0 && scores[at - 1]! < score) {
+                at--;
+              }
+              top.splice(at, 0, row);
+              scores.splice(at, 0, score);
+              if (top.length > limit) {
+                top.pop();
+                scores.pop();
+              }
             }
-            const score = dot * inverse[row]!;
-            if (top.length === limit && score <= scores[limit - 1]!) {
-              continue;
-            }
-            let at = top.length;
-            while (at > 0 && scores[at - 1]! < score) {
-              at--;
-            }
-            top.splice(at, 0, row);
-            scores.splice(at, 0, score);
-            if (top.length > limit) {
-              top.pop();
-              scores.pop();
-            }
-          }
-          return {
-            status: 'ok',
-            hits: top.map((row, i) => ({
-              id: ids[row]!,
-              revision: revisions[row]!,
-              score: scores[i]!,
-            })),
-            exhausted: matched <= limit,
-          };
+            return {
+              status: 'ok',
+              hits: top.map((row, i) => ({
+                id: ids[row]!,
+                revision: revisions[row]!,
+                score: scores[i]!,
+              })),
+              exhausted: matched <= limit,
+            };
+          });
         }),
     };
   }

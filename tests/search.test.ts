@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import {
   type Expected,
   openTextIndexes,
@@ -512,6 +514,87 @@ describe('search', () => {
       connection.atomic(() => k.put('b', 'r9', 2));
       expect(k.matching(2), k.kind).toEqual(['b']);
     }
+  });
+
+  test('IDX-6 另一个线程反复删除并重建索引时，search、list、verify 不抛错，各自看到某一时刻的完整索引', async () => {
+    const path = join(dir, 'db.sqlite');
+    const connection = open({ busyTimeoutMs: 5000 });
+    const textIdentity = { fields: ['body'], tokenizerVersion: 't' };
+    const identity = { ...vectorIdentity, dimension: 2 };
+    const cells = new Int32Array(new SharedArrayBuffer(8));
+    const worker = new Worker(new URL('./fixtures/search-churn.mjs', import.meta.url), {
+      workerData: { path, cells: cells.buffer, textIdentity, vectorIdentity: identity },
+    });
+    const exited = once(worker, 'exit');
+    const texts = openTextIndexes(connection, { name: 'kb' });
+    const vectors = openVectorIndexes(connection, { name: 'kb' });
+    const text = texts.use(textIdentity);
+    // 另一个线程每轮先提交删除，再提交重建（两条、就绪）。任何时刻的完整索引只有这两种样子。
+    const absent = { missing: ['a', 'b'], stale: [], orphan: [] };
+    const complete = { missing: [], stale: [], orphan: [] };
+    const expected = [
+      { id: 'a', revision: 'r1' },
+      { id: 'b', revision: 'r1' },
+    ];
+    const operations: [string, () => unknown, unknown[]][] = [
+      ['text', () => ids(text.search({ terms: ['x'], limit: 5 })), ['not-ready', ['a', 'b']]],
+      // 每次用新的索引对象：没有留下的矩阵，每次搜索都读表。
+      [
+        'vector',
+        () => ids(vectors.use(identity).search({ vector: Float32Array.from([1, 0]), limit: 5 })),
+        ['not-ready', ['a', 'b']],
+      ],
+      ['list', () => texts.list().map((info) => [info.ready, info.items]), [[], [[true, 2]]]],
+      ['verify', () => text.verify(expected), [absent, complete]],
+    ];
+    const failures: string[] = [];
+    try {
+      await once(worker, 'message');
+      // 每种操作单独连续执行，直到另一个线程又完成 100 轮删除与重建。
+      for (const [name, operation, allowed] of operations) {
+        const start = Atomics.load(cells, 1);
+        while (Atomics.load(cells, 1) - start < 100) {
+          try {
+            const result = JSON.stringify(operation());
+            if (!allowed.some((value) => JSON.stringify(value) === result)) {
+              failures.push(`${name}: ${result}`);
+            }
+          } catch (e) {
+            failures.push(`${name}: ${(e as Error).message}`);
+          }
+        }
+      }
+    } finally {
+      Atomics.store(cells, 0, 1);
+      await exited;
+    }
+    expect(failures).toEqual([]);
+  });
+
+  test('IDX-6 不在事务中搜索时载入的矩阵留作后用，在事务中读到的矩阵用完即弃', () => {
+    const connection = open();
+    const other = open();
+    const index = openVectorIndexes(connection, { name: 'kb' }).use(vectorIdentity);
+    for (const id of ['a', 'b', 'c']) {
+      index.put({ id, revision: 'r1', vector: unit(0) });
+    }
+    index.markReady();
+    const all = () => ids(index.search({ vector: unit(0), limit: 10 }));
+    // 绕过索引直接删行，version 不变：之后的搜索看到的是重读的内容还是留下的矩阵，由此可以分辨。
+    const behind = (id: string) =>
+      other.prepare(`DELETE FROM kb_vector_${index.id} WHERE id = ?`).run(id);
+    // 调用方的读事务与写事务中读到的矩阵都不留下。
+    expect(connection.read(() => all())).toEqual(['a', 'b', 'c']);
+    behind('a');
+    expect(connection.atomic(() => all())).toEqual(['b', 'c']);
+    behind('b');
+    // 不在事务中：重读并留下矩阵，之后 version 不变就不再重读。
+    expect(all()).toEqual(['c']);
+    behind('c');
+    expect(all()).toEqual(['c']);
+    // 经过索引的写入让 version 前进，下一次搜索重读。
+    index.put({ id: 'd', revision: 'r1', vector: unit(0) });
+    expect(all()).toEqual(['d']);
   });
 
   test('IDX-6 搜索之后单独 remove，下一次搜索不再返回被删的条目', () => {

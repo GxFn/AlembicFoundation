@@ -236,7 +236,7 @@
     "search": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/search",
-      "maxLines": 456,
+      "maxLines": 464,
       "imports": ["node:crypto"],
       "faults": [],
       "contracts": {
@@ -245,7 +245,7 @@
         "IDX-3": "put 整体替换同一 id 的旧内容，put、remove、markReady、drop 经过 atomic 随外层事务提交或回滚，内层回滚后（包括其中建出或重建索引）外层照常写入与提交",
         "IDX-4": "among 在排序截断之前生效，满足条件的命中不少于 limit 时恰好返回 limit 条",
         "IDX-5": "score 越大越好且只在同一次查询内可比较，同分按 id 的码点次序升序，exhausted 表示已全部返回",
-        "IDX-6": "搜索反映本连接可见的内容，包括未提交的写入，回滚后不再看到已撤销的内容",
+        "IDX-6": "search、list、verify 各自在一个读快照中读取：不在事务中时看到某一时刻已提交的完整索引，其他连接同时删除或重建不会让它们抛错；在事务中时看到本连接可见的内容，包括未提交的写入，回滚后不再看到已撤销的内容",
         "IDX-7": "verify 按 id 与 revision 给出缺失、过期和多余项，不修复，missing 与 stale 按 expected 的次序，orphan 按 id 升序",
         "IDX-8": "drop 删除该索引的全部数据与登记，不影响其他索引，之后同一身份搜索得到 not-ready",
         "IDX-9": "id 与 revision 不是良构的 UTF-16 时，put 与 remove 抛 TypeError 且不写入",

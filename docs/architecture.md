@@ -618,7 +618,7 @@ function openVectorIndexes(connection: SqliteConnection,
 - `IDX-3` `put` 整体替换同一 `id` 的旧内容。`put`、`remove`、`markReady`、`drop` 都经过 `atomic()`，随调用方的外层事务一起提交或回滚。内层回滚只撤销内层，外层之后的写入与提交照常，包括内层中第一次 `put` 建出索引、先 `drop` 再 `put` 重建索引的情形。
 - `IDX-4` `among` 在排序截断之前生效。满足条件的命中不少于 `limit` 时，恰好返回 `limit` 条。
 - `IDX-5` `score` 越大越好，只在同一次查询内可比较，同分按 `id` 的码点次序升序，与 JavaScript 默认比较在辅助平面字符上不同。`exhausted` 为真表示满足条件的命中已全部返回。
-- `IDX-6` 搜索反映调用时本连接可见的内容，包括当前事务中尚未提交的写入。事务回滚后，再次搜索不会看到已撤销的内容。
+- `IDX-6` `search`、`list`、`verify` 各自在一个读快照中读取（`SQL-14`）。不在事务中时，看到某一时刻已提交的完整索引，其他连接同时写入、`drop` 或重建不会让它们抛错或看到不完整的内容。在事务中时，看到本连接可见的内容，包括当前事务中尚未提交的写入；事务回滚后，再次搜索不会看到已撤销的内容。
 - `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。`missing` 与 `stale` 按 `expected` 的次序，`orphan` 按 `id` 的码点次序升序。
 - `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
 - `IDX-9` `id` 与 `revision` 不是良构的 UTF-16（`isWellFormed()` 为假）时，`put` 与 `remove` 抛 `TypeError`，不写入。
@@ -647,7 +647,7 @@ Core 保留分词、投影文本、字段权重、可见性、RRF 融合和降�
 
 已知限制：
 
-- 另一个连接在搜索途中 `drop` 该索引时，搜索可能抛出 SQLite 的错误，例如 `no such table`。
+- delete 日志模式下，`search`、`list`、`verify` 读取期间其他连接的提交会等待，与 `read()` 相同（`SQL-14`）。
 - 重读向量矩阵时，逐行读出的数据与新矩阵同时存在，额外占用约为矩阵的两倍。旧矩阵在重读完成前仍被引用，已有旧矩阵时峰值约为矩阵的三倍。
 
 ## 6 工程约定
