@@ -6,6 +6,7 @@ import { getEventListeners } from 'node:events';
 import { closeSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runProcess } from '@alembic/foundation-node/process';
 
 const [mode, dir] = process.argv.slice(2);
@@ -55,13 +56,16 @@ if (mode === 'emfile') {
   }
   say({ code: outcome.error?.code ?? null, facts });
 } else if (mode === 'retain') {
-  // 写出方忽略 SIGTERM 与 SIGPIPE，用 dd 写 64 MB。本端不再读取时 dd 的写入得到 EPIPE，dd 结束并
-  // 报告已写出的字节数；本端继续读取时 dd 写完全部 64 MB。dd 结束后通知本进程，再整理垃圾、量
+  // 写出方忽略 SIGTERM，要写 64 MB（pipe-writer.mjs）。本端不再读取时它的写入得到 EPIPE，记下实际
+  // 写出的字节数后结束；本端继续读取时它写完全部 64 MB。写出方结束后通知本进程，再整理垃圾、量
   // ArrayBuffer 占用。
+  // 不用 dd 报告字节数：Linux CI 上 dd 提前结束、没有打印统计行（推断是被 SIGPIPE 结束，这本是
+  // PROC-6 允许的结果），测试解析不到字节数。
   const written = fifo('written');
-  const stats = join(dir, 'dd-stats');
+  const count = join(dir, 'written-bytes');
+  const writer = fileURLToPath(new URL('./pipe-writer.mjs', import.meta.url));
   const running = run(
-    `trap '' TERM PIPE; dd if=/dev/zero bs=65536 count=1024 2> ${stats}; echo > ${written}; sleep 300`,
+    `trap '' TERM; "${process.execPath}" "${writer}" "${count}"; echo > ${written}; sleep 300`,
     { maxOutputBytes: 1000 }
   );
   await readFile(written);
@@ -69,7 +73,7 @@ if (mode === 'emfile') {
   globalThis.gc();
   const retained = process.memoryUsage().arrayBuffers;
   const { end, stdout } = await running;
-  const transferred = Number(/(\d+) bytes/.exec(readFileSync(stats, 'utf8'))?.[1]);
+  const transferred = Number(readFileSync(count, 'utf8'));
   say({ retained, transferred, end, size: stdout.length });
 } else if (mode === 'zombie') {
   // 首进程写出 pid 后退出。事件循环被同步阻塞，Node 无法回收它，它停在僵尸状态，此时取消。

@@ -157,6 +157,7 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | process | 超限后仍保留数据块；结果引用共享池（挑错 p4、p9） | `PROC-6` 补充：超限后不再保留输出块，`stdout`、`stderr` 复制进恰好大小的 `Uint8Array` |
 | 2026-12-15 | process | 超限后宽限期内仍读取并丢弃输出（p4 变体：约 200 MiB） | `PROC-6` 补充：超限时立即关闭该输出流的本端，不再读取，然后按 `PROC-3` 终止整组。实测超限后读入 0 字节 |
 | 2026-12-15 | process | 创建失败时 Node 为子进程建的管道要过几轮到数百轮事件循环才关闭，资源检查偶发看到 | 契约不扩展到管道句柄，不加代码。`PROC-9` 补一句：创建失败时子进程的管道由 Node 随后自行关闭 |
+| 2026-12-15 | process | `PROC-6` 的测试在 ubuntu 上读不到 dd 的统计行（`transferred` 为 NaN） | 写出方改成 Node 脚本：忽略 SIGTERM，用 `writeSync(1)` 写满 64 MB 并累加实际写出的字节数，遇到 EPIPE 停下后写进文件。断言不变。推断 dd 是被 SIGPIPE 结束、没有打印统计 |
 | 2026-12-15 | process | macOS 上首进程成为僵尸时的 `EPERM` 分支能否稳定触发 | 能：阻塞事件循环直到首进程成为僵尸再取消，SIGTERM 与 `kill(-pid, 0)` 都得到 `EPERM`。保留并补测试 |
 | 2026-12-15 | git | 设计列出的 `-c` 覆盖挡不住过滤器 | 实测 `status`、`diff-index -p` 会运行 `filter.<名>.clean`/`process`，违反 `GIT-3`。先列出 filter 驱动再逐个清空。代价：LFS 过滤器不运行，见 `design/runtime.md` 第 3 节（裁定修改：覆盖改用 `GIT_CONFIG_*` 环境变量传递，见下方） |
 | 2026-12-15 | git | 调用方给出的路径与修订 | 全部命令加 `--literal-pathspecs`，修订前加 `--end-of-options`（裁定修改：改用等价的 `GIT_LITERAL_PATHSPECS=1`） |
