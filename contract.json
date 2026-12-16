@@ -142,7 +142,7 @@
     "sqlite": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/sqlite",
-      "maxLines": 218,
+      "maxLines": 219,
       "imports": ["node:sqlite", "node:url", "@alembic/foundation/fault"],
       "faults": ["BUSY", "CLOSED", "OUTCOME_UNKNOWN"],
       "contracts": {
@@ -155,7 +155,7 @@
         "SQL-7": "回调抛错时回滚并原样抛出该错误",
         "SQL-8": "等待写锁超时得到 BUSY，没有写入任何内容",
         "SQL-9": "提交失败无法确认或回调自行结束事务得到 OUTCOME_UNKNOWN，事务仍打开时先回滚再按原错误处理",
-        "SQL-10": "close 可重复调用，之后任何调用得到 CLOSED，关闭时事务未结束则回滚并拒绝，连接仍关闭",
+        "SQL-10": "close 可重复调用，之后任何调用（含关闭前准备好的语句）得到 CLOSED，关闭时事务未结束则回滚并拒绝，连接仍关闭",
         "SQL-11": "dataVersion 只在其他连接提交后变化",
         "SQL-12": "backup 产生可独立打开且完整性检查通过的副本，只读连接可作来源"
       }

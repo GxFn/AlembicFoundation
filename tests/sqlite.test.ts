@@ -304,10 +304,14 @@ describe('sqlite', () => {
     const path = join(dir, 'db.sqlite');
     const connection = table(open({ path }));
     const statement = connection.prepare('SELECT 1 AS x');
+    const write = connection.prepare('INSERT INTO t(v) VALUES (?)');
+    const wide = connection.prepare('INSERT INTO t(v) VALUES (?)', { bigints: true });
     await connection.close();
     await connection.close();
     const closed = (e: unknown) => isFault(e, 'CLOSED');
     expect(() => statement.get()).toThrow(expect.toSatisfy(closed));
+    expect(() => write.run('late')).toThrow(expect.toSatisfy(closed));
+    expect(() => wide.run('late')).toThrow(expect.toSatisfy(closed));
     expect(() => connection.prepare('SELECT 1')).toThrow(expect.toSatisfy(closed));
     expect(() => connection.exec('SELECT 1')).toThrow(expect.toSatisfy(closed));
     expect(() => connection.atomic(() => 1)).toThrow(expect.toSatisfy(closed));
@@ -320,13 +324,14 @@ describe('sqlite', () => {
     insert(pending, 'uncommitted');
     await expect(pending.close()).rejects.toThrow(/transaction/);
     expect(() => pending.exec('SELECT 1')).toThrow(expect.toSatisfy(closed));
-    // 在回调里关闭：回滚生效，atomic 得到 CLOSED。
+    // 在回调里关闭：回滚生效，atomic 得到 CLOSED，事先准备好的语句也一样。
     const inner = open({ path });
+    const prepared = inner.prepare('INSERT INTO t(v) VALUES (?)');
     expect(() =>
       inner.atomic(() => {
-        insert(inner, 'inside');
+        prepared.run('inside');
         void inner.close().catch(() => {});
-        insert(inner, 'after-close');
+        prepared.run('after-close');
       })
     ).toThrow(expect.toSatisfy(closed));
     expect(values(open({ path }))).toEqual([]);

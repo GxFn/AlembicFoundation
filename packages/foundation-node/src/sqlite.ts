@@ -194,10 +194,12 @@ export function openSqlite(options: {
       get: (...params: Params) => target.get(...bind(params)) as Row | undefined,
       all: (...params: Params) => target.all(...bind(params)) as Row[],
       run(...params: Params) {
+        // SQL-10：先检查连接；关闭后语句已被 node 定稿，再设选项会抛 node 自己的错误。
+        const values = bind(params);
         // SQL-3、决定 S6：普通 run 在行号超出安全整数时先写入再抛错，所以按 bigint 读回执。
         target.setReadBigInts(true);
         try {
-          const { changes, lastInsertRowid } = target.run(...bind(params));
+          const { changes, lastInsertRowid } = target.run(...values);
           return { changes: Number(changes), lastInsertRowid: lastInsertRowid as bigint };
         } finally {
           target.setReadBigInts(bigints);
