@@ -341,7 +341,7 @@ interface SqliteConnection {
   prepare<Row = Record<string, SqlValue>>(sql: string,
     options?: { bigints?: boolean; arrays?: boolean }): Statement<Row>;
   exec(sql: string): void;
-  atomic<T>(work: () => T): T;
+  atomic<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;   // 类型上拒绝返回 Promise 的回调
   dataVersion(): number;
   backup(targetPath: string): Promise<void>;
   close(): Promise<void>;
@@ -362,7 +362,7 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
 - `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
 - `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。在 `exec()` 自行开启的事务中调用最外层 `atomic()` 抛 `TypeError`：`atomic()` 是唯一的事务入口。
-- `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。
+- `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。签名在类型上拒绝这样的回调；被丢弃的 Promise 之后执行的语句不在事务内，属于调用方错误。
 - `SQL-7` 回调抛错时回滚，并原样抛出该错误。
 - `SQL-8` `atomic()` 取写锁、`openSqlite()` 切换日志模式时，等待超过 `busyTimeoutMs` 得到 `BUSY`，没有写入任何内容；打开时得到 `BUSY` 的连接已关闭。
 - `SQL-9` 回调结束或提交时事务已不在（SQLite 因磁盘已满、触发器 `RAISE(ROLLBACK)` 等错误自动回滚，或回调自行提交、回滚），以及提交失败且无法确认结果时，得到 `OUTCOME_UNKNOWN`，原始错误作为 `cause`。提交失败而事务仍然打开时，先回滚，再按原错误处理。嵌套的保存点同样适用。

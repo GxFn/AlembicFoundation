@@ -21,7 +21,8 @@ export interface SqliteConnection {
     options?: { bigints?: boolean; arrays?: boolean }
   ): Statement<Row>;
   exec(sql: string): void;
-  atomic<T>(work: () => T): T;
+  // SQL-6：回调必须同步，返回 Promise 的回调在类型上被拒绝，运行时抛 TypeError。
+  atomic<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;
   dataVersion(): number;
   backup(targetPath: string): Promise<void>;
   close(): Promise<void>;

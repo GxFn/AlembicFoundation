@@ -207,9 +207,10 @@ describe('sqlite', () => {
     expect(facts.map((f) => [f.outcome, f.dispatched])).toEqual([['FAILED', false]]);
   });
 
-  test('SQL-6 回调返回 Promise 时回滚并抛 TypeError，内外层都如此', () => {
+  test('SQL-6 回调返回 Promise 时回滚并抛 TypeError，内外层都如此，签名在类型上拒绝', () => {
     const connection = table(open());
     expect(() =>
+      // @ts-expect-error SQL-6：签名拒绝异步回调
       connection.atomic(async () => {
         insert(connection, 'async');
       })
@@ -217,6 +218,7 @@ describe('sqlite', () => {
     connection.atomic(() => {
       insert(connection, 'kept');
       expect(() =>
+        // @ts-expect-error SQL-6：签名拒绝返回 Promise 的回调
         connection.atomic(() => {
           insert(connection, 'inner-async');
           return Promise.resolve();
@@ -224,6 +226,12 @@ describe('sqlite', () => {
       ).toThrow(TypeError);
     });
     expect(values(connection)).toEqual(['kept']);
+    // 同步回调的返回类型照常推断。
+    const count: number = connection.atomic(() => values(connection).length);
+    const nothing: void = connection.atomic(() => {
+      insert(connection, 'void');
+    });
+    expect([count, nothing]).toEqual([1, undefined]);
   });
 
   test('SQL-7 回调抛错时回滚并原样抛出，约束冲突前的写入也被撤销', () => {

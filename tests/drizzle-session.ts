@@ -65,8 +65,14 @@ class Session extends SQLiteSession<'sync', Run, any, any> {
     return new Prepared(this.connection, q, method, fields, map);
   }
   // 外层与嵌套事务都交给 atomic()，只有一套事务机制（决定 S3）；Drizzle 的 behavior 选项不再需要。
+  // Drizzle 的签名不约束 T，这里断言为同步结果；回调返回 Promise 时 atomic() 在运行时仍抛 TypeError（SQL-6）。
   transaction<T>(work: (tx: Transaction) => T): T {
-    return this.connection.atomic(() => work(new Transaction('sync', this.sync, this, undefined)));
+    return this.connection.atomic(
+      () =>
+        work(new Transaction('sync', this.sync, this, undefined)) as T extends PromiseLike<unknown>
+          ? never
+          : T
+    );
   }
 }
 class Transaction extends SQLiteTransaction<'sync', Run, any, any> {

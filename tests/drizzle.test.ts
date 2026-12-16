@@ -41,9 +41,9 @@ beforeEach(() => {
       },
     },
     atomic: {
-      value: <T>(work: () => T) => {
+      value: <T>(work: () => T extends PromiseLike<unknown> ? never : T) => {
         statements.push('atomic');
-        return real.atomic(work);
+        return real.atomic<T>(work);
       },
     },
   });

@@ -18,7 +18,7 @@ export interface SqliteConnection {
         arrays?: boolean;
     }): Statement<Row>;
     exec(sql: string): void;
-    atomic<T>(work: () => T): T;
+    atomic<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;
     dataVersion(): number;
     backup(targetPath: string): Promise<void>;
     close(): Promise<void>;
