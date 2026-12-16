@@ -848,7 +848,7 @@ describe('search', () => {
     expect(vectors.list()).toEqual([]);
   });
 
-  test('FTS-1 词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构、超过 32768 字节时抛 TypeError 且不写入', () => {
+  test('FTS-1 词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构、超过 21845 字节时抛 TypeError 且不写入', () => {
     const connection = open();
     const index = openTextIndexes(connection, { name: 'kb' }).use({
       fields: ['body'],
@@ -868,11 +868,14 @@ describe('search', () => {
       'v1.2.3',
       'x\uFFFD',
       'a\uFEFFb', // U+FEFF 不是 Unicode 空白，JavaScript 的 \s 却包括它
-      // FTS5 单个词元最多 32768 字节：恰好 32768 字节的词元原样保存，只差最后一个字符的不会混同。
-      `${'x'.repeat(32767)}a`,
-      `${'x'.repeat(32767)}b`,
-      `${'网'.repeat(10922)}ab`,
-      '\u{1F600}'.repeat(8192),
+      // 恰好 21845 字节的词元原样保存，只差最后一个字符的不会混同。
+      `${'x'.repeat(21844)}a`,
+      `${'x'.repeat(21844)}b`,
+      `${'网'.repeat(7281)}ab`,
+      `${'\u{1F600}'.repeat(5461)}a`,
+      // U+023A 折叠为 U+2C65，由 2 字节变为 3 字节：折叠后 32767 字节，仍在 FTS5 的 32768 字节之内。
+      `${'\u023A'.repeat(10922)}a`,
+      `${'\u023A'.repeat(10922)}b`,
     ];
     tokens.forEach((token, i) => {
       index.put({ id: `d${i}`, revision: 'r1', terms: { body: [token] } });
@@ -916,8 +919,10 @@ describe('search', () => {
       'a\u0085b',
     ];
     rejected.push('\u0000', 'a\u0000b', 'x\uD83D', '\uDE00');
-    // 超过 32768 字节的词元会被截断，与前缀相同的词元混同。
-    rejected.push('x'.repeat(32769), '网'.repeat(10923), `${'\u{1F600}'.repeat(8192)}a`);
+    // 超过 21845 字节的词元折叠后可能超过 32768 字节而被截断，与前缀相同的词元混同：
+    // 12000 个 U+023A 加 x 与加 y（24001 字节）在旧上限 32768 之下实测混同。
+    rejected.push('x'.repeat(21846), '网'.repeat(7282), `${'\u{1F600}'.repeat(5461)}ab`);
+    rejected.push(`${'\u023A'.repeat(10922)}ab`, `${'\u023A'.repeat(12000)}x`, 'x'.repeat(32768));
     for (const bad of rejected) {
       const label = JSON.stringify(bad.slice(0, 20));
       expect(

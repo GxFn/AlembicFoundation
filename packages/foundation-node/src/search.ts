@@ -105,16 +105,17 @@ function checkKeys(...keys: string[]) {
   }
 }
 // FTS-1：空词元、含空白（Unicode White_Space）或 U+0000 的词元会被 FTS5 切分或改变查询语义，
-// 孤立代理项会被换成 U+FFFD；FTS5 把超过 32768 字节的词元截断，前缀相同的不同词元因此混同。
+// 孤立代理项会被换成 U+FFFD；FTS5 把大小写折叠后超过 32768 字节的词元截断，前缀相同的不同词元
+// 因此混同。折叠最多让编码变长到 1.5 倍（U+023A、U+023E），21845 字节以内的词元不会被截断。
 function checkTokens(tokens: readonly string[]) {
   const bad = (token: string) =>
     token === '' ||
     /[\p{White_Space}\0]/u.test(token) ||
     !token.isWellFormed() ||
-    Buffer.byteLength(token) > 32768;
+    Buffer.byteLength(token) > 21845;
   if (tokens.some(bad)) {
     throw new TypeError(
-      'search token is empty, ill-formed, over 32768 bytes or has whitespace or U+0000'
+      'search token is empty, ill-formed, over 21845 bytes or has whitespace or U+0000'
     );
   }
   return tokens.join(' ');
