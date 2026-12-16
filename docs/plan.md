@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | M1 | 九个基础模块 | `architecture.md` 第 5 节 | 无 | 已完成 |
 | M2 | `foundation-node/sqlite`、`/receipts` | `architecture.md` 5.10、5.11 | M1 | 已实现，待评审 |
-| M3 | `foundation-node/journal` | `design/journal.md` | M2 | 待开始 |
+| M3 | `foundation-node/journal` | `architecture.md` 5.16 | M2 | 已实现，待评审 |
 | M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已实现，待评审 |
 | M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已实现，待评审 |
 | M6a | `foundation/language`、`@alembic/lang-typescript` | `design/language.md` | M4 | 待开始 |
@@ -251,3 +251,12 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | search | 标准用法第 3 步分开调用 `verify` 与 `markReady`，另一个宿主在两步之间 `drop` 并开始写入时，不完整的索引被标成就绪（挑错 verify-markready-race）；第 4 步“不再使用的身份”没有说由谁判定；每次请求重新 `use()` 会让每次搜索都重读矩阵，文档没有提醒（挑错 use-per-search，5.7 ms 变 31.5 ms） | 改 5.15 标准用法：`verify` 与 `markReady` 放进同一个 `atomic()`；不再使用的身份由宿主判定；`use()` 返回的对象各自缓存矩阵，应长期持有。只改文档，实现不变 |
 | 2026-12-16 | search | 全文命中的行对象是否必须复制（评审 Q3 的遗留：不复制时只有原型不同） | 必须复制。公开接口返回普通对象：原型为 `Object.prototype`，只含签名中的字段，归调用方所有。`node:sqlite` 的行对象原型为 `null`，调用它的 `hasOwnProperty`、放进模板字符串、传给 `String()` 都会抛错；这是公开接口统一的要求，不是 AGENTS.md 第 4 条所说的防御性复制。`IDX-11` 写明，测试断言 `search`、`list`、`verify` 返回的每一层对象的原型与自有键，不复制行对象的变异被发现。`docs/development.md` 第 2 节加为通用规则。已在 main 上的 receipts 返回的都是新建的对象，不需要改 |
 | 2026-12-16 | sqlite | 普通对象的规则是否也管 `/sqlite` 的 `Statement`：`get()`、`all()` 原样返回 node:sqlite 的行对象，原型为 `null` | 不管，保留行对象，不复制。行对象的键是调用方 SQL 的列名，是任意数据；原型为 `null`，`constructor`、`hasOwnProperty`、`__proto__` 这样的列名才不会与 `Object.prototype` 上的名字冲突，这也是 node:sqlite 这样设计的原因（逐个赋值复制时 `__proto__` 列会丢失）。`SQL-4` 写明并补一条测试；`docs/development.md` 的规则改为只管字段由签名规定的返回对象，其他模块不得把这种行对象直接交给调用方 |
+| 2026-12-15 | journal | `S`、`E` 的类型；入口参数不合法 | `S`、`E` 限定为 JSON 值，只做类型导入，复用 /receipts 的 `JsonValue`。`key`、`host` 不是非空的良构字符串抛 `TypeError`，`maxEvents`、`limit` 不是正的安全整数、`after` 不是非负安全整数抛 `RangeError`，新增 `JRN-14`。孤立代理项会被 node:sqlite 换成 U+FFFD，不同的键落到同一条记录上 |
+| 2026-12-15 | journal | 事务、只读连接与关闭 | 写入都在 `atomic()` 中，一次调用的多条读取在 `read()` 中（`SQL-14`）。只读连接上 `create()`、`takeOver()` 抛 `TypeError`，`prune()` 同样（实现时补充：只读连接没有存活标记，也不能删除）；`close()` 不关闭宿主的连接。改写 `JRN-11`、`JRN-13` |
+| 2026-12-15 | journal | 设计第 4 节“以零等待尝试取得独占事务”判活 | 改为只读、零等待读取锁文件，只取共享锁（`JRN-6`）。实测（macOS）4 个进程各对同一个已退出实例判活 2000 次，独占方式各有 1681～1718 次误判为存活，共享方式为 0 |
+| 2026-12-15 | journal | 锁文件的日志模式与删除 | 锁连接用 `journal_mode = MEMORY`：默认模式会留下 512 字节的 `-journal` 文件。设计写的“判活时删除残留锁文件”改为 `takeOver()` 成功时删除原实例的文件、`close()` 删除自己的，`isOwnerAlive()` 不删除：它对只读连接同样可用，记录可能由调用方传入 |
+| 2026-12-15 | journal | 锁目录的路径 | 打开时 `path.resolve` 为绝对路径，按文件路径解释，与 `SQL-1` 相同；node:sqlite 只把 `file:` 开头的字符串当作 URI，不需要 `node:url`。只为可写实例创建目录，先建表再建锁文件，建表得到 `BUSY` 时不留锁 |
+| 2026-12-15 | journal | 设计没写到的数据规则 | `version` 从 1 开始，`stale` 不加；接管只改变 `instance`、`epoch`；`list()` 从新到旧；`prune()` 按结束那次提交的 `updatedAt` 从早到晚；已存在的键（含已结束）`create()` 抛唯一约束错误 2067。持有者绑定自增 `id` 与代次，清理后用同一个键重建的是新记录，旧持有者得到 `stale`，读取方旧游标不晚于新的最新序号时不会 `reset`（写入已知限制） |
+| 2026-12-15 | journal | 计划验收“原持有者恢复后的写入得到 `stale`” | 被 SIGKILL 的进程不会恢复。改用 SIGSTOP 暂停持有者、外部删除它的锁文件（已知限制中的情形）、接管、SIGCONT，原持有者提交得到 `stale`（`JRN-2`）；SIGKILL 后接管由 `JRN-5` 的四进程竞争覆盖 |
+| 2026-12-15 | journal | 是否新增 `Fact.op` | 不新增。设计的接口没有 `onFact`；写入经宿主的连接，由 `sqlite.atomic` 上报，读取按 `SQL-14` 不上报 |
+| 2026-12-15 | journal | Linux 上文件锁判活是否与 macOS 一致（M3 停止条件） | 本机只有 macOS，判活与接管的测试写成两个平台都能运行，Linux 结果以推送后的 CI 为准 |

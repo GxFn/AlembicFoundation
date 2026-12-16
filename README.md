@@ -7,11 +7,11 @@ Alembic 的可嵌入技术运行库：保证技术操作正确执行、资源正
 | 包 | 入口 |
 |---|---|
 | `@alembic/foundation`（不导入任何 `node:` 模块） | `/fault` `/logging` `/map` `/cache` `/observe` |
-| `@alembic/foundation-node`（只依赖上者与 Node 内置模块） | `/context` `/scope` `/gate` `/worker` `/sqlite` `/receipts` `/process` `/git` `/input` `/search` |
+| `@alembic/foundation-node`（只依赖上者与 Node 内置模块） | `/context` `/scope` `/gate` `/worker` `/sqlite` `/receipts` `/process` `/git` `/input` `/search` `/journal` |
 
 开发与运行要求 Node 26.13.1 及以上。
 
-后续模块（任务记录、语言分析）的接口已定稿，次序与验收标准见
+后续模块（语言分析）的接口已定稿，次序与验收标准见
 [docs/plan.md](docs/plan.md)。
 
 ## 用法

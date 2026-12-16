@@ -56,6 +56,7 @@
   /git        Git 只读查询
   /input      一次安全读取
   /search     全文与向量检索
+  /journal    带持有者的任务记录与可续读事件
 ```
 
 两个包都没有根入口。包内部只允许以下运行时导入：
@@ -68,6 +69,7 @@
 - `git → process`
 - `input → node:fs/promises、node:crypto`
 - `search → node:crypto`；只引用 `sqlite` 的类型
+- `journal → node:sqlite、node:crypto、node:path、node:fs、fault`；只引用 `sqlite` 与 `receipts` 的类型
 
 其余模块互不导入。`import type` 不受限制。
 
@@ -652,6 +654,80 @@ Core 保留分词、投影文本、字段权重、可见性、RRF 融合和降�
 - delete 日志模式下，`search`、`list`、`verify` 读取期间其他连接的提交会等待，与 `read()` 相同（`SQL-14`）。
 - 重读向量矩阵时，逐行读出的数据与新矩阵同时存在，峰值约为矩阵的两倍。旧矩阵在重读之前已放掉，由垃圾回收释放。
 
+### 5.16 journal
+
+运行时只导入 `node:sqlite`、`node:crypto`、`node:path`、`node:fs` 与 `/fault`，只引用 `/sqlite` 与 `/receipts` 的类型。记录与事件经宿主传入的连接读写，`node:sqlite` 只用于存活标记。
+
+```ts
+interface JournalRecord<S> {
+  readonly key: string;
+  readonly host: string;          // 宿主种类，例如 'daemon'、'plugin'
+  readonly instance: string;      // 宿主实例标识，每次 openJournal 生成
+  readonly epoch: number;         // 持有者代次，从 1 开始
+  readonly version: number;       // 每次提交加一
+  readonly finished: boolean;
+  readonly state: S;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+interface Holder<S, E> {
+  readonly key: string;
+  commit(change: { state?: S; events?: readonly E[]; finish?: boolean }):
+    | { status: 'committed'; version: number }
+    | { status: 'stale' };
+}
+type TakeOver<S, E> =
+  | { status: 'taken'; record: JournalRecord<S>; holder: Holder<S, E> }
+  | { status: 'alive' | 'foreign' | 'finished' | 'missing' };
+type EventPage<E> =
+  | { status: 'ok'; events: { seq: number; at: number; data: E }[]; next: number; more: boolean }
+  | { status: 'reset'; floor: number; head: number }
+  | { status: 'missing' };
+
+interface Journal<S, E> {
+  create(key: string, state: S, events?: readonly E[]): Holder<S, E>;
+  holding(): Holder<S, E>[];                       // 本实例持有且未结束的记录
+  get(key: string): JournalRecord<S> | undefined;
+  list(options: { host?: string; finished?: boolean; limit: number }): JournalRecord<S>[];
+  isOwnerAlive(record: JournalRecord<S>): boolean;
+  takeOver(key: string): TakeOver<S, E>;
+  events(key: string, options: { after: number; limit: number }): EventPage<E>;
+  prune(options: { finishedBefore: number; limit: number }): number;
+  close(): Promise<void>;
+}
+function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // JsonValue 见 5.11
+  connection: SqliteConnection;
+  host: string;
+  lockDirectory: string;       // 同一数据库的所有宿主必须使用同一目录
+  maxEvents: number;           // 每条记录保留的事件数
+}): Journal<S, E>;
+```
+
+- `JRN-1` `create()` 把初始状态和事件在同一事务写入，记录归当前实例持有，代次为 1。
+- `JRN-2` 只有当前代次的持有者能提交。代次已变化或记录已结束时返回 `stale`，不写入任何内容。
+- `JRN-3` 一次提交中的状态、事件和结束标记同时生效或同时不生效，包括进程在任意时刻被强制终止的情况。
+- `JRN-4` `finish` 之后记录不可再写，也不可接管。
+- `JRN-5` `takeOver()` 只在宿主种类相同、原实例已退出且记录未结束时成功，代次加一。多个进程同时接管，恰好一个得到 `taken`。
+- `JRN-6` 实例以任何方式退出后都会被判定为已退出，包括强制终止。仍在运行、被暂停或卡住的实例始终判定为存活。
+- `JRN-7` 事件序号在单条记录内从 1 连续递增并持久保存，重启和接管后不回退、不重复。
+- `JRN-8` `events()` 返回 `after` 之后的事件，`next` 是下一次读取应使用的游标。游标早于保留范围或晚于最新序号时返回 `reset`，不返回空列表。
+- `JRN-9` 每条记录最多保留 `maxEvents` 条事件，超出时在同一事务中裁剪最旧的。
+- `JRN-10` `prune()` 只删除本宿主种类、已结束且早于指定时间的记录及其事件，单次不超过 `limit` 条。
+- `JRN-11` 使用只读连接且数据库中尚无任务表时，读取结果为空，不创建任何文件或表。只读连接不创建锁文件，`create()`、`takeOver()`、`prune()` 抛 `TypeError`。
+- `JRN-12` 多个 `commit()` 放进同一个外层 `atomic()` 时，一起提交或一起回滚。
+- `JRN-13` `close()` 释放存活标记，不修改任何记录，也不关闭宿主传入的连接。之后的调用得到 `CLOSED`，包括已取得的持有者的 `commit()`。
+- `JRN-14` `key` 与 `host`（包括 `list()` 的 `host`）不是非空的良构字符串（`isWellFormed()` 为假）时抛 `TypeError`；`maxEvents`、`limit` 不是正的安全整数，或 `after` 不是非负的安全整数时抛 `RangeError`。两者都不写入任何内容。
+
+`S`、`E` 限定为 JSON 值：状态与事件内容经 `JSON.stringify` 保存、`JSON.parse` 还原，非有限数还原为 `null`；`JSON.stringify` 抛错时这次写入整个撤销（`JRN-1`、`JRN-3`）。没有索引签名的 `interface` 不能直接作为 `S`、`E`，请用 `type` 别名，泛型转发时带上同样的约束，与 5.11 相同。
+
+写入（`create`、`commit`、`takeOver`、`prune`）都在 `connection.atomic()` 中执行：等待写锁超过 `busyTimeoutMs` 得到 `BUSY`（`SQL-8`），在外层 `atomic()` 中调用时随外层提交或回滚。读取（`get`、`list`、`holding`、`events`）在 `connection.read()` 中执行，一次调用里的各条语句看到同一时刻已提交的内容。可写连接上，`openJournal` 在表不存在时建表，需要取一次写锁。表 `foundation_journal` 与 `foundation_journal_event` 归 Foundation，宿主不直接读写。
+
+`version` 从 1 开始，每次提交加一，得到 `stale` 的不加。接管只改变 `instance` 与 `epoch`。`createdAt`、`updatedAt` 与事件的 `at` 都是 `Date.now()` 毫秒数，`prune()` 拿结束那次提交的 `updatedAt` 与 `finishedBefore` 比较，从最早结束的开始删。`list()` 按创建先后从新到旧返回。`create()` 遇到已存在的键（包括已结束的记录）时抛 SQLite 的唯一约束错误（扩展错误码 2067），不写入任何内容。
+
+存活标记：可写实例在 `lockDirectory`（不存在时创建）中建立 `<instance>.lock`，用 `node:sqlite` 保持一个独占事务，`close()` 时释放并删除这个文件。判活时以零等待读取该文件：读不到即存活，读得到或文件不存在即已退出。读取只取共享锁，多个进程同时判活互不影响。`takeOver()` 成功时删除原实例的锁文件，`isOwnerAlive()` 不删除任何文件。`lockDirectory` 在打开时按当前工作目录解析为绝对路径，与 `SQL-1` 相同按文件路径解释，`file:` 开头的也是普通目录名。
+
+已知限制：只支持本机文件系统，不支持网络盘。锁文件被外部删除（例如定期清理临时目录）时，仍在运行的实例会被判为已退出；记录被接管后，它的提交得到 `stale`（`JRN-2`）。被强制终止的实例的锁文件在它的记录被接管时删除，没有留下未结束记录的会留在目录中。清理后用同一个键重新创建的是新记录，代次与事件序号都从 1 开始：旧的持有者得到 `stale`，但读取方旧的游标只要不晚于新的最新序号，就不会得到 `reset`。
+
 ## 6 工程约定
 
 - npm workspaces、TypeScript 5.9 strict、ESM、Biome 2.4.6、Vitest 4。公开接口的约定见 [development.md](development.md) 第 2 节，内部写法不要求模仿现有代码。代码注释用中文，只解释原因和约束。
@@ -700,7 +776,6 @@ Core 保留分词、投影文本、字段权重、可见性、RRF 融合和降�
 
 | 阶段 | 入口 | 职责 | 允许的运行时导入 | 定稿文档 |
 |---|---|---|---|---|
-| M3 | `foundation-node/journal` | 带持有者的任务记录与可续读事件 | `node:sqlite`、`node:crypto`、`node:path`、`node:fs`、`/fault` | `design/journal.md` |
 | M6 | `foundation/language` | 语言适配器的共用类型 | 无 | `design/language.md` |
 | M6 | `@alembic/lang-typescript`、`@alembic/lang-apple` | 每个依赖族一个适配器包 | 各包自定 | `design/language.md` |
 

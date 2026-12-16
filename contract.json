@@ -257,6 +257,35 @@
         "VEC-1": "写入与查询的向量长度等于 dimension、分量有限且范数大于 0，否则抛 TypeError 且不写入",
         "VEC-2": "score 为余弦相似度，按 float32 分量与双精度范数计算，与双精度暴力计算之差不超过 (d+2)·2^-51，暴力计算中分数差超过该界两倍的两条先后与之相同"
       }
+    },
+    "journal": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/journal",
+      "maxLines": 356,
+      "imports": [
+        "node:sqlite",
+        "node:crypto",
+        "node:path",
+        "node:fs",
+        "@alembic/foundation/fault"
+      ],
+      "faults": ["CLOSED"],
+      "contracts": {
+        "JRN-1": "create 把初始状态和事件在同一事务写入，记录归当前实例持有，代次为 1",
+        "JRN-2": "只有当前代次的持有者能提交，代次已变化或记录已结束时返回 stale，不写入任何内容",
+        "JRN-3": "一次提交中的状态、事件和结束标记同时生效或同时不生效，包括进程在任意时刻被强制终止",
+        "JRN-4": "finish 之后记录不可再写，也不可接管",
+        "JRN-5": "takeOver 只在宿主种类相同、原实例已退出且记录未结束时成功，代次加一，多个进程同时接管恰好一个得到 taken",
+        "JRN-6": "实例以任何方式退出后判定为已退出，包括强制终止，仍在运行、被暂停或卡住的始终判定为存活",
+        "JRN-7": "事件序号在单条记录内从 1 连续递增并持久保存，重启和接管后不回退、不重复",
+        "JRN-8": "events 返回 after 之后的事件，next 是下一次读取的游标，游标早于保留范围或晚于最新序号时返回 reset 而不是空列表",
+        "JRN-9": "每条记录最多保留 maxEvents 条事件，超出时在同一事务中裁剪最旧的",
+        "JRN-10": "prune 只删除本宿主种类、已结束且早于指定时间的记录及其事件，单次不超过 limit 条",
+        "JRN-11": "只读连接且尚无任务表时读取结果为空，不创建任何文件或表；只读连接不建锁文件，create、takeOver、prune 抛 TypeError",
+        "JRN-12": "多个 commit 放进同一个外层 atomic 时一起提交或一起回滚",
+        "JRN-13": "close 释放存活标记，不修改记录，不关闭宿主传入的连接，之后的调用（含持有者的 commit）得到 CLOSED",
+        "JRN-14": "key、host 不是非空的良构字符串时抛 TypeError，maxEvents、limit 不是正的安全整数或 after 不是非负安全整数时抛 RangeError，都不写入"
+      }
     }
   }
 }
