@@ -23,6 +23,8 @@ export interface SqliteConnection {
   exec(sql: string): void;
   // SQL-6：回调必须同步，返回 Promise 的回调在类型上被拒绝，运行时抛 TypeError。
   atomic<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;
+  // SQL-14：读快照，回调中的读取看到同一时刻已提交的内容；回调同样必须同步。
+  read<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;
   dataVersion(): number;
   backup(targetPath: string): Promise<void>;
   close(): Promise<void>;
@@ -131,15 +133,17 @@ export function openSqlite(options: {
     }
   };
   let depth = 0; // 正在执行的 atomic() 回调层数：大于 0 时的 atomic() 是嵌套调用（SQL-5）
-  // SQL-6：异步回调的后半段会落在事务之外，只能拒绝。
+  // SQL-6、SQL-14：异步回调的后半段会落在事务之外，只能拒绝。
+  const synchronous = <T>(result: T): T => {
+    if (typeof (result as { then?: unknown } | null)?.then === 'function') {
+      throw new TypeError('sqlite work must be synchronous');
+    }
+    return result;
+  };
   const call = <T>(work: () => T): T => {
     depth++;
     try {
-      const result = work();
-      if (typeof (result as { then?: unknown } | null)?.then === 'function') {
-        throw new TypeError('atomic work must be synchronous');
-      }
-      return result;
+      return synchronous(work());
     } finally {
       depth--;
     }
@@ -197,9 +201,9 @@ export function openSqlite(options: {
       report('CLOSED', false, 0, 0);
     }
     if (use().isTransaction) {
-      // SQL-5：atomic() 是唯一的事务入口，不接管 exec() 开启的事务。
+      // SQL-5、SQL-14：atomic() 只在自己开启的写事务中执行，不接管 exec() 或 read() 开启的事务。
       report('FAILED', false, 0, 0);
-      throw new TypeError('sqlite atomic() inside a transaction started by exec()');
+      throw new TypeError('sqlite atomic() inside a transaction it did not start');
     }
     const submitted = performance.now();
     try {
@@ -242,6 +246,35 @@ export function openSqlite(options: {
     } finally {
       report(outcome, true, began - submitted, performance.now() - began);
     }
+  }
+
+  // SQL-14：延迟的 BEGIN 不取写锁，事务中的读取共用一个快照；已在事务中时沿用它。
+  function read<T>(work: () => T): T {
+    if (ready().isTransaction) {
+      return synchronous(work());
+    }
+    db.exec('BEGIN');
+    let result: T;
+    try {
+      result = synchronous(work());
+    } catch (error) {
+      // SQL-14：回滚后原样抛出；回调关闭了连接或自行结束了读事务时，没有可回滚的。
+      if (!closed && db.isTransaction) {
+        db.exec('ROLLBACK');
+      }
+      throw error;
+    }
+    const connection = use(); // 回调关闭了连接后正常返回：CLOSED（SQL-10）
+    try {
+      connection.exec('COMMIT');
+    } catch (error) {
+      // SQL-14：回调写过而提交失败时事务仍开着，回滚后原样抛出，连接不留在事务中。
+      if (connection.isTransaction) {
+        connection.exec('ROLLBACK');
+      }
+      throw error;
+    }
+    return result;
   }
 
   function prepare<Row = Record<string, SqlValue>>(
@@ -294,6 +327,7 @@ export function openSqlite(options: {
     prepare,
     exec: (sql) => ready().exec(sql),
     atomic,
+    read,
     dataVersion: () => Number(prepare('PRAGMA data_version').get()!.data_version),
     async backup(targetPath) {
       use();

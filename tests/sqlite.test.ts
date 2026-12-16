@@ -612,6 +612,151 @@ describe('sqlite', () => {
     expect(values(connection)).toEqual(['later']);
   });
 
+  test('SQL-14 read 回调中的读取看到同一时刻已提交的内容，另一连接在两次读取之间提交的行回调结束后才看得到', () => {
+    const connection = table(open());
+    insert(connection, 'first');
+    const other = open();
+    const seen: string[][] = [];
+    const result = connection.read(() => {
+      seen.push(values(connection));
+      other.atomic(() => insert(other, 'second'));
+      seen.push(values(connection));
+      return 'done';
+    });
+    expect(result).toBe('done');
+    expect(seen).toEqual([['first'], ['first']]);
+    expect(connection.inTransaction).toBe(false);
+    expect(values(connection)).toEqual(['first', 'second']);
+  });
+
+  test('SQL-14 另一连接在两次读取之间删除表，回调中的第二次读取不报错，读到的是旧内容', () => {
+    const connection = table(open());
+    insert(connection, 'kept');
+    const other = open();
+    const count = () => connection.prepare<{ n: number }>('SELECT count(*) AS n FROM t').get()!.n;
+    const seen = connection.read(() => {
+      const before = values(connection);
+      other.exec('DROP TABLE t');
+      // 缓存中的语句与删表后才准备的语句都读快照里的表。
+      return [before, values(connection), count()];
+    });
+    expect(seen).toEqual([['kept'], ['kept'], 1]);
+    expect(() => values(connection)).toThrow(/no such table/);
+  });
+
+  test('SQL-14 read 用延迟的 BEGIN，不取写锁：另一连接持有写锁时立即读到已提交的内容', () => {
+    const connection = table(open({ busyTimeoutMs: 1000 }));
+    insert(connection, 'x');
+    const writer = open();
+    writer.exec('BEGIN IMMEDIATE');
+    insert(writer, 'uncommitted');
+    const started = performance.now();
+    expect(connection.read(() => values(connection))).toEqual(['x']);
+    expect(performance.now() - started).toBeLessThan(500);
+    writer.exec('ROLLBACK');
+  });
+
+  test('SQL-14 回调抛错时回滚并原样抛出，回调返回 Promise 或 thenable 时回滚并抛 TypeError，签名在类型上拒绝 Promise', () => {
+    const connection = table(open());
+    insert(connection, 'x');
+    const failure = new Error('read failed');
+    expect(
+      thrown(() =>
+        connection.read(() => {
+          values(connection);
+          throw failure;
+        })
+      )
+    ).toBe(failure);
+    expect(connection.inTransaction).toBe(false);
+    // @ts-expect-error SQL-14：签名拒绝异步回调
+    expect(() => connection.read(async () => values(connection))).toThrow(TypeError);
+    expect(connection.inTransaction).toBe(false);
+    // biome-ignore lint/suspicious/noThenProperty: SQL-14 要求拒绝的正是这种 thenable
+    const thenable = { then() {} };
+    expect(() => connection.read(() => thenable)).toThrow(TypeError);
+    expect(connection.inTransaction).toBe(false);
+    // 同步回调的返回类型照常推断。
+    const count: number = connection.read(() => values(connection).length);
+    expect(count).toBe(1);
+  });
+
+  test('SQL-14 已在事务中时直接执行回调，回调中调用 atomic 抛 TypeError，事务已被结束时按 SQL-13 不执行', () => {
+    const connection = table(open());
+    // atomic 回调中：读到本事务未提交的写入，不另开事务。
+    connection.atomic(() => {
+      insert(connection, 'pending');
+      expect(connection.read(() => values(connection))).toEqual(['pending']);
+    });
+    const other = open();
+    connection.read(() => {
+      const before = values(connection);
+      other.atomic(() => insert(other, 'later'));
+      // 嵌套的 read 沿用外层的读事务，看到同一时刻的内容。
+      expect(connection.read(() => values(connection))).toEqual(before);
+      expect(() => connection.atomic(() => insert(connection, 'inside-read'))).toThrow(TypeError);
+    });
+    expect(values(connection)).toEqual(['pending', 'later']);
+    connection.atomic(() => insert(connection, 'after'));
+    expect(values(connection)).toEqual(['pending', 'later', 'after']);
+    // 直接执行时同样拒绝返回 Promise 或 thenable 的回调，外层事务照常回滚。
+    // biome-ignore lint/suspicious/noThenProperty: SQL-14 要求拒绝的正是这种 thenable
+    const thenable = { then() {} };
+    connection.atomic(() => {
+      expect(() => connection.read(() => thenable)).toThrow(TypeError);
+      // @ts-expect-error SQL-14：签名拒绝异步回调
+      expect(() => connection.read(async () => 1)).toThrow(TypeError);
+    });
+    // 事务已被回调结束的 atomic 回调中：按 SQL-13 不执行，不另开读事务。
+    let inner: unknown;
+    let ran = false;
+    thrown(() =>
+      connection.atomic(() => {
+        insert(connection, 'committed');
+        connection.exec('COMMIT');
+        inner = thrown(() =>
+          connection.read(() => {
+            ran = true;
+          })
+        );
+      })
+    );
+    expect(isFault(inner, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(ran).toBe(false);
+  });
+
+  test('SQL-14 read 不上报事实，只读连接也能用，回调中关闭或关闭后调用得到 CLOSED', async () => {
+    const facts: Fact[] = [];
+    const writer = table(open({ onFact: (f) => facts.push(f) }));
+    insert(writer, 'x');
+    expect(writer.read(() => values(writer))).toEqual(['x']);
+    expect(facts).toEqual([]);
+    const reader = open({ mode: 'read' });
+    expect(reader.read(() => values(reader))).toEqual(['x']);
+    const closed = (e: unknown) => isFault(e, 'CLOSED');
+    expect(() =>
+      reader.read(() => {
+        values(reader);
+        void reader.close().catch(() => {});
+      })
+    ).toThrow(expect.toSatisfy(closed));
+    await writer.close();
+    expect(() => writer.read(() => 1)).toThrow(expect.toSatisfy(closed));
+  });
+
+  test('SQL-14 回调中写入而提交失败时回滚并原样抛出，连接不留在事务中', () => {
+    // delete 日志模式下另一个连接持有读锁：提交要等它释放，超过 busyTimeoutMs 后失败，事务仍开着。
+    const connection = table(open({ journalMode: 'delete', busyTimeoutMs: 50 }));
+    const reader = open({ journalMode: 'delete' });
+    reader.exec('BEGIN');
+    values(reader);
+    const error = thrown(() => connection.read(() => insert(connection, 'written')));
+    expect((sqliteErrorCode(error) ?? 0) & 0xff).toBe(5);
+    expect(connection.inTransaction).toBe(false);
+    reader.exec('COMMIT');
+    expect(values(connection)).toEqual([]);
+  });
+
   test('SQL-9 COMMIT 因 I/O 错误失败而事务已被 SQLite 结束，得到 OUTCOME_UNKNOWN，新连接看不到写入，重提得到 applied', async () => {
     const path = join(dir, 'db.sqlite');
     const setup = open({ path });

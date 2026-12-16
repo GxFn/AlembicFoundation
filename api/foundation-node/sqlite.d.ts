@@ -19,6 +19,7 @@ export interface SqliteConnection {
     }): Statement<Row>;
     exec(sql: string): void;
     atomic<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;
+    read<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;
     dataVersion(): number;
     backup(targetPath: string): Promise<void>;
     close(): Promise<void>;

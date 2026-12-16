@@ -342,6 +342,7 @@ interface SqliteConnection {
     options?: { bigints?: boolean; arrays?: boolean }): Statement<Row>;
   exec(sql: string): void;
   atomic<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;   // 类型上拒绝返回 Promise 的回调
+  read<T>(work: () => T extends PromiseLike<unknown> ? never : T): T;     // 读快照，同样拒绝返回 Promise 的回调
   dataVersion(): number;
   backup(targetPath: string): Promise<void>;
   close(): Promise<void>;
@@ -370,6 +371,7 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-11` `dataVersion()` 只在其他连接提交后变化。它只能提示“有变化”，不能当作业务版本号。
 - `SQL-12` `backup()` 用自己的只读连接复制某一时刻已提交的完整内容，副本可独立打开且完整性检查通过。本连接的事务与并发写入不影响备份，可以在 `atomic()` 回调中调用，只读连接也可以作为来源。等待读锁超过 `busyTimeoutMs` 得到 `BUSY`。先写目标所在目录的临时文件，成功后改名替换目标；失败时删除临时文件，目标路径保持原状。`':memory:'` 连接调用时抛 `TypeError`（以拒绝报告）。
 - `SQL-13` 事务在回调执行期间被结束后，经本连接执行的语句（`Statement` 的三个方法与 `exec()`）不再执行，抛 `OUTCOME_UNKNOWN`，直到最外层 `atomic()` 返回。回调后续的语句不会以自动提交方式生效。
+- `SQL-14` `read()` 不在事务中时用 `BEGIN`（延迟）开启读事务，回调中的读取都看到同一时刻已提交的内容，结束时提交；回调抛错或提交失败时回滚并原样抛出。已在事务中（包括 `atomic()` 回调中）时直接执行回调；在事务已被结束的 `atomic()` 回调中调用时，按 `SQL-13` 抛 `OUTCOME_UNKNOWN`。回调返回 Promise 时回滚并抛 `TypeError`，签名在类型上拒绝这样的回调，与 `SQL-6` 相同；回调中调用 `atomic()` 抛 `TypeError`，与 `SQL-5` 相同。关闭后调用得到 `CLOSED`。`read()` 不上报事实。读事务中的写入由 SQLite 决定是否升级为写事务，应改用 `atomic()`。
 
 除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。写入应放在 `atomic()` 中。`atomic()` 之外直接执行的语句以自动提交方式运行，错误原样抛出，包括锁等待超时；抛错时写入可能已经生效，例如用 `RETURNING` 读回超出安全整数的值。
 
