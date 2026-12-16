@@ -410,6 +410,8 @@ function createReceipts(connection: SqliteConnection): {
 
 凭据保存在同一数据库的 `foundation_operation_receipt` 表中，表名与结构属于 Foundation，宿主不直接读写。`createReceipts` 在表不存在时建表，需要取一次写锁，等待超时得到 `BUSY`。在 `work` 中用同一标识再次调用 `commitOnce` 属于调用方错误：外层写凭据时违反唯一约束，全部回滚。
 
+`T` 限定为 JSON 值：没有索引签名的 `interface` 不能直接作为 `T`，请用 `type` 别名。泛型转发时要带上同样的约束（`T extends JsonValue | undefined`）。
+
 **保留期必须长于上层可能重新提交的最长时间。** 标识和指纹由 Core 定义，保留期由宿主决定。
 
 `OUTCOME_UNKNOWN` 的标准处置由此固定为：用同一个标识重新提交。没有使用 `commitOnce` 的写入，仍需自行核对。
