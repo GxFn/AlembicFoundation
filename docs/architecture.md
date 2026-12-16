@@ -357,7 +357,7 @@ function openSqlite(options: {
 function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误码
 ```
 
-- `SQL-1` 只读打开时，文件不存在则失败且不创建任何文件，任何写入都失败。可写打开且 `create` 为假时，文件不存在同样失败且不创建，判断与打开之间没有时间差。
+- `SQL-1` 只读打开时，文件不存在则失败且不创建任何文件，连接不会改动数据库文件（临时表不属于数据库文件）。可写打开且 `create` 为假时，文件不存在同样失败且不创建，判断与打开之间没有时间差。`readOnly` 表示打开时请求的模式。
 - `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用。
 - `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
 - `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
@@ -371,11 +371,11 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-12` `backup()` 用自己的只读连接复制某一时刻已提交的完整内容，副本可独立打开且完整性检查通过。本连接的事务与并发写入不影响备份，可以在 `atomic()` 回调中调用，只读连接也可以作为来源。等待读锁超过 `busyTimeoutMs` 得到 `BUSY`。先写目标所在目录的临时文件，成功后改名替换目标；失败时删除临时文件，目标路径保持原状。`':memory:'` 连接调用时抛 `TypeError`（以拒绝报告）。
 - `SQL-13` 事务在回调执行期间被结束后，经本连接执行的语句（`Statement` 的三个方法与 `exec()`）不再执行，抛 `OUTCOME_UNKNOWN`，直到最外层 `atomic()` 返回。回调后续的语句不会以自动提交方式生效。
 
-除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。
+除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。写入应放在 `atomic()` 中。`atomic()` 之外直接执行的语句以自动提交方式运行，错误原样抛出，包括锁等待超时；抛错时写入可能已经生效，例如用 `RETURNING` 读回超出安全整数的值。
 
 连接是同步的，会阻塞所在线程。大批写入、全量扫描和建索引，应由宿主把连接放进 `/worker` 的入口文件中执行。`/sqlite` 不自行创建线程。
 
-已知限制：进程在备份途中被杀死时，临时文件留在目标目录。
+已知限制：绑定的字符串中的孤立代理项会被 `node:sqlite` 替换为 U+FFFD。以 `write` 打开操作系统层面只读的文件时，WAL 模式在打开时失败，delete 模式打开成功、写入时得到 SQLite 的只读错误。进程在备份途中被杀死时，临时文件留在目标目录。
 
 ### 5.11 receipts
 

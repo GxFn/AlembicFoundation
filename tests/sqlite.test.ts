@@ -71,7 +71,7 @@ function thrown(run: () => unknown): Error & { cause?: unknown } {
 }
 
 describe('sqlite', () => {
-  test('SQL-1 只读或不创建时文件不存在则失败且不建文件，只读连接写入失败', async () => {
+  test('SQL-1 只读或不创建时文件不存在则失败且不建文件，只读连接不改动数据库文件', async () => {
     const missing = join(dir, 'missing.sqlite');
     expect(() => open({ path: missing, mode: 'read' })).toThrow();
     expect(() => open({ path: missing, mode: 'write', create: false })).toThrow();
@@ -91,6 +91,13 @@ describe('sqlite', () => {
     expect(sqliteErrorCode(error)).toBe(8);
     expect(() => reader.atomic(() => insert(reader, 'c'))).toThrow();
     expect(open({ create: false }).readOnly).toBe(false);
+    // 临时表在临时库中，不属于数据库文件：只读连接可以用，数据库文件不变。
+    const files = () => ['db.sqlite', 'db.sqlite-wal'].map((f) => readFileSync(join(dir, f)));
+    const before = files();
+    reader.exec('CREATE TEMP TABLE scratch(x)');
+    reader.prepare('INSERT INTO scratch VALUES (?)').run(1);
+    expect(reader.prepare('SELECT x FROM scratch').all()).toEqual([{ x: 1 }]);
+    expect(files()).toEqual(before);
   });
 
   test('SQL-2 打开后外键、锁等待和日志模式已生效，打开途中失败先关闭连接', async () => {

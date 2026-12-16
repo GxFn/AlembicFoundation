@@ -146,7 +146,7 @@
       "imports": ["node:sqlite", "node:fs/promises", "node:url", "@alembic/foundation/fault"],
       "faults": ["BUSY", "CLOSED", "OUTCOME_UNKNOWN"],
       "contracts": {
-        "SQL-1": "只读或不创建时文件不存在则失败且不建文件，只读连接任何写入都失败",
+        "SQL-1": "只读或不创建时文件不存在则失败且不建文件，判断与打开无时间差，只读连接不改动数据库文件，readOnly 表示请求的模式",
         "SQL-2": "打开后外键、锁等待和日志模式已生效，打开途中失败先关闭连接再抛错，:memory: 的日志模式固定为 memory",
         "SQL-3": "run 的 lastInsertRowid 总是 bigint、changes 总是 number，写入生效后不因行号过大抛错",
         "SQL-4": "读取默认 number 且超出安全整数抛错，bigints 返回 bigint，arrays 按列顺序返回数组",
