@@ -1059,7 +1059,7 @@ describe('search', () => {
     ]);
     expect(ids(index.search({ terms: ['cache'], limit: 1, weights: { body: 10 } }))).toEqual(['b']);
 
-    // 只取自有属性：继承来的值不算，取到的值须为有限的非负数。
+    // 只取自有属性：继承来的值不算，取到的值须为 0 到 1000000 之间的数。
     const inherited = Object.create({ title: 10 }) as { title: number };
     expect(index.search({ terms: ['cache'], limit: 20, weights: inherited })).toEqual(
       index.search({ terms: ['cache'], limit: 20 })
@@ -1070,11 +1070,24 @@ describe('search', () => {
       Number.NEGATIVE_INFINITY,
       -1,
       -1e-9,
+      // 上限 1000000：此前取 1e308 时 BM25 的中间值溢出，score 不再是有限数。
+      1e308,
+      Number.MAX_VALUE,
+      1_000_000.0000001,
     ]) {
       expect(
         () => index.search({ terms: ['cache'], limit: 5, weights: { body: value } }),
         String(value)
       ).toThrow(RangeError);
+    }
+    // 恰好 1000000 可以，所有字段都取上限时 score 仍是有限数。
+    for (const weights of [{ title: 1_000_000 }, { title: 1_000_000, body: 1_000_000 }]) {
+      const result = index.search({ terms: ['cache', 'sqlite'], limit: 20, weights });
+      expect(result.status === 'ok' && result.hits.length).toBeGreaterThan(0);
+      expect(
+        result.status === 'ok' && result.hits.every((hit) => Number.isFinite(hit.score)),
+        JSON.stringify(weights)
+      ).toBe(true);
     }
     for (const value of [undefined, '2', null]) {
       const weights = { title: value } as unknown as { title: number };

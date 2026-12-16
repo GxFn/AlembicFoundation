@@ -340,12 +340,12 @@ export function openTextIndexes(
           checkLimit(limit);
           checkTokens(terms);
           // FTS-3：只取自有属性，字段名与 Object.prototype 的成员同名时不会读到继承的函数；
-          // 非有限的权重让 score 成为 Infinity 或 null，负数让命中越多分数越低。
+          // 负数让命中越多分数越低；BM25 按命中累加权重，过大（如 1e308）时溢出，score 不再有限。
           const scale = fields.map((field) =>
             weights !== undefined && Object.hasOwn(weights, field) ? weights[field] : 1
           );
-          if (!scale.every((value) => Number.isFinite(value) && value! >= 0)) {
-            throw new RangeError('search weights must be finite and non-negative');
+          if (!scale.every((value) => typeof value === 'number' && value >= 0 && value <= 1e6)) {
+            throw new RangeError('search weights must be numbers from 0 to 1000000');
           }
           // IDX-4：among 在读取索引之前只迭代一次，它的方法不会在读快照中被调用。
           const allowed = among === undefined ? undefined : JSON.stringify([...among]);
