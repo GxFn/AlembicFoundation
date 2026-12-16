@@ -90,8 +90,12 @@ if (mode === 'emfile') {
   // 每种结束方式之后，进程里不应再有本模块留下的监听器、定时器、句柄。
   const plain = join(dir, 'plain-file');
   writeFileSync(plain, 'x');
-  const turns = async () => {
-    for (let i = 0; i < 3; i++) {
+  // spawn 失败时，Node 自己关闭为 stdout、stderr 建的管道：读到 EOF、关闭写端、再关闭句柄，
+  // 要过几轮事件循环，负载下实测可达数百轮。所以等到资源清空，最多 1 秒。本模块真正遗留的
+  // 定时器（2 秒的宽限期、每 10 ms 一次的查询）与被占住的管道过了 1 秒仍在。
+  const quiet = async () => {
+    const until = performance.now() + 1000;
+    while (process.getActiveResourcesInfo().length > 0 && performance.now() < until) {
       await new Promise((resolve) => setImmediate(resolve));
     }
   };
@@ -105,7 +109,7 @@ if (mode === 'emfile') {
     }
     const outcome = await settle(promise);
     const ms = Math.round(performance.now() - t0);
-    await turns();
+    await quiet();
     report.push({
       label,
       ms,
