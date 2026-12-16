@@ -104,10 +104,18 @@ function checkKeys(...keys: string[]) {
     throw new TypeError('search ids and revisions must be well-formed UTF-16');
   }
 }
-// FTS-1：空词元、含空白或 U+0000 的词元会被 FTS5 切分或改变查询语义，孤立代理项会被换成 U+FFFD。
+// FTS-1：空词元、含空白（Unicode White_Space）或 U+0000 的词元会被 FTS5 切分或改变查询语义，
+// 孤立代理项会被换成 U+FFFD；FTS5 把超过 32768 字节的词元截断，前缀相同的不同词元因此混同。
 function checkTokens(tokens: readonly string[]) {
-  if (tokens.some((token) => token === '' || /[\s\0]/.test(token) || !token.isWellFormed())) {
-    throw new TypeError('search token is empty, ill-formed or contains whitespace or U+0000');
+  const bad = (token: string) =>
+    token === '' ||
+    /[\p{White_Space}\0]/u.test(token) ||
+    !token.isWellFormed() ||
+    Buffer.byteLength(token) > 32768;
+  if (tokens.some(bad)) {
+    throw new TypeError(
+      'search token is empty, ill-formed, over 32768 bytes or has whitespace or U+0000'
+    );
   }
   return tokens.join(' ');
 }

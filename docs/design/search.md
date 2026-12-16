@@ -21,7 +21,8 @@
 - 表名只由调用方给出的 `name` 和自算的十六进制 id 组成。登记表 `<name>_text`、`<name>_vector` 每行一个身份：`serial`（自增，删除后不复用）、`id`、`identity`（规范化 JSON）、`ready`、`version`。全文每个索引两张表：文档表 `<name>_text_<id>` 存 `doc`（整数主键，即 FTS 的 rowid）、`id`、`revision`；FTS5 表 `<name>_text_<id>_fts` 的列按字段次序命名为 `c0`、`c1`……。向量每个索引一张表 `<name>_vector_<id>`，存 `id`、`revision`、`vector`（float32 原始字节）、`norm`。`drop` 只处理已登记的 id，未登记的字符串不会拼进 SQL。
 - 身份的规范化 JSON：只取接口列出的字段，键按字母序，`fields` 保持调用方给出的次序。字段次序决定列与权重的对应，次序不同即为不同身份。
 - `name` 与身份在入口校验（`IDX-10`），范围按实测会出错的取值：`sqlite` 与 `sqlite_` 开头的名字在建表时得到 “object name reserved for internal use”；空的 `fields` 在建表时得到 “vtable constructor failed”；1,000 个字段时写入成功，搜索得到 “too many arguments on function bm25”（999 个可以）；`dimension` 为 0、负数或非整数时任何向量都写不进去，`NaN` 与 `Infinity` 还得到同一个 id。重复的字段名 SQLite 并不拒绝（列按位置命名），但同一组词元与权重会计两次，按裁定一并拒绝。
-- FTS5 表使用 `content=''`、`contentless_delete=1`、`tokenize="unicode61 remove_diacritics 0 categories 'L* M* N* P* S* Z* C*' separators ' '"`。设计稿原为 `categories 'L* M* N* P* S* Co'`，实测会把零宽连接符组成的表情、软连字符、零宽空格、词连接符、U+180E 切开，违反 `FTS-1`。现在只有 U+0020 是分隔符，而含空白的词元在写入前已被拒绝。
+- FTS5 表使用 `content=''`、`contentless_delete=1`、`tokenize="unicode61 remove_diacritics 0 categories 'L* M* N* P* S* Z* C*' separators ' '"`。设计稿原为 `categories 'L* M* N* P* S* Co'`，实测会把零宽连接符组成的表情、软连字符、零宽空格、词连接符、U+180E 切开，违反 `FTS-1`。现在只有 U+0020 是分隔符，而含空白的词元在写入前已被拒绝。“空白”按 Unicode 的 `White_Space` 属性判断：JavaScript 的 `\s` 多了 U+FEFF、少了 U+0085，前者不是空白，后者是。
+- FTS5 把超过 32,768 字节的词元截断（写入与查询都是），前 32,768 字节相同的不同词元成为同一个索引词（评审 p10、挑错 long-token：ASCII 在 32,768 个字符处，汉字在 10,922 个字符处开始混同）。`FTS-1` 按 UTF-8 字节数在入口拒绝。
 - 查询词元按 `FTS-1` 的规则校验，用双引号包裹，内部双引号加倍，以 `OR` 连接。含空格的词元加引号后会变成短语查询，所以也抛 `TypeError`。`bm25()` 按字段次序传入权重，取负值作为 `score`。
 - `among` 在读快照开始之前迭代一次（`IDX-4`）：全文转成 JSON 数组传给 `json_each`，用 `d.id IN (SELECT value FROM json_each(?))` 联表过滤；向量复制成自己的 `Set` 再逐行查。调用方的 `has` 与迭代器都不会在读快照中执行，在其中写入同一连接也不会因 `SQL-14` 抛 `TypeError`。全文多取一条，据此判断 `exhausted`。
 - 向量原样保存 float32 分量与双精度范数。设计稿原为“存归一化后的 float32”：实测近似重复的向量（余弦相差约 1e-8）预先归一化后，300 次查询中有 151 次前 10 名与双精度暴力计算不一致，违反 `VEC-2`；改为查询向量在双精度下归一化、点积按双精度累加再乘范数倒数后，300 次全部一致。
@@ -38,6 +39,7 @@
 ### 已知限制
 
 - 大小写折叠用的是 FTS5 内置的 Unicode 6.1 数据：之后新增的大小写对（如格鲁吉亚文 Mtavruli 与 Mkhedruli、切罗基文大小写）不折叠，与 JavaScript 的 `toLowerCase()` 不同。研究报告第 2 节记载 Core 分词器已转小写，影响限于不经 Core 分词的调用方。
+- 32,768 字节的上限按调用方给出的词元计算，而 FTS5 截断的是折叠之后的结果。少数字符折叠后编码变长，例如 U+023A 折叠为 U+2C65（2 字节变 3 字节）：12,000 个 U+023A 加一个 `x`（24,001 字节）与加一个 `y` 的词元实测混同。按折叠后的长度检查需要复刻 FTS5 的 Unicode 6.1 折叠表；按最坏的 1.5 倍把上限降到 21,845 字节可以避免，但与裁定的上限不同，待定。
 
 ## 3 实测依据（macOS arm64，Node 26.13.1）
 

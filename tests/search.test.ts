@@ -826,7 +826,7 @@ describe('search', () => {
     expect(vectors.list()).toEqual([]);
   });
 
-  test('FTS-1 词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构时抛 TypeError 且不写入', () => {
+  test('FTS-1 词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构、超过 32768 字节时抛 TypeError 且不写入', () => {
     const connection = open();
     const index = openTextIndexes(connection, { name: 'kb' }).use({
       fields: ['body'],
@@ -845,6 +845,12 @@ describe('search', () => {
       'x\u180Ey', // 蒙古文元音分隔符
       'v1.2.3',
       'x\uFFFD',
+      'a\uFEFFb', // U+FEFF 不是 Unicode 空白，JavaScript 的 \s 却包括它
+      // FTS5 单个词元最多 32768 字节：恰好 32768 字节的词元原样保存，只差最后一个字符的不会混同。
+      `${'x'.repeat(32767)}a`,
+      `${'x'.repeat(32767)}b`,
+      `${'网'.repeat(10922)}ab`,
+      '\u{1F600}'.repeat(8192),
     ];
     tokens.forEach((token, i) => {
       index.put({ id: `d${i}`, revision: 'r1', terms: { body: [token] } });
@@ -852,7 +858,7 @@ describe('search', () => {
     index.markReady();
     const find = (term: string) => ids(index.search({ terms: [term], limit: 50 }));
     tokens.forEach((token, i) => {
-      expect(find(token), token).toEqual([`d${i}`]);
+      expect(find(token), token.slice(0, 20)).toEqual([`d${i}`]);
     });
     expect(find('MY_FUNC')).toEqual(['d0']);
     expect(find('C++')).toEqual(['d1']);
@@ -876,16 +882,27 @@ describe('search', () => {
     }
 
     // U+0000 与孤立代理项：FTS5 会在 U+0000 处切开词元、截断查询，node:sqlite 会把孤立代理项换成 U+FFFD。
-    const rejected = ['', ' ', 'a b', 'a\tb', 'a\nb', 'a\u00A0b', 'a\u3000b', 'a\u2028b'];
+    const rejected = [
+      '',
+      ' ',
+      'a b',
+      'a\tb',
+      'a\nb',
+      'a\u00A0b',
+      'a\u3000b',
+      'a\u2028b',
+      'a\u0085b',
+    ];
     rejected.push('\u0000', 'a\u0000b', 'x\uD83D', '\uDE00');
+    // 超过 32768 字节的词元会被截断，与前缀相同的词元混同。
+    rejected.push('x'.repeat(32769), '网'.repeat(10923), `${'\u{1F600}'.repeat(8192)}a`);
     for (const bad of rejected) {
+      const label = JSON.stringify(bad.slice(0, 20));
       expect(
         () => index.put({ id: 'bad', revision: 'r1', terms: { body: ['ok', bad] } }),
-        JSON.stringify(bad)
+        label
       ).toThrow(TypeError);
-      expect(() => index.search({ terms: ['ok', bad], limit: 1 }), JSON.stringify(bad)).toThrow(
-        TypeError
-      );
+      expect(() => index.search({ terms: ['ok', bad], limit: 1 }), label).toThrow(TypeError);
     }
     expect(index.verify([{ id: 'bad', revision: 'r1' }]).missing).toEqual(['bad']);
     // 第一次写入就被拒绝时，连表都不建。
