@@ -14,7 +14,8 @@ const rules = [
   ['home directory', new RegExp(literal(homedir()))],
 ];
 const user = userInfo().username;
-if (user.length >= 3) {
+// CI 机器的用户名是通用词（runner），会误伤同名依赖，也不是任何人的信息。
+if (user.length >= 3 && !process.env.CI) {
   rules.push(['user name', new RegExp(`\\b${literal(user)}\\b`, 'i')]);
 }
 
