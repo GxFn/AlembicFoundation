@@ -156,11 +156,24 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | process | 描述符耗尽时宿主崩溃；`spawn` 同步抛错时没有事实（挑错 p2、p3） | 改写 `PROC-7`：先注册 `error`，没有 stdio 时不挂监听；同步抛错记 `FAILED` 后原样拒绝 |
 | 2026-12-15 | process | 超限后仍保留数据块；结果引用共享池（挑错 p4、p9） | `PROC-6` 补充：超限后不再保留输出块，`stdout`、`stderr` 复制进恰好大小的 `Uint8Array` |
 | 2026-12-15 | process | macOS 上首进程成为僵尸时的 `EPERM` 分支能否稳定触发 | 能：阻塞事件循环直到首进程成为僵尸再取消，SIGTERM 与 `kill(-pid, 0)` 都得到 `EPERM`。保留并补测试 |
-| 2026-12-15 | git | 设计列出的 `-c` 覆盖挡不住过滤器 | 实测 `status`、`diff-index -p` 会运行 `filter.<名>.clean`/`process`，违反 `GIT-3`。先列出 filter 驱动再逐个清空。代价：LFS 过滤器不运行，见 `design/runtime.md` 第 3 节 |
-| 2026-12-15 | git | 调用方给出的路径与修订 | 全部命令加 `--literal-pathspecs`，修订前加 `--end-of-options` |
+| 2026-12-15 | git | 设计列出的 `-c` 覆盖挡不住过滤器 | 实测 `status`、`diff-index -p` 会运行 `filter.<名>.clean`/`process`，违反 `GIT-3`。先列出 filter 驱动再逐个清空。代价：LFS 过滤器不运行，见 `design/runtime.md` 第 3 节（裁定修改：覆盖改用 `GIT_CONFIG_*` 环境变量传递，见下方） |
+| 2026-12-15 | git | 调用方给出的路径与修订 | 全部命令加 `--literal-pathspecs`，修订前加 `--end-of-options`（裁定修改：改用等价的 `GIT_LITERAL_PATHSPECS=1`） |
 | 2026-12-15 | git | `.git` 目录内或裸仓库算不算“不在工作树内” | 算，`openRepository` 得到 `null` |
 | 2026-12-15 | git | `readBlob` 的路径是目录或子模块 | 返回 `null` |
 | 2026-12-15 | git | `gitFailure().command` 的内容 | 只含子命令名，不含参数 |
+| 2026-12-15 | git | 宿主 Git 的最低版本 | 2.31（`--path-format`、`GIT_CONFIG_COUNT`、`ls-files --deduplicate`）；部分克隆的防护依赖 `GIT_NO_LAZY_FETCH`（2.45 起及 2.39.4 等安全更新）。写入架构 5.13 |
+| 2026-12-15 | git | 部分克隆按需下载对象，写入 `.git/objects/pack` 并运行 `remote.origin.uploadpack`（挑错 g5） | 环境加 `GIT_NO_LAZY_FETCH=1`；`GIT-1` 补充：缺失的对象不下载，需要它们的调用抛错 |
+| 2026-12-15 | git | 子模块自己配置的过滤器会运行（评审 p2b）；`submodule.<名>.ignore` 隐藏子模块的提交变化（挑错 g12） | 改写 `GIT-6`：`status`、`diff-index`、`diff-tree` 都带 `--ignore-submodules=dirty`，只报告子模块所指提交的变化 |
+| 2026-12-15 | git | 驱动名含 `=` 时 `-c` 覆盖失效（评审 p3） | 所有配置覆盖改用 `GIT_CONFIG_COUNT`、`GIT_CONFIG_KEY_<n>`、`GIT_CONFIG_VALUE_<n>`；`--no-optional-locks`、`--literal-pathspecs` 改用等价的环境变量，隔离只有一种机制 |
+| 2026-12-15 | git | `status.showStash` 的 `# stash` 头部行被当成条目（挑错 g1） | 解析器跳过以 `#` 开头的头部行 |
+| 2026-12-15 | git | 改变补丁格式的 diff 配置（挑错 g3） | 逐项实测，固定 `diff.suppressBlankEmpty=false`、`diff.indentHeuristic=true`、`core.bigFileThreshold=512m`；`core.abbrev` 属于内容，不固定。清单见 `design/runtime.md` 第 3 节 |
+| 2026-12-15 | git | `renameLimit` 配置把改名拆成删除加新增（挑错 g2） | 改写 `GIT-5`：`diff.renameLimit`、`status.renameLimit` 固定为 1000 |
+| 2026-12-15 | git | `readBlob('d/')`、`readBlob('.')` 返回别的文件（挑错 g6） | `GIT-8` 补充：只读取路径逐字节相同的条目；结果与 `undecodable` 独占缓冲区 |
+| 2026-12-15 | git | 改名一侧无法解码时另一侧丢失（挑错 g7） | `GIT-4` 补充：两个原始路径都放进 `undecodable` |
+| 2026-12-15 | git | 分支指向缺失的对象时被当成尚无提交（评审 p7） | `GIT-7` 补充：只有分支引用不存在才是尚无提交。先 `rev-parse -q --verify HEAD`，再不带 `-q` 取 `HEAD^{commit}`。实测引用文件的内容不是对象名时，Git 视同引用不存在 |
+| 2026-12-15 | git | 冲突中的路径在 `listFiles('tracked')` 里重复（挑错 g13）；`listFiles('ignored')` 展开被忽略的目录 | `--deduplicate`；`--directory`，并跳过实测仍会列出的目录内文件 |
+| 2026-12-15 | git | 仓库根的路径含换行时 `openRepository` 抛 ENOENT（挑错 g8） | 三个目录分开查询。`--path-format=absolute` 已给出真实路径，去掉 `realpath`，git 不再导入 `node:fs/promises` |
+| 2026-12-15 | git | 无作用的覆盖（按 6.1 删除） | 删去 `core.untrackedCache`、`color.ui`、`diff.noprefix`、`diff.relative`、`log.showSignature` 的覆盖与 `--no-ext-diff`、`--no-textconv`、`--no-color`；`GIT_TERMINAL_PROMPT=0` 找不到起作用的场景，删去；`LC_ALL=C` 是按英文解析 stderr 的前提，保留 |
 | 2026-12-15 | git、input | 架构第 7 节列出的允许导入多于实际所需 | 只登记实际使用的：git 不用 `node:path`，input 不用 `node:fs`、`node:path`（常量取自 `node:fs/promises`） |
 | 2026-12-15 | input | `listDirectory`、`stat` 遇到根外或名字不符的路径 | 返回 `null`，不读取根外内容 |
 | 2026-12-15 | input | `mode` 含不含类型位 | 只含权限位（`& 0o7777`），类型由 `kind` 表达 |

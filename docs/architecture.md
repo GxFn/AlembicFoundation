@@ -64,7 +64,7 @@
 - `gate → node:async_hooks`，`context → node:async_hooks`，`worker → node:worker_threads`
 - `sqlite → node:sqlite、node:fs/promises、node:url、fault`；`receipts` 没有运行时导入，只引用 `sqlite` 的类型
 - `process → node:child_process`
-- `git → process、node:fs/promises`
+- `git → process`
 - `input → node:fs/promises、node:crypto`
 
 其余模块互不导入。`import type` 不受限制。
@@ -488,14 +488,18 @@ function gitFailure(error: unknown):
   { command: string; end: ProcessEnd; stderr: string } | undefined;
 ```
 
-- `GIT-1` 不写入 `.git` 下的任何文件。测试在文件时间已过期的前提下，比对每个方法调用前后 `.git` 的全部内容与修改时间。
+- `GIT-1` 不写入 `.git` 下的任何文件。测试在文件时间已过期的前提下，比对每个方法调用前后 `.git` 的全部内容与修改时间。部分克隆中缺失的对象不会被下载，需要它们的调用抛错。
 - `GIT-2` 传入的 `env` 中所有 `GIT_*` 变量都不生效。用户的全局忽略规则仍然生效。
-- `GIT-3` 仓库、全局和系统配置不能让命令启动外部程序，也不能改变返回结果的形状。
-- `GIT-4` 中文、引号、换行、制表符和以 `-` 开头的路径原样返回。非 UTF-8 路径放进 `undecodable`，不替换、不丢弃。
-- `GIT-5` 改名检测始终开启，返回旧路径与相似度，不受用户配置影响。
-- `GIT-6` 未跟踪文件逐个列出，子模块变化总是报告并标记 `submodule`。
-- `GIT-7` `cwd` 不在工作树内时，`openRepository` 得到 `null`。HEAD 尚无提交时 `commit` 与 `tree` 为 `null`，HEAD 分离时 `ref` 为 `null`。其他失败一律抛错，不转换为空结果。
-- `GIT-8` `readBlob` 在该提交中没有此路径时返回 `null`，提交不存在时抛错。
+- `GIT-3` 仓库、全局和系统配置不能让命令启动外部程序，也不能改变结果的形状。形状指条目的字段与取值范围、补丁每一行的种类与前缀；index 行哈希的长度之类属于内容，不算。属性把文件标为二进制时，`fileDiff` 得到二进制说明，也不算。`GIT-3` 防范的是恶意仓库配置（例如随压缩包分发的 `.git/config`），针对它构造的输入都算缺陷。
+- `GIT-4` 中文、引号、换行、制表符和以 `-` 开头的路径原样返回。非 UTF-8 路径放进 `undecodable`，不替换、不丢弃。改名条目的任一路径无法解码时，整条不进 `entries`，两个原始路径都放进 `undecodable`。
+- `GIT-5` 改名检测始终开启，返回旧路径与相似度，不受用户配置影响。改名候选上限固定为 1000，超过上限时只检测内容完全相同的改名。
+- `GIT-6` 未跟踪文件逐个列出；未跟踪的嵌套仓库作为一个以 `/` 结尾的条目列出，不展开。子模块只报告所指提交的变化，并标记 `submodule`；不检查子模块内部的修改与未跟踪文件，也不在子模块中运行命令；`submodule.<名>.ignore`（仓库配置或 `.gitmodules`）不能隐藏子模块的提交变化。`listFiles('tracked')` 每个路径只出现一次（冲突中的路径不重复）；`listFiles('ignored')` 把整个被忽略的目录折叠为一个以 `/` 结尾的条目。
+- `GIT-7` `cwd` 不在工作树内时，`openRepository` 得到 `null`。HEAD 尚无提交时 `commit` 与 `tree` 为 `null`，HEAD 分离时 `ref` 为 `null`。“尚无提交”只指 HEAD 所指的分支引用不存在；引用指向缺失或损坏的对象时抛错。其他失败一律抛错，不转换为空结果。
+- `GIT-8` `readBlob` 在该提交中没有此路径时返回 `null`，提交不存在时抛错。只有 `ls-tree` 条目的路径与请求的路径逐字节相同才读取，`d/`、`d/.`、`.` 之类的写法返回 `null`。返回的内容独占缓冲区；`undecodable` 中的每个路径同样独占缓冲区，不引用整段命令输出。
+
+宿主选定的 Git 须为 2.31 及以上（`--path-format`、`GIT_CONFIG_COUNT`、`ls-files --deduplicate`）。部分克隆的防护依赖 `GIT_NO_LAZY_FETCH`（2.45 起，以及 2.39.4 等维护版本的安全更新）。
+
+`fileDiff` 的 `path` 是相对仓库根的字面路径，目录得到其下全部文件的补丁。仓库根的路径含换行时，`openRepository` 照常工作。
 
 不提供写入命令，写入直接用 `/process`。不新增错误码：Git 命令失败抛普通 Error，用 `gitFailure()` 取出子命令名、结束状态和 stderr。取消时原样抛出 `signal.reason`。多条命令之间不是原子快照，需要时点一致的调用方自行比较前后的 `head()`。
 

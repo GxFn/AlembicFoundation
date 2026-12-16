@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -176,6 +177,40 @@ describe('git', () => {
     expect(snapshot(gitDir)).not.toEqual(before);
   });
 
+  test('GIT-1 部分克隆中缺失的对象不会被下载，需要它们的调用抛错', async () => {
+    const src = repo({ 'a.txt': Array.from({ length: 40 }, (_, i) => `line ${i}\n`).join('') });
+    const first = rev(src, 'HEAD');
+    git(src, ['mv', 'a.txt', 'b.txt']);
+    appendFileSync(join(src, 'b.txt'), 'extra\n');
+    git(src, ['commit', '-qam', 'rename']);
+    git(src, ['config', 'uploadpack.allowFilter', 'true']);
+    const clone = join(base, `partial-${++dirs}`);
+    git(base, ['clone', '-q', '--filter=blob:none', `file://${src}`, clone]);
+    // 按需下载会运行这个程序，并在 .git/objects/pack 下写入新的包。
+    const uploadPack = join(base, 'upload-pack.sh');
+    writeFileSync(
+      uploadPack,
+      `#!/bin/sh\ntouch "${marks}/upload-pack"\nexec git upload-pack "$@"\n`
+    );
+    chmodSync(uploadPack, 0o755);
+    git(clone, ['config', 'remote.origin.uploadpack', uploadPack]);
+    const repository = await open(clone);
+    const head = rev(clone, 'HEAD');
+    const before = snapshot(join(clone, '.git'));
+    // a.txt 的内容只在第一个提交里，克隆时没有取回。
+    for (const needsMissing of [
+      () => repository.readBlob(first, 'a.txt', call),
+      () => repository.changedBetween(first, head, call),
+      () => repository.fileDiff('a.txt', { from: first, to: head }, call),
+    ]) {
+      const failed = await needsMissing().catch((e) => e);
+      expect(gitFailure(failed)?.end).toEqual({ kind: 'exit', code: 128 });
+    }
+    expect((await repository.listTree(head, call)).entries.map((e) => e.path)).toEqual(['b.txt']);
+    expect(snapshot(join(clone, '.git'))).toEqual(before);
+    expect(fired()).toEqual([]);
+  });
+
   test('GIT-2 env 中的 GIT_* 变量都不生效，用户的全局忽略规则仍然生效', async () => {
     const dir = repo({ 'a.txt': 'one\n', 'sub/s.txt': 's\n' });
     const other = repo({ 'other.txt': 'o\n' });
@@ -218,21 +253,25 @@ describe('git', () => {
   });
 
   test('GIT-3 仓库与全局配置不能启动外部程序，也不能改变结果形状', async () => {
+    // a.txt 的两次改动都在空行附近插入同样的块：补丁含空白上下文行，插入位置又有两种划法。
     const dir = repo({
-      'a.txt': 'one\ntwo\n',
+      'a.txt': '1\n2\na\n\nb\n3\n4\n',
+      'e.txt': 'e\n',
       'old.txt': 'line\n'.repeat(20),
       'm.bin': 'm\n',
     });
     const first = rev(dir, 'HEAD');
-    writeFileSync(join(dir, 'a.txt'), 'one\nTWO\n');
+    writeFileSync(join(dir, 'a.txt'), '1\n2\na\n\nb\na\n\nb\n3\n4\n');
     git(dir, ['mv', 'old.txt', 'new name.txt']);
-    git(dir, ['commit', '-qm', 'second']);
+    git(dir, ['commit', '-qam', 'second']);
     const head = rev(dir, 'HEAD');
-    writeFileSync(join(dir, 'a.txt'), 'one\nthree\n');
+    writeFileSync(join(dir, 'a.txt'), '1\n2\na\n\nb\na\n\nb\na\n\nb\n3\n4\n');
     mkdirSync(join(dir, 'u'));
     writeFileSync(join(dir, 'u', 'x.txt'), 'x\n');
     writeFileSync(join(dir, 'u', '中.txt'), 'y\n');
     git(dir, ['mv', 'm.bin', 'moved.bin']);
+    // 有 stash 时，status.showStash 让 status 多出头部行。
+    git(dir, ['stash', 'store', '-m', 'kept', git(dir, ['stash', 'create']).toString().trim()]);
     const repository = await open(dir);
     const everything = async () => ({
       head: await repository.head(call),
@@ -281,11 +320,20 @@ describe('git', () => {
       ['status.showUntrackedFiles', 'no'],
       ['status.renames', 'false'],
       ['diff.renames', 'false'],
+      ['status.showStash', 'true'],
+      ['diff.suppressBlankEmpty', 'true'],
+      ['diff.indentHeuristic', 'false'],
+      ['core.bigFileThreshold', '10'],
+      // 驱动名含 =：用 -c 覆盖时会在第一个 = 处被切开。
+      ['filter.x=y.clean', tool('eq-clean')],
     ];
     for (const [key, value] of local) {
       git(dir, ['config', key, value]);
     }
-    writeFileSync(join(dir, '.git', 'info', 'attributes'), '* diff=evil filter=evil\n');
+    writeFileSync(
+      join(dir, '.git', 'info', 'attributes'),
+      '* diff=evil filter=evil\ne.txt filter=x=y\n'
+    );
     // 全局配置写进临时 HOME，模块按 HOME 读取它。
     writeFileSync(
       join(home, '.gitconfig'),
@@ -295,11 +343,29 @@ describe('git', () => {
       // 让索引过期，迫使 status 与 diff-index 读取工作区内容。
       const future = new Date(Date.now() + 3_600_000);
       utimesSync(join(dir, 'a.txt'), future, future);
+      utimesSync(join(dir, 'e.txt'), future, future);
       expect(await everything()).toEqual(clean);
       expect(fired()).toEqual([]);
     } finally {
       writeFileSync(join(home, '.gitconfig'), '');
     }
+  });
+
+  test('GIT-3 子模块自己配置的过滤器不会运行', async () => {
+    const dir = repo({ 'a.txt': 'a\n' });
+    const sub = repo({ 'm.txt': 'm\n' });
+    git(dir, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'mod']);
+    git(dir, ['commit', '-qm', 'sub']);
+    // 例如在子模块里执行过 git lfs install --local：驱动只在子模块自己的配置里。
+    git(join(dir, 'mod'), ['config', 'filter.subevil.clean', tool('sub-clean')]);
+    git(join(dir, 'mod'), ['config', 'filter.subevil.required', 'true']);
+    writeFileSync(join(dir, '.git', 'modules', 'mod', 'info', 'attributes'), '* filter=subevil\n');
+    const future = new Date(Date.now() + 3_600_000);
+    utimesSync(join(dir, 'mod', 'm.txt'), future, future);
+    const repository = await open(dir);
+    expect(await repository.worktreeChanges(call)).toEqual({ entries: [], undecodable: [] });
+    expect(await repository.fileDiff('mod', 'worktree', call)).toBe('');
+    expect(fired()).toEqual([]);
   });
 
   test('GIT-4 特殊字符路径原样返回，无法按 utf-8 解码的路径放进 undecodable', async () => {
@@ -348,6 +414,8 @@ describe('git', () => {
       // 补丁头里的路径按补丁格式加引号或制表符，这里只核对内容。
       expect(await repository.fileDiff(n, 'worktree', call)).toContain('+changed\n');
     }
+    // 中文路径在补丁头里不转义（Git 默认 core.quotePath=true 会写成八进制）。
+    expect(await repository.fileDiff('中文.txt', 'worktree', call)).toContain('+++ b/中文.txt\n');
     // 路径按字面匹配，* 不是通配符。
     const star = await repository.fileDiff('star*.txt', 'worktree', call);
     expect(star).toContain('+++ b/star*.txt');
@@ -355,29 +423,68 @@ describe('git', () => {
     expect(text(await repository.readBlob(head, 'star*.txt', call))).toBe('s\n');
   });
 
-  test('GIT-5 改名检测始终开启，返回旧路径与相似度，不受用户配置影响', async () => {
-    const body = Array.from({ length: 30 }, (_, i) => `line ${i}\n`).join('');
-    const dir = repo({ 'old.txt': body });
+  test('GIT-4 改名条目的任一路径无法解码时，整条不进 entries，两个原始路径都放进 undecodable', async () => {
+    const dir = repo({ 'good.txt': Array.from({ length: 30 }, (_, i) => `line ${i}\n`).join('') });
     const first = rev(dir, 'HEAD');
-    git(dir, ['config', 'status.renames', 'false']);
-    git(dir, ['config', 'diff.renames', 'false']);
+    // 经由索引改名：去掉 good.txt，以非 UTF-8 名字加入同一个 blob。
+    const blob = rev(dir, 'HEAD:good.txt');
+    git(dir, ['update-index', '--force-remove', 'good.txt']);
+    git(
+      dir,
+      ['update-index', '--add', '--index-info'],
+      Buffer.concat([Buffer.from(`100644 ${blob}\t`), badName, Buffer.from('\n')])
+    );
+    rmSync(join(dir, 'good.txt'));
+    const repository = await open(dir);
+    const both = [new Uint8Array(badName), new TextEncoder().encode('good.txt')];
+    const changes = await repository.worktreeChanges(call);
+    expect(changes).toEqual({ entries: [], undecodable: both });
+    git(dir, ['commit', '-qm', 'rename to bad name']);
+    const between = await repository.changedBetween(first, rev(dir, 'HEAD'), call);
+    expect(between).toEqual({ entries: [], undecodable: both });
+    // 每个原始路径独占缓冲区，不引用整段命令输出。
+    for (const raw of [...changes.undecodable, ...between.undecodable]) {
+      expect(raw.buffer.byteLength).toBe(raw.byteLength);
+    }
+  });
+
+  test('GIT-5 改名检测始终开启，返回旧路径与相似度，不受用户配置影响', async () => {
+    const body = (tag: string) =>
+      Array.from({ length: 30 }, (_, i) => `${tag} line ${i}\n`).join('');
+    const dir = repo({ 'old.txt': body('a'), 'second.txt': body('b') });
+    const first = rev(dir, 'HEAD');
+    // 上限为 1 时，两个以上的非精确改名会被拆成删除加新增。
+    for (const [key, value] of [
+      ['status.renames', 'false'],
+      ['diff.renames', 'false'],
+      ['status.renameLimit', '1'],
+      ['diff.renameLimit', '1'],
+    ] as const) {
+      git(dir, ['config', key, value]);
+    }
     git(dir, ['mv', 'old.txt', 'renamed 新.txt']);
+    git(dir, ['mv', 'second.txt', 'moved.txt']);
     appendFileSync(join(dir, 'renamed 新.txt'), 'extra\n');
+    appendFileSync(join(dir, 'moved.txt'), 'extra\n');
     git(dir, ['add', '-A']);
     const repository = await open(dir);
     expect((await repository.worktreeChanges(call)).entries).toEqual([
+      { path: 'moved.txt', oldPath: 'second.txt', index: 'R', worktree: '.', submodule: false },
       { path: 'renamed 新.txt', oldPath: 'old.txt', index: 'R', worktree: '.', submodule: false },
     ]);
     git(dir, ['commit', '-qm', 'rename']);
     const between = await repository.changedBetween(first, rev(dir, 'HEAD'), call);
     expect(between.entries).toEqual([
+      { status: 'R', path: 'moved.txt', oldPath: 'second.txt', similarity: expect.any(Number) },
       { status: 'R', path: 'renamed 新.txt', oldPath: 'old.txt', similarity: expect.any(Number) },
     ]);
-    expect(between.entries[0]!.similarity).toBeGreaterThan(50);
-    expect(between.entries[0]!.similarity).toBeLessThan(100);
+    for (const entry of between.entries) {
+      expect(entry.similarity).toBeGreaterThan(50);
+      expect(entry.similarity).toBeLessThan(100);
+    }
   });
 
-  test('GIT-6 未跟踪文件逐个列出，子模块变化总是报告并标记 submodule', async () => {
+  test('GIT-6 未跟踪文件逐个列出，嵌套仓库一个条目；子模块只报告所指提交的变化，ignore 配置隐藏不了', async () => {
     const dir = repo({ 'a.txt': 'a\n' });
     const sub = repo({ 'm.txt': 'm\n' });
     git(dir, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'mod']);
@@ -385,21 +492,78 @@ describe('git', () => {
     git(dir, ['config', 'status.showUntrackedFiles', 'no']);
     git(dir, ['config', 'diff.ignoreSubmodules', 'all']);
     git(dir, ['config', 'submodule.mod.ignore', 'all']);
+    git(dir, ['config', '-f', '.gitmodules', 'submodule.mod.ignore', 'all']);
+    git(dir, ['commit', '-qam', 'ignore all']);
+    const first = rev(dir, 'HEAD');
     mkdirSync(join(dir, 'new', 'deep'), { recursive: true });
     writeFileSync(join(dir, 'new', 'one.txt'), '1');
     writeFileSync(join(dir, 'new', 'deep', 'two.txt'), '2');
+    const nested = join(dir, 'nested');
+    mkdirSync(nested);
+    git(nested, ['init', '-q', '-b', 'main']);
+    writeFileSync(join(nested, 'n.txt'), 'n\n');
+    // 子模块内部的修改与未跟踪文件不报告。
     writeFileSync(join(dir, 'mod', 'm.txt'), 'changed\n');
+    writeFileSync(join(dir, 'mod', 'extra.txt'), 'x\n');
     const repository = await open(dir);
-    const changes = await repository.worktreeChanges(call);
-    expect(changes.entries).toEqual([
+    const untracked = ['nested/', 'new/deep/two.txt', 'new/one.txt'];
+    const asEntry = (path: string) => ({ path, index: '?', worktree: '?', submodule: false });
+    expect(await repository.worktreeChanges(call)).toEqual({
+      entries: untracked.map(asEntry),
+      undecodable: [],
+    });
+    expect(await repository.listFiles('untracked', call)).toEqual({
+      entries: untracked,
+      undecodable: [],
+    });
+    expect(await repository.fileDiff('mod', 'worktree', call)).toBe('');
+
+    // 子模块所指的提交变了：工作区、两个提交之间、两种补丁都报告。
+    git(join(dir, 'mod'), ['commit', '-qam', 'moved']);
+    expect((await repository.worktreeChanges(call)).entries).toEqual([
       { path: 'mod', index: '.', worktree: 'M', submodule: true },
-      { path: 'new/deep/two.txt', index: '?', worktree: '?', submodule: false },
-      { path: 'new/one.txt', index: '?', worktree: '?', submodule: false },
+      ...untracked.map(asEntry),
     ]);
-    expect((await repository.listFiles('untracked', call)).entries.sort()).toEqual([
-      'new/deep/two.txt',
-      'new/one.txt',
-    ]);
+    expect(await repository.fileDiff('mod', 'worktree', call)).toContain('+Subproject commit ');
+    git(dir, ['update-index', '--cacheinfo', `160000,${rev(join(dir, 'mod'), 'HEAD')},mod`]);
+    git(dir, ['commit', '-qm', 'bump']);
+    const head = rev(dir, 'HEAD');
+    expect(await repository.changedBetween(first, head, call)).toEqual({
+      entries: [{ status: 'M', path: 'mod' }],
+      undecodable: [],
+    });
+    expect(await repository.fileDiff('mod', { from: first, to: head }, call)).toContain(
+      '+Subproject commit '
+    );
+  });
+
+  test("GIT-6 listFiles('tracked') 每个路径只出现一次，listFiles('ignored') 折叠整个被忽略的目录", async () => {
+    const dir = repo({
+      'c.txt': 'base\n',
+      '.gitignore': 'build/\n*.log\n',
+      'mixed/keep.txt': 'k\n',
+    });
+    git(dir, ['checkout', '-q', '-b', 'side']);
+    writeFileSync(join(dir, 'c.txt'), 'side\n');
+    git(dir, ['commit', '-qam', 'side']);
+    git(dir, ['checkout', '-q', 'main']);
+    writeFileSync(join(dir, 'c.txt'), 'main\n');
+    git(dir, ['commit', '-qam', 'main']);
+    // 合并冲突：c.txt 在索引里有三个阶段。
+    expect(() => git(dir, ['merge', '-q', 'side'])).toThrow();
+    for (const file of ['build/x.o', 'build/sub/y.o', 'logs/a.log', 'logs/b.log', 'mixed/m.log']) {
+      mkdirSync(join(dir, file, '..'), { recursive: true });
+      writeFileSync(join(dir, file), 'x\n');
+    }
+    const repository = await open(dir);
+    expect(await repository.listFiles('tracked', call)).toEqual({
+      entries: ['.gitignore', 'c.txt', 'mixed/keep.txt'],
+      undecodable: [],
+    });
+    expect(await repository.listFiles('ignored', call)).toEqual({
+      entries: ['build/', 'logs/', 'mixed/m.log'],
+      undecodable: [],
+    });
   });
 
   test('GIT-7 不在工作树内得到 null，未出生与分离的 HEAD 用 null 表达，其他失败抛错', async () => {
@@ -468,16 +632,106 @@ describe('git', () => {
     await expect(repository.head({ signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
   });
 
-  test('GIT-8 readBlob 在提交中没有此路径时返回 null，提交不存在时抛错', async () => {
-    const dir = repo({ 'a.txt': 'a\n', 'd/b.txt': 'b\n' });
+  test('GIT-7 引用指向缺失或损坏的对象时抛错，“不是仓库”以外的退出码 128 同样抛错', async () => {
+    const dir = repo({ 'a.txt': 'a\n' });
+    const repository = await open(dir);
+    const commit = rev(dir, 'HEAD');
+    const tree = rev(dir, 'HEAD^{tree}');
+    const branch = join(dir, '.git', 'refs', 'heads', 'main');
+    // update-ref 拒绝写入这样的引用，直接改引用文件。
+    for (const target of ['1'.repeat(40), tree]) {
+      writeFileSync(branch, `${target}\n`);
+      const broken = await repository.head(call).catch((e) => e);
+      expect(gitFailure(broken), target).toMatchObject({
+        command: 'rev-parse',
+        end: { kind: 'exit', code: 128 },
+      });
+    }
+    writeFileSync(branch, `${commit}\n`);
+    expect((await repository.head(call)).commit).toBe(commit);
+    // 仓库格式版本过高时退出码也是 128，但这不是“不在工作树内”。
+    git(dir, ['config', 'core.repositoryFormatVersion', '99']);
+    const unsupported = await openRepository(dir, options).catch((e) => e);
+    expect(gitFailure(unsupported)).toMatchObject({
+      command: 'rev-parse',
+      end: { kind: 'exit', code: 128 },
+      stderr: expect.stringContaining('repo version'),
+    });
+  });
+
+  test('GIT-7 三个目录是真实路径，仓库根含换行也能打开，区域设置不影响“不是仓库”的判断', async () => {
+    // 从符号链接路径打开，得到真实路径。
+    const parent = fresh('real-parent');
+    const dir = join(parent, 'r');
+    mkdirSync(dir);
+    git(dir, ['init', '-q', '-b', 'main']);
+    const link = join(base, `link-${++dirs}`);
+    symlinkSync(parent, link);
+    const viaLink = await open(join(link, 'r'));
+    expect([viaLink.root, viaLink.gitDir, viaLink.commonDir]).toEqual([
+      dir,
+      join(dir, '.git'),
+      join(dir, '.git'),
+    ]);
+
+    const odd = join(fresh('newline'), 'line\nbreak');
+    mkdirSync(odd);
+    git(odd, ['init', '-q', '-b', 'main']);
+    const repository = await open(odd);
+    expect([repository.root, repository.gitDir, repository.commonDir]).toEqual([
+      odd,
+      join(odd, '.git'),
+      join(odd, '.git'),
+    ]);
+
+    // 带翻译的 Git（Linux 发行版的包）按这些变量输出德文；macOS 自带的 Git 没有翻译。
+    const german = { ...env, LC_ALL: 'C.UTF-8', LANG: 'de_DE.UTF-8', LANGUAGE: 'de' };
+    expect(await openRepository(fresh('plain'), { ...options, env: german })).toBeNull();
+  });
+
+  test('GIT-7 以 - 开头的修订按修订处理：listTree、readBlob、区间 fileDiff', async () => {
+    const dir = repo({ 'a.txt': 'a\n' });
+    const first = rev(dir, 'HEAD');
+    writeFileSync(join(dir, 'a.txt'), 'b\n');
+    git(dir, ['commit', '-qam', 'second']);
+    git(dir, ['update-ref', 'refs/heads/-x', first]);
+    const repository = await open(dir);
+    expect((await repository.listTree('-x', call)).entries.map((e) => e.path)).toEqual(['a.txt']);
+    expect(text(await repository.readBlob('-x', 'a.txt', call))).toBe('a\n');
+    const range = await repository.fileDiff('a.txt', { from: '-x', to: 'HEAD' }, call);
+    expect(range).toContain('-a\n+b\n');
+    // 被当作选项时，diff-tree 会把补丁写进任意文件。
+    const written = join(base, `written-${++dirs}`);
+    const option = await repository
+      .fileDiff('a.txt', { from: `--output=${written}`, to: 'HEAD' }, call)
+      .catch((e) => e);
+    expect(gitFailure(option)?.command).toBe('diff-tree');
+    expect(existsSync(written)).toBe(false);
+  });
+
+  test('GIT-8 readBlob 只读取路径逐字节相同的条目，没有时返回 null，提交不存在时抛错', async () => {
+    const dir = repo({ 'a.txt': 'a\n', 'd/b.txt': 'b\n', 'd/c.txt': 'c\n' });
     const repository = await open(dir);
     const head = rev(dir, 'HEAD');
     expect(text(await repository.readBlob(head, 'd/b.txt', call))).toBe('b\n');
     expect(await repository.readBlob(head, 'missing.txt', call)).toBeNull();
     expect(await repository.readBlob(head, 'd', call)).toBeNull();
+    // ls-tree 对 d/ 列出目录内容，对 . 列出根，第一条都是别的文件。
+    for (const path of ['d/', 'd/.', '.']) {
+      expect(await repository.readBlob(head, path, call), path).toBeNull();
+    }
+    // 返回的内容独占缓冲区。
+    const blob = await repository.readBlob(head, 'a.txt', call);
+    expect(blob!.buffer.byteLength).toBe(blob!.byteLength);
     const missing = await repository.readBlob('0'.repeat(40), 'a.txt', call).catch((e) => e);
     expect(gitFailure(missing)?.end).toEqual({ kind: 'exit', code: 128 });
     const tree = await repository.readBlob(rev(dir, 'HEAD^{tree}'), 'a.txt', call).catch((e) => e);
     expect(gitFailure(tree)).toBeDefined();
+    // fileDiff 的路径是目录时，得到其下全部文件的补丁。
+    appendFileSync(join(dir, 'd', 'b.txt'), 'more\n');
+    appendFileSync(join(dir, 'd', 'c.txt'), 'more\n');
+    const both = await repository.fileDiff('d', 'worktree', call);
+    expect(both).toContain('+++ b/d/b.txt\n');
+    expect(both).toContain('+++ b/d/c.txt\n');
   });
 });

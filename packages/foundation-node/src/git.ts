@@ -1,4 +1,3 @@
-import { realpath } from 'node:fs/promises';
 import { type ProcessEnd, type ProcessResult, runProcess } from './process.js';
 
 export interface GitOptions {
@@ -57,15 +56,15 @@ interface GitFailure {
 // 用全局注册的符号挂失败细节：同一进程可能有多份包副本。
 const failureKey = Symbol.for('alembic.foundation-node.git-failure');
 
-// GIT-1、GIT-3：不写可选锁，路径按字面匹配，固定会改变输出形状或启动外部程序的配置。
-const isolation = [
-  '--no-optional-locks',
-  '--literal-pathspecs',
-  ...'core.fsmonitor=false core.untrackedCache=false core.quotePath=false color.ui=false diff.noprefix=false diff.relative=false log.showSignature=false'
+type Pair = [string, string];
+
+// GIT-3、GIT-5：只固定实测会启动外部程序或改变管道命令输出形状的配置，清单与依据见 design/runtime.md 第 3 节。
+const fixed =
+  'core.fsmonitor=false core.quotePath=false core.bigFileThreshold=512m diff.suppressBlankEmpty=false diff.indentHeuristic=true diff.renameLimit=1000 status.renameLimit=1000'
     .split(' ')
-    .flatMap((pair) => ['-c', pair]),
-];
-const diffFlags = ['--no-ext-diff', '--no-textconv', '--no-color'];
+    .map((pair) => pair.split('=') as Pair);
+// GIT-6：只比较子模块所指的提交，不进入子模块，submodule.<名>.ignore 也随之失效。
+const submodules = '--ignore-submodules=dirty';
 
 interface Context {
   git: string;
@@ -84,13 +83,19 @@ async function exec(
   command: string,
   args: readonly string[],
   call: Call,
-  config: readonly string[] = []
+  extra: readonly Pair[] = []
 ): Promise<Ran> {
+  // GIT-3：配置覆盖用环境变量传递。-c 在第一个 = 处切开键和值，驱动名含 = 时会覆盖到别的键上。
+  const config = [...fixed, ...extra];
+  const env = { ...context.env, GIT_CONFIG_COUNT: String(config.length) };
+  config.forEach(([key, value], i) => {
+    Object.assign(env, { [`GIT_CONFIG_KEY_${i}`]: key, [`GIT_CONFIG_VALUE_${i}`]: value });
+  });
   const result = await runProcess({
     file: context.git,
-    args: [...isolation, ...config, command, ...args],
+    args: [command, ...args],
     cwd: context.cwd,
-    env: context.env,
+    env,
     maxOutputBytes: context.maxOutputBytes,
     signal: call.signal,
   });
@@ -146,22 +151,21 @@ function splitHead(token: Buffer, n: number) {
   };
 }
 
-// GIT-4：无法按 UTF-8 无损解码的路径原样放进 undecodable，条目本身不再列出。
+// GIT-4：任一路径无法按 UTF-8 无损解码时，条目不列出，它的全部原始路径（改名有两个）复制进 undecodable。
 function collect<T>(list: PathList<T>, paths: Buffer[], make: (...texts: string[]) => T) {
   const texts = paths.map((raw) => raw.toString('utf8'));
-  const bad = paths.filter((raw, i) => !Buffer.from(texts[i]!).equals(raw));
-  if (bad.length > 0) {
-    list.undecodable.push(...bad.map((raw) => new Uint8Array(raw)));
-  } else {
+  if (paths.every((raw, i) => Buffer.from(texts[i]!).equals(raw))) {
     list.entries.push(make(...texts));
+  } else {
+    list.undecodable.push(...paths.map((raw) => new Uint8Array(raw)));
   }
 }
 
 const empty = <T>(): PathList<T> => ({ entries: [], undecodable: [] });
 
 // GIT-3：status 与 diff-index 读取工作区内容时会运行 filter.<名>.clean/process，
-// -c 不能通配，只能先列出驱动名再逐个清空。
-async function noFilters(context: Context, call: Call) {
+// 配置覆盖不能通配，只能先列出驱动名再逐个清空。
+async function noFilters(context: Context, call: Call): Promise<Pair[]> {
   const args = ['-z', '--name-only', '--get-regexp', '^filter\\.'];
   const ran = await exec(context, 'config', args, call);
   if (ran.code === 1) {
@@ -176,8 +180,9 @@ async function noFilters(context: Context, call: Call) {
       return name.slice('filter.'.length, name.lastIndexOf('.'));
     })
   );
+  const values = { clean: '', smudge: '', process: '', required: 'false' };
   return [...drivers].flatMap((d) =>
-    [`clean=`, `smudge=`, `process=`, `required=false`].flatMap((v) => ['-c', `filter.${d}.${v}`])
+    Object.entries(values).map(([key, value]): Pair => [`filter.${d}.${key}`, value])
   );
 }
 
@@ -191,7 +196,14 @@ export async function openRepository(
       env[key] = value;
     }
   }
-  Object.assign(env, { GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' });
+  // GIT-1：不写可选锁，部分克隆不按需下载对象。路径参数按字面匹配。
+  // LC_ALL=C 让 stderr 保持英文，下面靠它区分“不是仓库”与其他失败（GIT-7）。
+  Object.assign(env, {
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_LITERAL_PATHSPECS: '1',
+    LC_ALL: 'C',
+  });
   const probe: Context = { git: options.git, cwd, env, maxOutputBytes: options.maxOutputBytes };
   const inside = await exec(probe, 'rev-parse', ['--is-inside-work-tree'], options);
   // GIT-7：不在任何仓库内，或位于 .git 目录、裸仓库中，都不在工作树内。
@@ -204,21 +216,15 @@ export async function openRepository(
   if (utf8(inside.result.stdout) !== 'true\n') {
     return null;
   }
-  const where = await output(
-    probe,
-    'rev-parse',
-    ['--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir'],
-    options
-  );
+  // 三个目录分开查询：路径本身可能含换行。--path-format=absolute 给出的已是真实路径。
   const [root, gitDir, commonDir] = await Promise.all(
-    utf8(where)
-      .split('\n')
-      .slice(0, 3)
-      .map((p) => realpath(p))
+    ['--show-toplevel', '--git-dir', '--git-common-dir'].map(async (flag) =>
+      utf8(await output(probe, 'rev-parse', ['--path-format=absolute', flag], options)).slice(0, -1)
+    )
   );
   const context: Context = { ...probe, cwd: root! };
-  const run = (command: string, args: readonly string[], call: Call, config?: string[]) =>
-    output(context, command, args, call, config);
+  const run = (command: string, args: readonly string[], call: Call, extra?: Pair[]) =>
+    output(context, command, args, call, extra);
 
   return {
     root: root!,
@@ -231,25 +237,31 @@ export async function openRepository(
         fail(symbolic);
       }
       const ref = symbolic.code === 0 ? utf8(symbolic.result.stdout).trim() : null;
-      const verify = await exec(context, 'rev-parse', ['-q', '--verify', 'HEAD^{commit}'], call);
-      if (verify.code === 1) {
+      // GIT-7：只有 HEAD 解析不出对象名（分支引用不存在）才是尚无提交。引用指向缺失的对象
+      // 或不是提交时，下面不带 -q 的 HEAD^{commit} 以 128 失败并抛错。
+      const born = await exec(context, 'rev-parse', ['-q', '--verify', 'HEAD'], call);
+      if (born.code === 1) {
         return { commit: null, tree: null, ref };
       }
-      if (verify.code !== 0) {
-        fail(verify);
+      if (born.code !== 0) {
+        fail(born);
       }
-      const commit = utf8(verify.result.stdout).trim();
+      const commit = utf8(await run('rev-parse', ['--verify', 'HEAD^{commit}'], call)).trim();
       const tree = utf8(await run('rev-parse', ['--verify', `${commit}^{tree}`], call)).trim();
       return { commit, tree, ref };
     },
 
     async worktreeChanges(call) {
-      const args = ['--porcelain=v2', '-z', '-uall', '--ignore-submodules=none', '--find-renames'];
+      const args = ['--porcelain=v2', '-z', '-uall', submodules, '--find-renames'];
       const tokens = fields(await run('status', args, call, await noFilters(context, call)));
       const list = empty<WorktreeEntry>();
       for (let i = 0; i < tokens.length; i++) {
         const token = tokens[i]!;
         const kind = String.fromCharCode(token[0]!);
+        // GIT-3：status.showStash 等配置加的 # 头部行不是条目。
+        if (kind === '#') {
+          continue;
+        }
         if (kind === '?') {
           collect(list, [token.subarray(2)], (path) => ({
             path,
@@ -274,7 +286,7 @@ export async function openRepository(
     },
 
     async changedBetween(from, to, call) {
-      const args = ['-r', '-z', '--name-status', '--find-renames', ...diffFlags];
+      const args = ['-r', '-z', '--name-status', '--find-renames', submodules];
       const tokens = fields(await run('diff-tree', [...args, '--end-of-options', from, to], call));
       const list = empty<PathChange>();
       for (let i = 0; i < tokens.length; ) {
@@ -297,13 +309,23 @@ export async function openRepository(
     },
 
     async listFiles(which, call) {
+      // GIT-6：冲突中的路径在索引里有多个阶段；被忽略的目录折叠为一个条目。
       const args = {
-        tracked: [],
+        tracked: ['--deduplicate'],
         untracked: ['--others', '--exclude-standard'],
-        ignored: ['--others', '--ignored', '--exclude-standard'],
+        ignored: ['--others', '--ignored', '--exclude-standard', '--directory'],
       }[which];
       const list = empty<string>();
+      let folded: Buffer | undefined;
       for (const path of fields(await run('ls-files', ['-z', ...args], call))) {
+        // 实测目录本身不匹配忽略规则、内容全被忽略时，--directory 列出目录后仍列出其中每个文件。
+        // 输出按字节排序，这些文件紧跟在目录条目之后。
+        if (folded && path.subarray(0, folded.length).equals(folded)) {
+          continue;
+        }
+        if (which === 'ignored' && path.at(-1) === 0x2f) {
+          folded = path;
+        }
         collect(list, [path], (p) => p);
       }
       return list;
@@ -326,21 +348,23 @@ export async function openRepository(
     },
 
     async readBlob(commit, path, call) {
-      // GIT-8：提交不存在时 ls-tree 失败并抛错；路径不存在或不是文件时输出为空或不是 blob。
+      // GIT-8：提交不存在时 ls-tree 失败并抛错。ls-tree 按路径规则匹配，d/ 列出目录内容、. 列出根，
+      // 所以只取路径逐字节相同的条目；没有或不是 blob（目录、子模块）时返回 null。
       const args = ['-z', '--full-tree', '--end-of-options', `${commit}^{commit}`, '--', path];
-      const [entry] = fields(await run('ls-tree', args, call));
+      const wanted = Buffer.from(path);
+      const entry = fields(await run('ls-tree', args, call)).find((token) =>
+        token.subarray(token.indexOf(9) + 1).equals(wanted)
+      );
       const [, type, oid] = entry?.toString('latin1').split(/[ \t]/) ?? [];
       return type === 'blob' ? run('cat-file', ['blob', oid!], call) : null;
     },
 
     async fileDiff(path, against, call) {
       if (against === 'worktree') {
-        const config = await noFilters(context, call);
-        return utf8(
-          await run('diff-index', ['-p', ...diffFlags, 'HEAD', '--', path], call, config)
-        );
+        const filters = await noFilters(context, call);
+        return utf8(await run('diff-index', ['-p', submodules, 'HEAD', '--', path], call, filters));
       }
-      const args = ['-p', ...diffFlags, '--end-of-options', against.from, against.to, '--', path];
+      const args = ['-p', submodules, '--end-of-options', against.from, against.to, '--', path];
       return utf8(await run('diff-tree', args, call));
     },
   };
