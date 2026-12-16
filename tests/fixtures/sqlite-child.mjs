@@ -65,6 +65,21 @@ if (mode === 'hold-lock') {
   }
   say(JSON.stringify(tally));
   await connection.close();
+} else if (mode === 'commit-io-error') {
+  // 父进程以文件大小上限启动本进程：提交时 WAL 写不下，COMMIT 以 I/O 错误失败。
+  const connection = openSqlite({ path, mode: 'write', busyTimeoutMs: 0 });
+  try {
+    createReceipts(connection).commitOnce({ scope: 's', id: 'big', fingerprint: 'f' }, () => {
+      for (let i = 0; i < 200; i++) {
+        order(connection, 'big', 'x'.repeat(1000));
+      }
+      return 'done';
+    });
+    say('applied');
+  } catch (error) {
+    say(`${error?.code} ${sqliteErrorCode(error?.cause)} ${connection.inTransaction}`);
+  }
+  await connection.close();
 } else if (mode === 'open') {
   // 收到 go 后以默认 WAL 打开（必要时新建），输出实际的日志模式或失败的错误码。
   say('ready');

@@ -11,13 +11,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isFault } from '@alembic/foundation/fault';
 import type { Fact } from '@alembic/foundation/observe';
+import { createReceipts } from '@alembic/foundation-node/receipts';
 import {
   openSqlite,
   type SqliteConnection,
   sqliteErrorCode,
 } from '@alembic/foundation-node/sqlite';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import { child } from './child.ts';
+import { child, limitedChild } from './child.ts';
 
 let dir: string;
 const opened: SqliteConnection[] = [];
@@ -163,6 +164,24 @@ describe('sqlite', () => {
     ]);
   });
 
+  test('SQL-4 同一条 SQL 用不同选项准备的语句互不影响，run 之后仍按原选项读取', () => {
+    const connection = table(open());
+    insert(connection, 'a');
+    const sql = 'SELECT id, v FROM t';
+    const plain = connection.prepare(sql);
+    const wide = connection.prepare(sql, { bigints: true });
+    const rows = connection.prepare(sql, { arrays: true });
+    expect([plain.get(), wide.get(), rows.get()]).toEqual([
+      { id: 1, v: 'a' },
+      { id: 1n, v: 'a' },
+      [1, 'a'],
+    ]);
+    // run() 临时按 bigint 读回执，之后恢复：同一语句再读仍是 number。
+    const write = connection.prepare('INSERT INTO t(v) VALUES (?) RETURNING id');
+    expect(write.run('b').lastInsertRowid).toBe(2n);
+    expect(write.get('c')).toEqual({ id: 3 });
+  });
+
   test('SQL-5 最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部 OBS-1', () => {
     const facts: Fact[] = [];
     const a = table(open({ onFact: (f) => facts.push(f) }));
@@ -214,6 +233,22 @@ describe('sqlite', () => {
     expect(facts.map((f) => [f.outcome, f.dispatched])).toEqual([['FAILED', false]]);
   });
 
+  test('SQL-5 三层嵌套：中间层抛错只撤销中间层与已返回的最内层，外层的写入保留', () => {
+    const connection = table(open());
+    connection.atomic(() => {
+      insert(connection, 'outer');
+      expect(() =>
+        connection.atomic(() => {
+          insert(connection, 'middle');
+          connection.atomic(() => insert(connection, 'inner'));
+          throw new Error('middle');
+        })
+      ).toThrow('middle');
+      insert(connection, 'after');
+    });
+    expect(values(connection)).toEqual(['outer', 'after']);
+  });
+
   test('SQL-6 回调返回 Promise 时回滚并抛 TypeError，内外层都如此，签名在类型上拒绝', () => {
     const connection = table(open());
     expect(() =>
@@ -235,10 +270,12 @@ describe('sqlite', () => {
     expect(values(connection)).toEqual(['kept']);
     // 同步回调的返回类型照常推断。
     const count: number = connection.atomic(() => values(connection).length);
-    const nothing: void = connection.atomic(() => {
-      insert(connection, 'void');
-    });
-    expect([count, nothing]).toEqual([1, undefined]);
+    expect(count).toBe(1);
+    expect(
+      connection.atomic(() => {
+        insert(connection, 'void');
+      })
+    ).toBeUndefined();
   });
 
   test('SQL-7 回调抛错时回滚并原样抛出，约束冲突前的写入也被撤销', () => {
@@ -520,6 +557,35 @@ describe('sqlite', () => {
     // 最外层 atomic() 返回后恢复正常。
     write.run('later');
     expect(values(connection)).toEqual(['later']);
+  });
+
+  test('SQL-9 COMMIT 因 I/O 错误失败而事务已被 SQLite 结束，得到 OUTCOME_UNKNOWN，新连接看不到写入，重提得到 applied', async () => {
+    const path = join(dir, 'db.sqlite');
+    const setup = open({ path });
+    setup.exec('CREATE TABLE orders(id INTEGER PRIMARY KEY, op TEXT, payload TEXT)');
+    createReceipts(setup);
+    setup.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    await setup.close();
+    // 子进程的文件大小上限容得下现有文件，容不下这次提交要写出的 WAL。
+    const writer = limitedChild(120, 'commit-io-error', path);
+    const [code, errcode, inTransaction] = (await writer.next()).split(' ');
+    expect(await writer.exit()).toBe(0);
+    expect([code, Number(errcode) & 0xff, inTransaction]).toEqual(['OUTCOME_UNKNOWN', 10, 'false']);
+    const fresh = open({ path });
+    expect(pragma(fresh, 'integrity_check')).toBe('ok');
+    expect(fresh.prepare('SELECT count(*) AS n FROM orders').get()).toEqual({ n: 0 });
+    const again = createReceipts(fresh).commitOnce(
+      { scope: 's', id: 'big', fingerprint: 'f' },
+      () => {
+        const add = fresh.prepare('INSERT INTO orders(op, payload) VALUES (?, ?)');
+        for (let i = 0; i < 200; i++) {
+          add.run('big', 'x'.repeat(1000));
+        }
+        return 'done';
+      }
+    );
+    expect(again).toEqual({ status: 'applied', result: 'done' });
+    expect(fresh.prepare('SELECT count(*) AS n FROM orders').get()).toEqual({ n: 200 });
   });
 
   test('SQL-10 close 可重复调用，之后任何调用得到 CLOSED，未结束的事务被回滚且 close 拒绝', async () => {
