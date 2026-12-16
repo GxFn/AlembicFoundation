@@ -174,6 +174,80 @@ describe('search', () => {
     expect(tables(connection)).toEqual([]);
   });
 
+  test('IDX-1 use() 的参数在调用时复制，之后调用方修改原对象不影响索引', () => {
+    const connection = open();
+    const texts = openTextIndexes(connection, { name: 'kb' });
+    const vectors = openVectorIndexes(connection, { name: 'kb' });
+    const fields = ['title', 'body'];
+    const textIdentity = { fields, tokenizerVersion: 't' };
+    const identity = { ...vectorIdentity };
+    const text = texts.use(textIdentity);
+    const vector = vectors.use(identity);
+    text.put({ id: 'a', revision: 'r1', terms: { title: ['x'], body: ['y'] } });
+    vector.put({ id: 'a', revision: 'r1', vector: unit(0) });
+    // 调用方随后改掉原对象：字段的次序与个数、分词版本、维度与模型。
+    fields.reverse();
+    fields.push('extra');
+    textIdentity.tokenizerVersion = 'changed';
+    identity.dimension = 8;
+    identity.model = 'changed';
+    text.put({ id: 'b', revision: 'r1', terms: { title: ['x'], body: ['y'] } });
+    vector.put({ id: 'b', revision: 'r1', vector: unit(0) });
+    text.markReady();
+    vector.markReady();
+    // 仍是调用时的身份：id 与登记的身份不变，两条都按原来的字段写入。
+    expect(text.id).toBe(texts.use({ fields: ['title', 'body'], tokenizerVersion: 't' }).id);
+    expect(vector.id).toBe(vectors.use(vectorIdentity).id);
+    expect(texts.list().map((info) => info.identity)).toEqual([
+      { fields: ['title', 'body'], tokenizerVersion: 't' },
+    ]);
+    expect(vectors.list().map((info) => info.identity)).toEqual([vectorIdentity]);
+    const result = text.search({ terms: ['x'], limit: 5, weights: { title: 1, body: 0 } });
+    expect(ids(result)).toEqual(['a', 'b']);
+    const scores = result.status === 'ok' ? result.hits.map((hit) => hit.score) : [];
+    expect(scores[0]).toBeGreaterThan(0);
+    expect(scores[1]).toBe(scores[0]);
+    expect(ids(vector.search({ vector: unit(0), limit: 5 }))).toEqual(['a', 'b']);
+  });
+
+  test('IDX-11 search、list、verify 返回的对象归调用方所有，调用方修改它们不影响之后的结果', () => {
+    const connection = open();
+    for (const k of kinds(connection)) {
+      // 未就绪的结果也归调用方：改掉它，下一次仍是 not-ready。
+      const pending = k.all() as { status: string };
+      pending.status = 'ok';
+      expect(k.all(), k.kind).toEqual({ status: 'not-ready' });
+      k.put('a', 'r1', 1);
+      k.put('b', 'r1', 2);
+      k.index.markReady();
+      const expected = [
+        { id: 'a', revision: 'r1' },
+        { id: 'z', revision: 'r1' },
+      ];
+      const results = () => ({
+        search: k.all(),
+        list: k.indexes.list(),
+        verify: k.index.verify(expected),
+      });
+      const first = results();
+      const before = structuredClone(first);
+      // 改掉返回的每一层：结果与其中的命中数组、命中对象，登记信息与其中的身份，核对报告的数组。
+      if (first.search.status === 'ok') {
+        first.search.hits[0]!.id = 'changed';
+        first.search.hits[0]!.score = -1;
+        first.search.hits.reverse().push({ id: 'x', revision: 'x', score: 0 });
+        first.search.exhausted = !first.search.exhausted;
+      }
+      first.list[0]!.items = -1;
+      first.list[0]!.ready = false;
+      Object.assign(first.list[0]!.identity, { changed: true });
+      (first.list as unknown[]).push(first.list[0]);
+      first.verify.missing.push('changed');
+      first.verify.orphan.length = 0;
+      expect(results(), k.kind).toEqual(before);
+    }
+  });
+
   test('IDX-2 未 markReady 或只读连接上索引不存在时得到 not-ready，其他连接标记后同一对象下次可用', () => {
     const writer = open();
     const reader = open({ mode: 'read' });

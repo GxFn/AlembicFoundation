@@ -613,7 +613,7 @@ function openVectorIndexes(connection: SqliteConnection,
 
 共同部分：
 
-- `IDX-1` 身份相同得到同一个索引，身份不同则内容互不可见。`use()` 不写库，第一次 `put` 或 `markReady` 时才建表和登记。
+- `IDX-1` 身份相同得到同一个索引，身份不同则内容互不可见。`use()` 不写库，第一次 `put` 或 `markReady` 时才建表和登记。`use()` 的参数在调用时复制，之后调用方修改原对象不影响该索引。
 - `IDX-2` 没有 `markReady` 的索引，`search` 返回 `not-ready`。只读连接上索引尚不存在时也是如此；其他连接建好并标记后，同一个对象的下一次搜索即可使用。
 - `IDX-3` `put` 整体替换同一 `id` 的旧内容。`put`、`remove`、`markReady`、`drop` 都经过 `atomic()`，随调用方的外层事务一起提交或回滚。内层回滚只撤销内层，外层之后的写入与提交照常，包括内层中第一次 `put` 建出索引、先 `drop` 再 `put` 重建索引的情形。
 - `IDX-4` `among` 在排序截断之前生效。满足条件的命中不少于 `limit` 时，恰好返回 `limit` 条。`among` 在读取索引之前被完整读出一次：只迭代一次，不调用它的 `has`，之后对它的修改不影响本次搜索。在 `among` 的方法里修改同一索引，等同于在搜索之前修改。
@@ -623,6 +623,7 @@ function openVectorIndexes(connection: SqliteConnection,
 - `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
 - `IDX-9` `id` 与 `revision` 不是良构的 UTF-16（`isWellFormed()` 为假）时，`put` 与 `remove` 抛 `TypeError`，不写入。
 - `IDX-10` `name` 与身份在入口校验，不等到第一次写入或搜索才得到 SQLite 的错误。`openTextIndexes`、`openVectorIndexes` 的 `name` 只允许 `[a-z][a-z0-9_]*`，且不能是 SQLite 保留的 `sqlite` 或以 `sqlite_` 开头，否则抛 `TypeError`。全文身份的 `fields` 须为 1 到 999 个互不相同的名字，否则 `use()` 抛 `TypeError`：没有字段时 FTS5 拒绝建表，`bm25()` 最多接受 1,000 个参数（表本身占一个），重复的名字会对应两列。向量身份的 `dimension` 须为正的安全整数，否则 `use()` 抛 `RangeError`。
+- `IDX-11` `search`、`list`、`verify` 返回的对象归调用方所有，调用方修改它们不影响之后的结果。
 
 全文：
 
