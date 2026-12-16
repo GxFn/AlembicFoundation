@@ -639,10 +639,10 @@ function openVectorIndexes(connection: SqliteConnection,
 
 标准用法：
 
-1. Core 按当前分词版本与嵌入配置调用 `use()`。
+1. Core 按当前分词版本与嵌入配置调用 `use()`，并长期持有返回的对象。每个对象各自缓存向量矩阵；同一身份每次请求都重新 `use()`，每次搜索都会重读整个矩阵（挑错实测 5,000 条 1,024 维的向量，搜索由 5.7 ms 变为 31.5 ms）。
 2. 日常写入：在同一个 `atomic()` 里写主表与 `put`。向量在事务外先算好，事务内核对 `revision` 未变再 `put`。
-3. 得到 `not-ready`：Core 决定降级并给出原因。宿主调度重建：分批在 `atomic()` 里读主表并 `put`，然后 `verify`，无差异后 `markReady`。
-4. 不再使用的身份由宿主用 `list()` 找出并 `drop()`。
+3. 得到 `not-ready`：Core 决定降级并给出原因。宿主调度重建：分批在 `atomic()` 里读主表并 `put`，然后在同一个 `atomic()` 里 `verify`，无差异时 `markReady`。两步分开时，另一个宿主可能在其间 `drop` 并开始写入，`markReady` 会把不完整的索引标成就绪；放进同一个 `atomic()` 后，其他连接的写入要等它提交。
+4. 哪些身份不再使用，由宿主判定，Foundation 不判断。宿主用 `list()` 列出全部身份，对判定为不再使用的调用 `drop()`。
 
 Core 保留分词、投影文本、字段权重、可见性、RRF 融合和降级原因。Foundation 不自行降级，也不自行重建。
 
