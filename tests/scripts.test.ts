@@ -1,6 +1,14 @@
 // 检查脚本的自检：先在干净副本上通过，再注入一处违规，确认脚本报错。
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { afterAll, describe, expect, test } from 'vitest';
@@ -214,6 +222,15 @@ describe('check scripts fail on injected violations', () => {
       /examples\/leak\.ts:1: absolute user path[\s\S]*notes\.txt:1: email address/,
       (dir) => {
         spawnSync('git', ['init', '-q'], { cwd: dir });
+        // 副本排除与原仓库相同的实验目录（development.md 1.3），否则其中的本机路径让干净副本也不通过。
+        const exclude = spawnSync(
+          'git',
+          ['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'],
+          { cwd: repo, encoding: 'utf8' }
+        ).stdout.trim();
+        if (existsSync(exclude)) {
+          cpSync(exclude, join(dir, '.git', 'info', 'exclude'));
+        }
       }
     );
   });
