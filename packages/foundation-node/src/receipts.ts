@@ -1,5 +1,13 @@
 import type { SqliteConnection } from './sqlite.js';
 
+// ONCE-2：返回值经 JSON 保存与还原，类型上限定为 JSON 值。
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue | undefined };
 export interface OperationKey {
   scope: string;
   id: string;
@@ -25,13 +33,16 @@ CREATE INDEX IF NOT EXISTS foundation_operation_receipt_age
 const restore = (json: string | null) => (json === null ? undefined : JSON.parse(json));
 
 export function createReceipts(connection: SqliteConnection): {
-  commitOnce<T>(key: OperationKey, work: () => T): OnceResult<T>;
+  commitOnce<T extends JsonValue | undefined>(key: OperationKey, work: () => T): OnceResult<T>;
   prune(options: { scope: string; committedBefore: number; limit: number }): number;
 } {
   connection.atomic(() => connection.exec(TABLE));
   return {
     // 先查凭据、再执行、再写凭据，全在一个 atomic 里：写锁保证 ONCE-6，事务保证 ONCE-1、ONCE-4。
-    commitOnce<T>({ scope, id, fingerprint }: OperationKey, work: () => T): OnceResult<T> {
+    commitOnce<T extends JsonValue | undefined>(
+      { scope, id, fingerprint }: OperationKey,
+      work: () => T
+    ): OnceResult<T> {
       // ONCE-9：node:sqlite 把孤立代理项替换为 U+FFFD，不同的标识会落到同一条凭据上。
       if (![scope, id, fingerprint].every((text) => text.isWellFormed())) {
         throw new TypeError('operation key must be well-formed UTF-16');
@@ -51,7 +62,7 @@ export function createReceipts(connection: SqliteConnection): {
         if (typeof (result as { then?: unknown } | null)?.then === 'function') {
           throw new TypeError('commitOnce work must be synchronous'); // ONCE-4，理由同 SQL-6
         }
-        // ONCE-4：bigint、循环引用等不能序列化时 JSON.stringify 抛错，整个事务回滚。
+        // ONCE-4：JSON.stringify 抛错（循环引用；类型之外的 bigint）时整个事务回滚。
         const json = JSON.stringify(result) ?? null;
         connection
           .prepare('INSERT INTO foundation_operation_receipt VALUES (?, ?, ?, ?, ?)')

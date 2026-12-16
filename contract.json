@@ -164,14 +164,14 @@
     "receipts": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/receipts",
-      "maxLines": 70,
+      "maxLines": 80,
       "imports": [],
       "faults": [],
       "contracts": {
         "ONCE-1": "首次提交时 work 的写入、返回值和凭据在同一事务落盘，得到 applied",
-        "ONCE-2": "同标识同指纹不执行 work 得到 replayed，applied 与 replayed 都返回 JSON 还原后的同一个值",
+        "ONCE-2": "同标识同指纹不执行 work 得到 replayed，返回值经 JSON 保存与还原，applied 与 replayed 得到同一个还原值，undefined 还原为 undefined，非有限数还原为 null",
         "ONCE-3": "同标识异指纹不执行 work，得到 conflict，不同 scope 互不影响",
-        "ONCE-4": "work 抛错或返回值不能序列化为 JSON 时业务写入与凭据一起撤销，可再次提交",
+        "ONCE-4": "work 抛错或 JSON.stringify 抛错时业务写入与凭据一起撤销，可再次提交",
         "ONCE-5": "在外层 atomic 中调用时凭据随外层提交或回滚",
         "ONCE-6": "多个连接或进程同时提交同一标识，恰好一个得到 applied",
         "ONCE-7": "提交前退出再提交得到 applied，提交后返回前退出再提交得到 replayed",

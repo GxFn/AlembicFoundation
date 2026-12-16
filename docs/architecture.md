@@ -382,6 +382,10 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 运行时只导入 `/sqlite` 的类型，不产生额外依赖。
 
 ```ts
+type JsonValue =
+  | null | boolean | number | string
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue | undefined };
 interface OperationKey { scope: string; id: string; fingerprint: string }
 type OnceResult<T> =
   | { status: 'applied'; result: T }
@@ -389,15 +393,15 @@ type OnceResult<T> =
   | { status: 'conflict' };
 
 function createReceipts(connection: SqliteConnection): {
-  commitOnce<T>(key: OperationKey, work: () => T): OnceResult<T>;
+  commitOnce<T extends JsonValue | undefined>(key: OperationKey, work: () => T): OnceResult<T>;
   prune(options: { scope: string; committedBefore: number; limit: number }): number;
 };
 ```
 
 - `ONCE-1` 首次提交时，`work` 的写入、返回值和凭据在同一事务中落盘，得到 `applied`。
-- `ONCE-2` 同一标识、同一指纹再次提交时不执行 `work`，得到 `replayed`。返回值以 JSON 保存，`applied` 与 `replayed` 得到的都是 JSON 还原后的同一个值。
+- `ONCE-2` 同一标识、同一指纹再次提交时不执行 `work`，得到 `replayed`。返回值经 `JSON.stringify` 保存、`JSON.parse` 还原，`applied` 与 `replayed` 得到的都是还原后的同一个值；`undefined` 保存为空、还原为 `undefined`，非有限数还原为 `null`。
 - `ONCE-3` 同一标识、不同指纹时不执行 `work`，得到 `conflict`。不同 `scope` 的相同标识互不影响。
-- `ONCE-4` `work` 抛错或返回值不能序列化为 JSON 时，业务写入与凭据一起撤销，同一标识可以再次提交。
+- `ONCE-4` `work` 抛错或 `JSON.stringify` 抛错时，业务写入与凭据一起撤销，同一标识可以再次提交。
 - `ONCE-5` 在外层 `atomic()` 中调用时，凭据随外层一起提交或回滚。
 - `ONCE-6` 多个连接或进程同时提交同一标识，恰好一个得到 `applied`。
 - `ONCE-7` 进程在提交前退出，再次提交得到 `applied`；在提交后、返回前退出，再次提交得到 `replayed`。

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createReceipts } from '@alembic/foundation-node/receipts';
+import { createReceipts, type JsonValue } from '@alembic/foundation-node/receipts';
 import { openSqlite, type SqliteConnection } from '@alembic/foundation-node/sqlite';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { child } from './child.ts';
@@ -83,7 +83,7 @@ describe('receipts', () => {
     expect(orders(connection)).toEqual(['line-1', 'line-2']);
   });
 
-  test('ONCE-2 同标识同指纹不执行 work 得到 replayed，两次都返回 JSON 还原值', () => {
+  test('ONCE-2 同标识同指纹不执行 work 得到 replayed，两次都返回 JSON 还原值，签名限定为 JSON 值', () => {
     const connection = open();
     const receipts = createReceipts(connection);
     receipts.commitOnce(key(), () => order(connection, 'first'));
@@ -100,16 +100,19 @@ describe('receipts', () => {
     });
     expect(calls).toBe(0);
     expect(orders(connection)).toEqual(['first']);
+    // 非有限数还原为 null：首次提交得到的就是还原值，与重放一致。
+    const odd = () => ({ nan: Number.NaN, inf: Number.POSITIVE_INFINITY, list: [Number.NaN] });
+    const restored = { nan: null, inf: null, list: [null] };
+    expect(receipts.commitOnce(key('odd'), odd)).toEqual({ status: 'applied', result: restored });
+    expect(receipts.commitOnce(key('odd'), odd)).toEqual({ status: 'replayed', result: restored });
+    // 返回值在类型上限定为 JSON 值；Date 被拒绝，运行时按 toJSON 保存为字符串。
     const at = new Date(0);
-    const restored = { at: at.toJSON() };
-    expect(receipts.commitOnce(key('date'), () => ({ at }))).toEqual({
-      status: 'applied',
-      result: restored,
-    });
-    expect(receipts.commitOnce(key('date'), () => ({ at }))).toEqual({
-      status: 'replayed',
-      result: restored,
-    });
+    // @ts-expect-error ONCE-2：Date 不是 JSON 值
+    const dated = receipts.commitOnce(key('date'), () => ({ at }));
+    expect(dated).toEqual({ status: 'applied', result: { at: at.toJSON() } });
+    // @ts-expect-error ONCE-2：函数不是 JSON 值
+    const called = receipts.commitOnce(key('function'), () => () => 1);
+    expect(called).toEqual({ status: 'applied', result: undefined });
   });
 
   test('ONCE-3 同标识异指纹不执行 work 得到 conflict，不同 scope 互不影响', () => {
@@ -130,7 +133,7 @@ describe('receipts', () => {
     });
   });
 
-  test('ONCE-4 work 抛错或返回值不能序列化为 JSON 时一起撤销，可以再次提交', () => {
+  test('ONCE-4 work 抛错或 JSON.stringify 抛错时一起撤销，可以再次提交，签名拒绝非 JSON 值', () => {
     const connection = open();
     const receipts = createReceipts(connection);
     expect(() =>
@@ -139,10 +142,20 @@ describe('receipts', () => {
         throw new Error('business failed');
       })
     ).toThrow('business failed');
+    // 循环引用符合 JSON 值的类型，JSON.stringify 在运行时抛错。
     expect(() =>
+      receipts.commitOnce(key(), () => {
+        const cyclic: { [key: string]: JsonValue } = { ...order(connection, 'cyclic') };
+        cyclic.self = cyclic;
+        return cyclic;
+      })
+    ).toThrow(TypeError);
+    expect(() =>
+      // @ts-expect-error ONCE-4：bigint 不是 JSON 值
       receipts.commitOnce(key(), () => ({ ...order(connection, 'big'), id: 1n }))
     ).toThrow(TypeError);
     expect(() =>
+      // @ts-expect-error ONCE-4：返回 Promise 的 work 在类型上被拒绝
       receipts.commitOnce(key(), async () => {
         order(connection, 'async');
       })
