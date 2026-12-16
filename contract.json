@@ -236,7 +236,7 @@
     "search": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/search",
-      "maxLines": 464,
+      "maxLines": 465,
       "imports": ["node:crypto"],
       "faults": [],
       "contracts": {

@@ -390,6 +390,7 @@ export function openVectorIndexes(
       if (cached?.serial === state.serial && cached.version === state.version) {
         return cached;
       }
+      cached = undefined; // 先放掉旧矩阵，重读时的峰值约为矩阵的两倍而不是三倍
       const rows = connection
         .prepare<{ id: string; revision: string; vector: Uint8Array; norm: number }>(
           `SELECT id, revision, vector, norm FROM ${items} ORDER BY id`
