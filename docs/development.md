@@ -63,6 +63,7 @@ Claude Code 可直接使用 `.claude/agents/` 中的 `researcher`、`reviewer`�
 - 返回 Promise 的函数和方法不同步抛错，参数不合法也以拒绝报告。
 - 持有资源的对象都有 `close(): Promise<void>`，可等待、可重复调用。
 - 返回的 `Uint8Array` 独占自己的 `ArrayBuffer`，不引用 Buffer 池或更大的读取块：结构化克隆和长期保存时不会带出、占住别的数据。
+- 用作标识、键或词元并存入 SQLite 的字符串，在入口要求良构（`isWellFormed()`），否则抛 `TypeError`。node:sqlite 会把孤立代理项换成 U+FFFD，不同的值会变成同一个。经 `JSON.stringify` 保存的文本会被转义，不受影响。
 - 类型如实表达运行时的要求：必须同步的回调在类型上拒绝返回 Promise，经过 JSON 保存的值在类型上限定为 JSON 值。
 - 需要观测的模块接受可选的 `onFact`，事实不含键、路径、参数、内容和错误文本。
 - 底层错误原样抛出。需要识别时提供一个取细节的函数，例如 `sqliteErrorCode()`、`gitFailure()`，不包装成新错误类。
