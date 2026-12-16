@@ -28,7 +28,8 @@ export interface SqliteConnection {
 }
 
 const CACHE_SIZE = 128; // 决定 S7：固定值，不做成选项
-const SAVEPOINT = 'alembic_atomic'; // 保存点严格后进先出，同名时总是落到最内层
+// 嵌套的保存点按层编号：回调释放了它时 RELEASE 失败，而不是落到外层的同名保存点（SQL-9）。
+const SAVEPOINT = 'alembic_atomic';
 const RETRY_MS = 5; // 切换日志模式时两次尝试的间隔
 const ALL_PAGES = 2 ** 31 - 1; // node 接受的最大步长：备份一步复制全部页
 
@@ -118,8 +119,6 @@ export function openSqlite(options: {
       throw busy(error);
     }
   }
-  // 回调可能在事务中关闭连接（SQL-10），关闭后不能再读事务状态。
-  const active = () => !closed && db.isTransaction;
   const report = (outcome: Outcome, dispatched: boolean, waitMs: number, runMs: number) => {
     try {
       onFact?.({ op: 'sqlite.atomic', outcome, dispatched, waitMs, runMs });
@@ -141,26 +140,49 @@ export function openSqlite(options: {
       depth--;
     }
   };
-  // SQL-9：回调自行结束了事务，无法确认它提交了什么。
+  // SQL-9：事务或保存点已不在，无法确认回调提交了什么。
   const unknown = (cause?: unknown) =>
     new Fault('OUTCOME_UNKNOWN', 'sqlite transaction outcome unknown', { cause });
+  // SQL-13：事务在回调执行期间被结束后，经本连接的语句不再执行，不会以自动提交方式生效。
+  const ready = () => {
+    if (depth > 0 && !use().isTransaction) {
+      throw unknown();
+    }
+    return use();
+  };
+  // SQL-7、SQL-9：撤销成功时原错误照旧；撤销失败说明事务或保存点已不在，结果无法确认。
+  // 回调关闭了连接时，关闭已经回滚（SQL-10）。
+  const undo = (error: unknown, sql: string) => {
+    if (closed) {
+      return error;
+    }
+    try {
+      db.exec(sql);
+      return error;
+    } catch {
+      // SQL-9：没有可撤销的事务或保存点。
+      return unknown(error);
+    }
+  };
 
   function nested<T>(work: () => T): T {
-    use().exec(`SAVEPOINT ${SAVEPOINT}`);
+    const name = `${SAVEPOINT}${depth}`;
+    ready().exec(`SAVEPOINT ${name}`);
+    let result: T;
     try {
-      const result = call(work);
-      if (!use().isTransaction) {
-        throw unknown();
-      }
-      db.exec(`RELEASE ${SAVEPOINT}`);
-      return result;
+      result = call(work);
     } catch (error) {
-      // SQL-5、SQL-7：只撤销内层；SQLite 已自行结束事务时没有可回滚的保存点。
-      if (active()) {
-        db.exec(`ROLLBACK TO ${SAVEPOINT}; RELEASE ${SAVEPOINT}`);
-      }
-      throw error;
+      // SQL-5、SQL-7：只撤销内层；保存点或事务已不在时按 SQL-9 得到 OUTCOME_UNKNOWN。
+      throw undo(error, `ROLLBACK TO ${name}; RELEASE ${name}`);
     }
+    const connection = use();
+    try {
+      connection.exec(`RELEASE ${name}`);
+    } catch (error) {
+      // SQL-9：回调释放了这个保存点或结束了事务，无法确认它提交了什么。
+      throw unknown(error);
+    }
+    return result;
   }
 
   function atomic<T>(work: () => T): T {
@@ -185,31 +207,32 @@ export function openSqlite(options: {
       throw fault;
     }
     const began = performance.now();
-    // 观测规则：只有本模块作出的决定用错误码，回调抛出的一律记 FAILED。
     let outcome: Outcome = 'FAILED';
+    let failure: unknown; // 回调抛出的错误
     try {
-      const result = call(work);
-      if (closed) {
-        outcome = 'CLOSED'; // 回调关闭了连接后正常返回：CLOSED 是本模块的判定
-      }
-      if (!use().isTransaction) {
-        outcome = 'OUTCOME_UNKNOWN';
-        throw unknown();
-      }
+      let result: T;
       try {
-        db.exec('COMMIT');
+        result = call(work);
       } catch (error) {
-        // SQL-9：事务仍然打开说明没有提交，回滚后按原错误处理；否则结果无法确认。
-        const fault = db.isTransaction ? busy(error) : unknown(error);
-        outcome = fault === error ? 'FAILED' : (fault as Fault).code;
-        throw fault;
+        // SQL-7：事务仍在则回滚、原样抛出；已不在则按 SQL-9 得到 OUTCOME_UNKNOWN。
+        failure = error;
+        throw undo(error, 'ROLLBACK');
+      }
+      const connection = use(); // 回调关闭了连接后正常返回：CLOSED（SQL-10）
+      try {
+        connection.exec('COMMIT');
+      } catch (error) {
+        // SQL-9：回滚成功说明没有提交，按原错误处理（忙按 SQL-8 得到 BUSY）；否则结果无法确认。
+        // 回调自行结束了事务时 COMMIT 也在这里失败。
+        const settled = undo(error, 'ROLLBACK');
+        throw settled === error ? busy(error) : settled;
       }
       outcome = 'OK';
       return result;
     } catch (error) {
-      // SQL-6、SQL-7、SQL-9：事务仍然打开时回滚，错误原样传出。
-      if (active()) {
-        db.exec('ROLLBACK');
+      // OBS-1 与 5.5：本模块作出的决定用错误码，回调抛出而原样传出的一律记 FAILED。
+      if (error !== failure && error instanceof Fault) {
+        outcome = error.code;
       }
       throw error;
     } finally {
@@ -237,7 +260,7 @@ export function openSqlite(options: {
     statements.set(key, statement);
     const target = statement;
     const bind = (params: Params) => {
-      use();
+      ready(); // SQL-10、SQL-13
       return params as [Record<string, SqlValue>];
     };
     return {
@@ -265,7 +288,7 @@ export function openSqlite(options: {
       return use().isTransaction;
     },
     prepare,
-    exec: (sql) => use().exec(sql),
+    exec: (sql) => ready().exec(sql),
     atomic,
     dataVersion: () => Number(prepare('PRAGMA data_version').get()!.data_version),
     async backup(targetPath) {

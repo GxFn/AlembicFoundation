@@ -214,7 +214,7 @@ type FactSink = (fact: Readonly<Fact>) => void;
 
 `cache.get` 的 `dispatched` 表示读取已被接纳，`waitMs` 是总耗时，`runMs` 为 0。加载耗时由 `cache.load` 上报。
 
-`sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。模块自己判定的 `CLOSED` 事实记 `CLOSED`，例如回调关闭了连接后正常返回。
+`sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。内层的故障从外层回调抛出时，外层按回调抛错处理：事务仍在则回滚、原样抛出，事实记 `FAILED`；事务已不在则按 `SQL-9` 得到 `OUTCOME_UNKNOWN`，事实也记 `OUTCOME_UNKNOWN`。模块自己判定的 `CLOSED` 事实记 `CLOSED`，例如回调关闭了连接后正常返回。
 
 `process.run` 的 `dispatched` 表示进程已经创建，`waitMs` 为 0。返回结果时记 `OK`（无论 `end` 是什么），取消时记 `CANCELLED`，无法创建进程时记 `FAILED`。
 
@@ -365,10 +365,11 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。
 - `SQL-7` 回调抛错时回滚，并原样抛出该错误。
 - `SQL-8` `atomic()` 取写锁、`openSqlite()` 切换日志模式时，等待超过 `busyTimeoutMs` 得到 `BUSY`，没有写入任何内容；打开时得到 `BUSY` 的连接已关闭。
-- `SQL-9` 提交失败且无法确认结果时得到 `OUTCOME_UNKNOWN`。事务仍然打开时先回滚，再按原错误处理。回调自行结束了事务，也得到 `OUTCOME_UNKNOWN`。
+- `SQL-9` 回调结束或提交时事务已不在（SQLite 因磁盘已满、触发器 `RAISE(ROLLBACK)` 等错误自动回滚，或回调自行提交、回滚），以及提交失败且无法确认结果时，得到 `OUTCOME_UNKNOWN`，原始错误作为 `cause`。提交失败而事务仍然打开时，先回滚，再按原错误处理。嵌套的保存点同样适用。
 - `SQL-10` `close()` 可重复调用，之后的任何调用得到 `CLOSED`，包括关闭前已准备好的语句。关闭时事务未结束则先回滚，`close()` 以说明原因的错误拒绝，连接仍然关闭。本连接的锁在 `close()` 开始时释放；进行中的 `backup()` 继续完成，`close()` 等它们结束后才兑现。关闭开始后调用 `backup()` 得到 `CLOSED`。
 - `SQL-11` `dataVersion()` 只在其他连接提交后变化。它只能提示“有变化”，不能当作业务版本号。
 - `SQL-12` `backup()` 用自己的只读连接复制某一时刻已提交的完整内容，副本可独立打开且完整性检查通过。本连接的事务与并发写入不影响备份，可以在 `atomic()` 回调中调用，只读连接也可以作为来源。等待读锁超过 `busyTimeoutMs` 得到 `BUSY`。先写目标所在目录的临时文件，成功后改名替换目标；失败时删除临时文件，目标路径保持原状。`':memory:'` 连接调用时抛 `TypeError`（以拒绝报告）。
+- `SQL-13` 事务在回调执行期间被结束后，经本连接执行的语句（`Statement` 的三个方法与 `exec()`）不再执行，抛 `OUTCOME_UNKNOWN`，直到最外层 `atomic()` 返回。回调后续的语句不会以自动提交方式生效。
 
 除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。
 

@@ -60,6 +60,16 @@ const insertPair = (connection: SqliteConnection) => {
 const pragma = (connection: SqliteConnection, name: string) =>
   Object.values(connection.prepare(`PRAGMA ${name}`).get()!)[0];
 
+// 返回 run 抛出的错误；没有抛错时测试失败。
+function thrown(run: () => unknown): Error & { cause?: unknown } {
+  try {
+    run();
+  } catch (error) {
+    return error as Error & { cause?: unknown };
+  }
+  throw new Error('expected an error');
+}
+
 describe('sqlite', () => {
   test('SQL-1 只读或不创建时文件不存在则失败且不建文件，只读连接写入失败', async () => {
     const missing = join(dir, 'missing.sqlite');
@@ -216,7 +226,7 @@ describe('sqlite', () => {
     expect(values(connection)).toEqual(['kept']);
   });
 
-  test('SQL-7 回调抛错时回滚并原样抛出，SQLite 自行结束事务时也不替换错误', () => {
+  test('SQL-7 回调抛错时回滚并原样抛出，约束冲突前的写入也被撤销', () => {
     const connection = table(open());
     const failure = new Error('work failed');
     let caught: unknown;
@@ -240,16 +250,6 @@ describe('sqlite', () => {
       conflict = e;
     }
     expect(sqliteErrorCode(conflict)).toBe(2067);
-    connection.exec(
-      "CREATE TRIGGER boom BEFORE INSERT ON t WHEN NEW.v = 'boom' BEGIN SELECT RAISE(ROLLBACK, 'boom'); END"
-    );
-    let raised: unknown;
-    try {
-      connection.atomic(() => connection.atomic(() => insert(connection, 'boom')));
-    } catch (e) {
-      raised = e;
-    }
-    expect(sqliteErrorCode(raised)).toBe(1811);
     expect(values(connection)).toEqual([]);
     expect(connection.inTransaction).toBe(false);
   });
@@ -369,6 +369,142 @@ describe('sqlite', () => {
     expect(facts).toMatchObject([{ outcome: 'BUSY', dispatched: true }]);
     reader.exec('COMMIT');
     expect(values(reader)).toEqual([]);
+  });
+
+  test('SQL-9 SQLite 在回调中自行回滚时得到 OUTCOME_UNKNOWN，原错误为 cause，内外层都如此 OBS-1', () => {
+    const facts: Fact[] = [];
+    const connection = table(open({ onFact: (f) => facts.push(f) }));
+    connection.exec(
+      "CREATE TRIGGER boom BEFORE INSERT ON t WHEN NEW.v = 'boom' BEGIN SELECT RAISE(ROLLBACK, 'boom'); END"
+    );
+    // 回调抛出 SQLite 的原错误时事务已不在：结果无法确认。
+    const direct = thrown(() =>
+      connection.atomic(() => {
+        insert(connection, 'a');
+        insert(connection, 'boom');
+      })
+    );
+    expect(isFault(direct, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(sqliteErrorCode(direct.cause)).toBe(1811);
+    // 嵌套：内层得到 OUTCOME_UNKNOWN；外层回调抛出它时事务已不在，外层也得到 OUTCOME_UNKNOWN。
+    let inner: unknown;
+    const outer = thrown(() =>
+      connection.atomic(() => {
+        insert(connection, 'b');
+        inner = thrown(() => connection.atomic(() => insert(connection, 'boom')));
+        throw inner;
+      })
+    );
+    expect(isFault(inner, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(sqliteErrorCode((inner as Error).cause)).toBe(1811);
+    expect(isFault(outer, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(outer.cause).toBe(inner);
+    // 回调吞掉错误后正常返回：同样无法确认。
+    let ignored: unknown;
+    const swallowed = thrown(() =>
+      connection.atomic(() => {
+        insert(connection, 'c');
+        ignored = thrown(() => insert(connection, 'boom'));
+        return 'done';
+      })
+    );
+    expect(sqliteErrorCode(ignored)).toBe(1811);
+    expect(isFault(swallowed, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(values(connection)).toEqual([]);
+    expect(connection.inTransaction).toBe(false);
+    expect(facts.map((f) => f.outcome)).toEqual([
+      'OUTCOME_UNKNOWN',
+      'OUTCOME_UNKNOWN',
+      'OUTCOME_UNKNOWN',
+    ]);
+  });
+
+  test('SQL-9 嵌套回调释放了 atomic 的保存点或自行提交时得到 OUTCOME_UNKNOWN，外层事务仍在时回滚并原样抛出 OBS-1', () => {
+    const facts: Fact[] = [];
+    const connection = table(open({ onFact: (f) => facts.push(f) }));
+    // 三层：最内层回调释放了调用方在它之前开的保存点，最内层的保存点随之释放。
+    let inner: unknown;
+    const outer = thrown(() =>
+      connection.atomic(() => {
+        insert(connection, 'outer');
+        connection.atomic(() => {
+          insert(connection, 'middle');
+          connection.exec('SAVEPOINT mine');
+          inner = thrown(() =>
+            connection.atomic(() => {
+              insert(connection, 'inner');
+              connection.exec('RELEASE mine');
+            })
+          );
+          throw inner;
+        });
+      })
+    );
+    expect(isFault(inner, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(outer).toBe(inner);
+    // 释放保存点后再抛错：内层撤销不了，结果无法确认，原错误为 cause。
+    const failure = new Error('after release');
+    const released = thrown(() =>
+      connection.atomic(() => {
+        connection.exec('SAVEPOINT mine');
+        connection.atomic(() => {
+          insert(connection, 'x');
+          connection.exec('RELEASE mine');
+          throw failure;
+        });
+      })
+    );
+    expect(isFault(released, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(released.cause).toBe(failure);
+    expect(values(connection)).toEqual([]);
+    // 嵌套回调自行提交：事务已不在，内外层都得到 OUTCOME_UNKNOWN。
+    const committed = thrown(() =>
+      connection.atomic(() =>
+        connection.atomic(() => {
+          insert(connection, 'committed');
+          connection.exec('COMMIT');
+        })
+      )
+    );
+    expect(isFault(committed, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(isFault(committed.cause, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(values(connection)).toEqual(['committed']);
+    expect(facts.map((f) => f.outcome)).toEqual(['FAILED', 'FAILED', 'OUTCOME_UNKNOWN']);
+  });
+
+  test('SQL-13 事务在回调中被结束后，经本连接的语句不再执行并抛 OUTCOME_UNKNOWN，不会自动提交', () => {
+    const connection = table(open());
+    connection.exec(
+      "CREATE TRIGGER boom BEFORE INSERT ON t WHEN NEW.v = 'boom' BEGIN SELECT RAISE(ROLLBACK, 'boom'); END"
+    );
+    const write = connection.prepare('INSERT INTO t(v) VALUES (?)');
+    const read = connection.prepare('SELECT v FROM t');
+    // 回调里的错误先收集起来：回调中的断言失败也会被 atomic() 包成 OUTCOME_UNKNOWN。
+    const attempts: unknown[] = [];
+    const error = thrown(() =>
+      connection.atomic(() => {
+        insert(connection, 'before');
+        attempts.push(thrown(() => insert(connection, 'boom')));
+        attempts.push(thrown(() => write.run('after')));
+        attempts.push(thrown(() => read.get()));
+        attempts.push(thrown(() => read.all()));
+        attempts.push(thrown(() => connection.exec("INSERT INTO t(v) VALUES ('exec')")));
+        attempts.push(thrown(() => connection.atomic(() => write.run('nested'))));
+      })
+    );
+    expect(sqliteErrorCode(attempts[0])).toBe(1811);
+    expect(attempts.slice(1).map((e) => isFault(e, 'OUTCOME_UNKNOWN'))).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(isFault(error, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(values(connection)).toEqual([]);
+    // 最外层 atomic() 返回后恢复正常。
+    write.run('later');
+    expect(values(connection)).toEqual(['later']);
   });
 
   test('SQL-10 close 可重复调用，之后任何调用得到 CLOSED，未结束的事务被回滚且 close 拒绝', async () => {

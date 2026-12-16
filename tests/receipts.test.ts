@@ -54,6 +54,35 @@ describe('receipts', () => {
     expect(receiptCount(other)).toBe(1);
   });
 
+  test('ONCE-1 SQLite 在 work 中自行回滚而 work 吞掉错误继续写，业务写入与凭据都不落盘，重提得到 applied', () => {
+    const connection = open();
+    connection.exec(
+      "CREATE TRIGGER boom BEFORE INSERT ON orders WHEN NEW.payload = 'boom' BEGIN SELECT RAISE(ROLLBACK, 'boom'); END"
+    );
+    const receipts = createReceipts(connection);
+    let boom = true;
+    const work = () => {
+      order(connection, 'line-1');
+      if (boom) {
+        try {
+          order(connection, 'boom'); // 尽力而为的附加写入
+        } catch {
+          // work 吞掉错误继续写：之后的语句不能以自动提交方式落盘
+        }
+      }
+      order(connection, 'line-2');
+      return { lines: 2 };
+    };
+    expect(() => receipts.commitOnce(key(), work)).toThrow(
+      expect.objectContaining({ code: 'OUTCOME_UNKNOWN' })
+    );
+    expect(orders(connection)).toEqual([]);
+    expect(receiptCount(connection)).toBe(0);
+    boom = false;
+    expect(receipts.commitOnce(key(), work)).toEqual({ status: 'applied', result: { lines: 2 } });
+    expect(orders(connection)).toEqual(['line-1', 'line-2']);
+  });
+
   test('ONCE-2 同标识同指纹不执行 work 得到 replayed，两次都返回 JSON 还原值', () => {
     const connection = open();
     const receipts = createReceipts(connection);
