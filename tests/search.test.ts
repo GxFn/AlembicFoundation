@@ -571,7 +571,7 @@ describe('search', () => {
     const connection = open({ busyTimeoutMs: 5000 });
     const textIdentity = { fields: ['body'], tokenizerVersion: 't' };
     const identity = { ...vectorIdentity, dimension: 2 };
-    const cells = new Int32Array(new SharedArrayBuffer(8));
+    const cells = new Int32Array(new SharedArrayBuffer(12));
     const worker = new Worker(new URL('./fixtures/search-churn.mjs', import.meta.url), {
       workerData: { path, cells: cells.buffer, textIdentity, vectorIdentity: identity },
     });
@@ -604,6 +604,10 @@ describe('search', () => {
       for (const [name, operation, allowed] of operations) {
         const start = Atomics.load(cells, 1);
         while (Atomics.load(cells, 1) - start < 100) {
+          // 另一个线程出错退出后轮数不再增加。它的错误在 finally 等待退出时抛出。
+          if (Atomics.load(cells, 2) !== 0) {
+            throw new Error('churn worker failed');
+          }
           try {
             const result = JSON.stringify(operation());
             if (!allowed.some((value) => JSON.stringify(value) === result)) {
