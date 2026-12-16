@@ -1,0 +1,38 @@
+{
+  "name": "alembic-foundation",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GxFn/AlembicFoundation.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "workspaces": [
+    "packages/foundation",
+    "packages/foundation-node"
+  ],
+  "scripts": {
+    "build": "node scripts/clean.mjs && tsc -b packages/foundation packages/foundation-node && tsc -p tsconfig.json",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "check:boundaries": "node scripts/boundaries.mjs",
+    "check:contracts": "node scripts/contracts.mjs",
+    "check:api": "node scripts/api.mjs",
+    "api:update": "node scripts/api.mjs --update",
+    "check:consumer": "node scripts/consumer.mjs",
+    "test": "vitest run",
+    "check": "npm run build && npm run lint && npm run check:boundaries && npm run check:contracts && npm run check:api && npm run check:privacy && npm run test && npm run check:consumer",
+    "check:privacy": "node scripts/privacy.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.4.6",
+    "@types/node": "^26.6.11",
+    "lru-cache": "^11.6.0",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.6"
+  }
+}

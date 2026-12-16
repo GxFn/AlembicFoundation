@@ -1,0 +1,139 @@
+# 实施总计划
+
+2026-12-15 · 供 Opus、Codex 和人接手。只需要本仓库的文档，不需要任何对话记录。
+
+项目处于开发期，没有在用的用户和数据。所有工作直接做到最终形态：不写过渡、兼容、双路并行和回退代码。
+
+## 1 阶段总览
+
+| 阶段 | 内容 | 契约定义 | 依赖 | 状态 |
+|---|---|---|---|---|
+| M1 | 九个基础模块 | `architecture.md` 第 5 节 | 无 | 已实现，独立评审中 |
+| M2 | `foundation-node/sqlite`、`/receipts` | `design/storage.md` | M1 | 待开始 |
+| M3 | `foundation-node/journal` | `design/journal.md` | M2 | 待开始 |
+| M4 | `foundation-node/process`、`/git`、`/input` | `design/runtime.md` | M1 | 待开始 |
+| M5 | `foundation-node/search` | `design/search.md` | M2 | 待开始 |
+| M6a | `foundation/language`、`@alembic/lang-typescript` | `design/language.md` | M4 | 待开始 |
+| M6b | `@alembic/lang-apple` | `design/language.md` | M6a，且用户指定真实 Xcode 工程 | 待开始 |
+| M7 | 五仓一次性改接，删除旧实现 | `tasks/` | 见第 4 节 | 待开始，需用户授权修改各仓 |
+
+M2 与 M4 可以并行，M3 与 M5 可以并行。并行时各自使用独立分支或工作树，`architecture.md`、`contract.json`、`package.json` 由后完成的一方合并。
+
+Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第 4 节的次序逐个开工，每个开工前需要用户确认。
+
+## 2 每个模块的固定步骤
+
+1. **移入契约。** 把设计文档中的接口和编号契约原样移入 `architecture.md` 第 5 节，在 `contract.json` 登记模块、入口、允许的导入、错误码和契约。设计文档随后只保留决定、理由和实现要点。
+2. **先写失败测试。** 每个编号至少一条，标题含编号。时序用可控信号，不用固定等待。
+3. **实现。** 遵守架构文档第 6 节，尤其是 6.1“防止过度防御”。
+4. **跑 `npm run check`，** 再把测试连跑 20 次，全部通过。
+5. **独立评审。** 由没有参与实现的代理或人执行，要求见第 5 节。评审发现的缺陷修复后重跑第 4 步。
+6. **更新本文第 1 节的状态，** 在第 6 节登记本阶段的裁定。
+
+一个模块完成后再开始下一个。不提前创建后续模块的空文件、占位接口或开关。
+
+## 3 各阶段的输入、产出、验收与停止条件
+
+### M1 收尾
+
+- **输入**：现有实现、独立评审报告。
+- **产出**：评审中已复现的缺陷全部修复，每个缺陷有一条回归测试。
+- **验收**：`npm run check` 通过；CI 在 macOS 与 Linux 上都实际跑通（需要用户同意首次推送）。
+- **已知待修**：`gate` 在登记名额之前就同步执行 `work`。`work` 内同步再次提交会突破 `concurrency`（违反 `GATE-1`），在 `work` 内同步调用 `close()` 会提前返回（违反 `GATE-6`）。
+
+### M2 sqlite 与 receipts
+
+- **输入**：`design/storage.md`、`research/sqlite.md`、`research/sqlite-probes/`。
+- **产出**：两个子路径；Drizzle 会话适配的对照测试（适配代码不超过 80 行，只用开发依赖）；探测脚本转成测试后删除。
+- **验收**：`SQL-*` 与 `ONCE-*` 全部有测试；真实子进程在提交前后被 SIGKILL 时，`ONCE-7` 成立；两个进程争用写锁时 `SQL-8` 成立。
+- **停止**：Drizzle 适配在 80 行内做不到，或需要改 Drizzle 源码。这会影响决定 S4，需要用户决定。
+
+### M3 journal
+
+- **输入**：`design/journal.md`、`research/journal.md`。
+- **产出**：一个子路径，含真实多进程测试。
+- **验收**：`JRN-*` 全部有测试；持有者进程被 SIGKILL 后另一进程能接管，原持有者恢复后的写入得到 `stale`；进程被暂停（SIGSTOP）时不被判为死亡；上述测试在 macOS 与 Linux 上都通过。
+- **停止**：Linux 上文件锁判活的结果与 macOS 不同。这会推翻 J 系列决定的基础，先报告实测结果。
+
+### M4 process、git、input
+
+- **输入**：`design/runtime.md`、`research/input-git-process.md`、`research/m5-probes/`。
+- **产出**：三个子路径，按 process、git、input 的次序逐个完成。
+- **验收**：`PROC-*`、`GIT-*`、`INPUT-*` 全部有测试；`GIT-1` 对每个方法都做了 `.git` 前后比对；取消后进程表中没有残留。
+- **停止**：某个 Git 查询只能用会写入 `.git` 的命令实现；Linux 上进程组清理达不到 `PROC-3`。
+
+### M5 search
+
+- **输入**：`design/search.md`、`research/search.md`、`research/search-probes/`。
+- **产出**：一个子路径。
+- **验收**：`IDX-*`、`FTS-*`、`VEC-*` 全部有测试；10,000 条 1,024 维向量的查询 p50 在开发机上低于 20 ms（用单独脚本测量，不放进 `check`）。
+- **停止**：需要引入任何第三方或原生依赖。
+
+### M6a language 与 lang-typescript
+
+- **输入**：`design/language.md`、`research/language.md`，五仓在各任务卡所列提交上的只读快照。
+- **产出**：`@alembic/foundation/language`（只有类型）；新包 `packages/lang-typescript`；可复用的适配器契约测试套件。
+- **验收**：`LANG-*` 全部有测试；879 条历史关系逐条分类，缺失项各有原因；分析 AlembicCore 全仓时，宿主进程常驻内存不增加 100 MB 以上；关闭后无残留子进程。
+- **停止**：接口无法表达 TypeScript 给出的某类事实。先提出接口修改，不在适配器里绕过。
+
+### M6b lang-apple
+
+- **输入**：M6a 的契约测试套件、`research/language-probes/isread.c`、用户指定的真实 Xcode 工程。
+- **产出**：新包 `packages/lang-apple`，含原生读取程序源码与构建脚本。
+- **验收**：通过同一套契约测试；历史 baseline 与 challenge 样例全部得到预期结果；真实工程上变体能够区分，切换分支后不输出过期位置。
+- **停止**：真实工程的索引不全、不能区分变体，或读取程序需要签名公证才能使用。
+
+### M7 五仓改接
+
+按第 4 节执行。**修改任何一个上层仓库之前，都必须得到用户对该仓库的明确授权。**
+
+## 4 五仓改接
+
+每张卡直接替换并删除旧实现。C1 至 C3 的任务卡已写好。C4 至 C8 在对应模块通过后，由实施者按 `tasks/README.md` 的格式写卡，经用户确认后执行，删除清单以研究报告中列出的位置为准。
+
+| 卡 | 内容 | 依赖 | 要删除的旧实现 |
+|---|---|---|---|
+| [C1](tasks/C1-search-cache.md) | 检索缓存 | M1 | Core `SearchEngine` 自带缓存 |
+| [C2](tasks/C2-embedding.md) | 嵌入并发、失败上报 | M1 | 各处并发循环、`batchSync`、provider 内部排队 |
+| [C3](tasks/C3-logging.md) | Agent 日志 | M1 | Agent 对 Core 日志的依赖 |
+| C4 | 存储连接与事务 | M2 | `research/sqlite.md` 所列 better-sqlite3 连接与各套事务写法 |
+| C5 | 任务记录 | M3 | `research/journal.md` 的可删除清单，包括两个宿主“启动即把他人任务标为失败”的逻辑 |
+| C6 | 进程、Git、输入 | M4 | `research/input-git-process.md` 第 6 节。其中第 4 项以 `design/runtime.md` 的 R5 为准：录制与重放留在 Core |
+| C7 | 全文与向量 | M5、C4 | `research/search.md` 第 6 节。约 4,350 行自研向量代码、代际文件与激活文件 |
+| C8 | 语言分析 | M6a、C6 | `research/language.md` 第 7 节，包括 CodeGraph 依赖 |
+
+C1、C2、C3 互不依赖。C4 先于 C5 与 C7。每张卡的验收都包含目标仓库自己的完整检查，并列出删除的文件与行数。
+
+Core 可以导入两个包中的函数和类型，但不自行创建长寿命资源：数据库连接、线程、Gate、Scope、语言适配器都由宿主创建后传入。
+
+## 5 防止偏离
+
+**机器检查。** `npm run check` 会拦截：未在 `contract.json` 登记的入口、未登记的导入、契约编号与测试不对应、公开接口变化、超出行数预算、没有注明编号的错误捕获、签入本机路径。不得为了通过检查而放宽检查脚本或提高预算；确有必要时，在提交说明中写明理由。
+
+**独立评审必须回答五个问题：**
+
+1. 每条契约是否真的成立？至少挑三分之一，用自己写的探测或改坏实现的方式验证测试会失败。
+2. 有没有契约之外的公开行为、参数、导出？
+3. 有没有指不出契约编号、也给不出可复现失败的防御代码？
+4. 契约要求的错误处理是否被删掉或吞掉？
+5. 是否重复实现了别的模块已有的能力？
+
+只有实际复现过的问题才算缺陷。风格意见不阻塞。
+
+**遇到文档没写清的地方**，依次按契约文字、六条原则、最简单的实现来裁定，在第 6 节记一行，然后继续。只有下列情况停下来问用户：
+
+- 要改变已有契约的含义，或推翻设计文档中的某项决定。
+- 要新增第三方运行依赖、包或本计划以外的子路径。
+- 某阶段的“停止”条件出现。
+- 要修改上层仓库、提交、推送、发布，或对外公开内容。
+
+实现中发现更好的设计时，先写明实测依据和影响范围，再请用户决定，不要直接改。
+
+## 6 裁定记录
+
+| 日期 | 模块 | 问题 | 裁定 |
+|---|---|---|---|
+| 2026-12-15 | cache、gate、worker | 工作或加载自身抛错时，事实记什么 | 一律 `FAILED`，调用方已取消时记 `CANCELLED`。不读取错误里的代码，避免嵌套限流重复计数 |
+| 2026-12-15 | search | 历史决策曾要求向量统一使用 USearch | 首版改为零依赖精确计算，依据见 `design/search.md` 第 4 节 |
+| 2026-12-15 | input | 录制与重放是否迁入 Foundation | 留在 Core，只迁入安全读取 |
+| 2026-12-15 | language | 是否设集中的工具链探测模块 | 不设，由各适配器包导出 `probe()` |

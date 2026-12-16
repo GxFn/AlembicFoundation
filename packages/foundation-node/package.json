@@ -1,0 +1,42 @@
+{
+  "name": "@alembic/foundation-node",
+  "version": "0.1.0",
+  "private": true,
+  "description": "基于 Node 内置模块的资源寿命、并发额度与专属线程。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GxFn/AlembicFoundation.git",
+    "directory": "packages/foundation-node"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts"
+  ],
+  "exports": {
+    "./context": {
+      "types": "./dist/context.d.ts",
+      "import": "./dist/context.js"
+    },
+    "./scope": {
+      "types": "./dist/scope.d.ts",
+      "import": "./dist/scope.js"
+    },
+    "./gate": {
+      "types": "./dist/gate.d.ts",
+      "import": "./dist/gate.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js"
+    }
+  },
+  "dependencies": {
+    "@alembic/foundation": "0.1.0"
+  },
+  "engines": {
+    "node": ">=26.13.1"
+  }
+}

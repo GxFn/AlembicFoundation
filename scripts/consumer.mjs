@@ -1,0 +1,169 @@
+// 空目录安装：用 npm pack 的包在没有 workspace 链接的临时目录安装，
+// 覆盖“只装基础包”和“两包都装”，验证公开子路径、封闭路径、无第三方包与消费者类型检查。
+import { execFileSync } from 'node:child_process';
+import {
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { finish, readJson, root, tools } from './lib.mjs';
+
+const contract = readJson('contract.json');
+const problems = [];
+const temp = mkdtempSync(join(tmpdir(), 'alembic-consumer-'));
+const run = (cmd, args, cwd) =>
+  execFileSync(cmd, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const npm = (args, cwd) =>
+  run('npm', [...args, '--ignore-scripts', '--no-audit', '--no-fund'], cwd);
+
+// 每个场景的消费者文件：只用该场景安装的包，覆盖每个公开子路径。
+const consumers = {
+  base: `import { Fault, isFault } from '@alembic/foundation/fault';
+import { createLogger } from '@alembic/foundation/logging';
+import { mapBounded } from '@alembic/foundation/map';
+import { createCache } from '@alembic/foundation/cache';
+import { type Fact, createObservationChannel } from '@alembic/foundation/observe';
+const facts: Fact[] = [];
+const cache = createCache<{ n: number }>({ max: 1, ttlMs: 10, load: () => ({ n: 1 }), onFact: (f) => facts.push(f) });
+const log = createLogger<string>({ project: ({ event }) => event, write: () => {} });
+log.info('x');
+const n: number = (await cache.get('k')).n + (await mapBounded([1], 1, (x) => x))[0]!;
+const ok: boolean = isFault(new Fault('BUSY')) && typeof createObservationChannel === 'function';
+export { n, ok };
+`,
+  node: `import { createContext } from '@alembic/foundation-node/context';
+import { createScope, type Scope } from '@alembic/foundation-node/scope';
+import { createGate } from '@alembic/foundation-node/gate';
+import { createWorker, serveWorker } from '@alembic/foundation-node/worker';
+const scope: Scope = createScope();
+const gate = createGate({ concurrency: 1, maxPending: 0 });
+const ctx = createContext<{ id: string }>();
+const v: number = await gate.run(() => ctx.run({ id: 'a' }, () => 1));
+await scope.close();
+export { v, createWorker, serveWorker };
+`,
+};
+
+// 运行时探针：公开子路径可导入且无副作用；根路径与内部路径不可导入。
+const probe = (specs, blocked) => `
+const handles = () => process.getActiveResourcesInfo().join();
+const before = handles();
+for (const spec of ${JSON.stringify(specs)}) {
+  if (Object.keys(await import(spec)).length === 0) throw new Error('empty entry ' + spec);
+}
+if (handles() !== before) throw new Error('import created resources');
+for (const spec of ${JSON.stringify(blocked)}) {
+  try {
+    await import(spec);
+    throw new Error('importable: ' + spec);
+  } catch (error) {
+    if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error;
+  }
+}
+`;
+
+try {
+  const tarballs = {};
+  for (const [name, { dir }] of Object.entries(contract.packages)) {
+    const [info] = JSON.parse(npm(['pack', '--json', '--pack-destination', temp], join(root, dir)));
+    for (const file of info.files) {
+      if (!/^(package\.json|README\.md|LICENSE|dist\/[a-z-]+\.(js|d\.ts))$/.test(file.path)) {
+        problems.push(`${name}: unexpected packed file ${file.path}`);
+      }
+    }
+    tarballs[name] = join(temp, info.filename);
+  }
+  const base = '@alembic/foundation';
+  const scenarios = [
+    { label: 'base', packages: [base] },
+    { label: 'both', packages: Object.keys(contract.packages) },
+  ];
+  for (const { label, packages } of scenarios) {
+    const dest = join(temp, label);
+    mkdirSync(dest);
+    writeFileSync(
+      join(dest, 'package.json'),
+      JSON.stringify({ name: `consumer-${label}`, private: true, type: 'module' })
+    );
+    npm(['install', '--prefer-offline', ...packages.map((p) => tarballs[p])], dest);
+
+    const installed = [];
+    for (const entry of readdirSync(join(dest, 'node_modules'))) {
+      if (entry.startsWith('.')) {
+        continue;
+      }
+      const names = entry.startsWith('@')
+        ? readdirSync(join(dest, 'node_modules', entry)).map((n) => `${entry}/${n}`)
+        : [entry];
+      installed.push(...names);
+    }
+    const extra = installed.filter((n) => !packages.includes(n));
+    if (extra.length > 0 || installed.length !== packages.length) {
+      problems.push(`${label}: installed [${installed}] but expected exactly [${packages}]`);
+    }
+    for (const p of packages) {
+      if (lstatSync(join(dest, 'node_modules', p)).isSymbolicLink()) {
+        problems.push(`${label}: ${p} is a workspace link, not an installed tarball`);
+      }
+    }
+
+    const specs = Object.values(contract.modules)
+      .filter((m) => packages.includes(m.package))
+      .map((m) => m.entry);
+    const blocked = packages.flatMap((p) => [
+      p,
+      `${p}/dist/${p === base ? 'fault' : 'gate'}.js`,
+      `${p}/package.json`,
+    ]);
+    writeFileSync(join(dest, 'probe.mjs'), probe(specs, blocked));
+    try {
+      run(process.execPath, ['probe.mjs'], dest);
+    } catch (error) {
+      problems.push(`${label}: runtime probe failed: ${error.stderr || error.message}`);
+    }
+
+    // 类型检查：基础包按浏览器式环境（无 Node 类型）检查，两包场景加 Node 类型与示例宿主。
+    const files = ['consumer.ts'];
+    writeFileSync(
+      join(dest, 'consumer.ts'),
+      label === 'base' ? consumers.base : consumers.base + consumers.node
+    );
+    const options = [
+      '--strict',
+      '--exactOptionalPropertyTypes',
+      '--noEmit',
+      '--skipLibCheck',
+      'false',
+    ];
+    options.push('--module', 'nodenext', '--target', 'es2024');
+    if (label === 'base') {
+      options.push('--lib', 'es2024,dom'); // 目录里没有任何 @types，等于不带 Node 类型
+    } else {
+      for (const f of ['host.ts', 'worker.ts']) {
+        copyFileSync(join(root, 'examples', f), join(dest, f));
+      }
+      files.push('host.ts', 'worker.ts');
+      options.push('--lib', 'es2024,esnext.disposable', '--allowImportingTsExtensions');
+      options.push('--types', 'node', '--typeRoots', join(tools, 'node_modules', '@types'));
+    }
+    try {
+      run(
+        process.execPath,
+        [join(tools, 'node_modules/typescript/bin/tsc'), ...options, ...files],
+        dest
+      );
+    } catch (error) {
+      problems.push(`${label}: consumer type check failed:\n${error.stdout}${error.stderr}`);
+    }
+  }
+} finally {
+  rmSync(temp, { recursive: true, force: true });
+}
+
+finish('consumer', problems, 'base-only and both-package installs verified');

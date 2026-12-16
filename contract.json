@@ -1,0 +1,143 @@
+{
+  "source": "docs/architecture.md 第 5 节",
+  "packages": {
+    "@alembic/foundation": {
+      "dir": "packages/foundation",
+      "dependencies": []
+    },
+    "@alembic/foundation-node": {
+      "dir": "packages/foundation-node",
+      "dependencies": ["@alembic/foundation"]
+    }
+  },
+  "modules": {
+    "fault": {
+      "package": "@alembic/foundation",
+      "entry": "@alembic/foundation/fault",
+      "maxLines": 41,
+      "imports": [],
+      "faults": [],
+      "contracts": {
+        "FAULT-1": "effect 完全由 code 决定，none 表示可以安全重提",
+        "FAULT-2": "isFault 能识别另一份包副本的错误，不依赖原型链",
+        "FAULT-3": "isFault 对任意输入都不抛错"
+      }
+    },
+    "logging": {
+      "package": "@alembic/foundation",
+      "entry": "@alembic/foundation/logging",
+      "maxLines": 41,
+      "imports": [],
+      "faults": [],
+      "contracts": {
+        "LOG-1": "低于 min 的调用不执行投影",
+        "LOG-2": "只有 project 返回的内容到达 write，null 表示丢弃",
+        "LOG-3": "投影、写出或 onFault 抛错时日志调用不抛错"
+      }
+    },
+    "map": {
+      "package": "@alembic/foundation",
+      "entry": "@alembic/foundation/map",
+      "maxLines": 36,
+      "imports": [],
+      "faults": [],
+      "contracts": {
+        "MAP-1": "并发不超过 width，结果保持输入顺序，按需取项",
+        "MAP-2": "失败或取消后不再取项，通知在途回调并等其结束后以首个原因拒绝"
+      }
+    },
+    "cache": {
+      "package": "@alembic/foundation",
+      "entry": "@alembic/foundation/cache",
+      "maxLines": 216,
+      "imports": ["./fault.js"],
+      "faults": ["CLOSED"],
+      "contracts": {
+        "CACHE-1": "同一代次内同键并发读取只加载一次",
+        "CACHE-2": "已完成条目不超过 max 并按最近使用淘汰，在途加载不计入也不被淘汰",
+        "CACHE-3": "invalidate 清空条目并分离在途加载，此前的读取得到自己的结果但不入缓存",
+        "CACHE-4": "load 内部调用 invalidate 不会让本次读取失败",
+        "CACHE-5": "单个等待者取消只结束自己，最后一个离开时加载被取消并分离",
+        "CACHE-6": "每个调用方得到独立副本",
+        "CACHE-7": "加载失败不入缓存，原始错误传给该次加载的所有等待者",
+        "CACHE-8": "close 后等待者和新读取得到 CLOSED，在途加载被取消，close 等其结束",
+        "CACHE-9": "条目从加载完成时起计 ttlMs，过期后不返回旧值"
+      }
+    },
+    "observe": {
+      "package": "@alembic/foundation",
+      "entry": "@alembic/foundation/observe",
+      "maxLines": 199,
+      "imports": [],
+      "faults": [],
+      "contracts": {
+        "OBS-1": "每次操作结束恰好上报一条事实，包括被拒绝和被取消的操作",
+        "OBS-2": "事实只含规定字段，不含键、请求内容、返回值或错误文本",
+        "OBS-3": "onFact 抛错不影响操作结果，不传 onFact 时行为相同",
+        "OBS-4": "通道只转发白名单字段，未知字段和非法标识被拒绝并计数",
+        "OBS-5": "接收端阻塞时待投递数不超过 maxPending，超出计入 dropped",
+        "OBS-6": "close 停止接纳，等待已接纳记录投递结束，返回最终计数"
+      }
+    },
+    "context": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/context",
+      "maxLines": 17,
+      "imports": ["node:async_hooks"],
+      "faults": [],
+      "contracts": {
+        "CTX-1": "并发异步调用各自读到自己的值，值被浅冻结",
+        "CTX-2": "两个实例互不影响"
+      }
+    },
+    "scope": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/scope",
+      "maxLines": 143,
+      "imports": ["@alembic/foundation/fault"],
+      "faults": ["CLOSED"],
+      "contracts": {
+        "SCOPE-1": "close 同步让自身和后代停止接纳，之后的调用得到 CLOSED",
+        "SCOPE-2": "后代先关闭，在途工作结束，再按取得顺序逆序释放",
+        "SCOPE-3": "单项释放失败不影响其余释放，多个错误合并为 AggregateError",
+        "SCOPE-4": "重复或并发 close 得到同一结果，释放只执行一次",
+        "SCOPE-5": "acquire 打开途中开始关闭时资源仍被释放，调用方得到 CLOSED",
+        "SCOPE-6": "abort 通知自身和后代的 signal 后关闭，可在 close 之后调用，单纯 close 不触发 signal",
+        "SCOPE-7": "run 的失败只交给调用方，不出现在 close 的错误里"
+      }
+    },
+    "gate": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/gate",
+      "maxLines": 172,
+      "imports": ["node:async_hooks", "@alembic/foundation/fault"],
+      "faults": ["BUSY", "CLOSED"],
+      "contracts": {
+        "GATE-1": "同时执行不超过 concurrency，名额在工作真正结束时归还",
+        "GATE-2": "等待数已达 maxPending 时立即 BUSY，工作不被调用",
+        "GATE-3": "取消排队项立即以取消原因拒绝并让出位置，工作不被调用",
+        "GATE-4": "排队项按提交顺序开始",
+        "GATE-5": "工作在提交者的异步上下文中运行",
+        "GATE-6": "close 后新提交和排队项得到 CLOSED，并等待运行中的工作结束"
+      }
+    },
+    "worker": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/worker",
+      "maxLines": 232,
+      "imports": ["node:worker_threads", "@alembic/foundation/fault"],
+      "faults": ["BUSY", "CLOSED", "HANDLER_FAILED", "OUTCOME_UNKNOWN"],
+      "contracts": {
+        "WORKER-1": "请求按提交顺序逐个执行，容量含运行与排队，超出得到 BUSY",
+        "WORKER-2": "线程就绪后才派发，初始化失败时所有请求得到带原因的 CLOSED",
+        "WORKER-3": "取消排队请求立即生效，已派发请求得到真实结果",
+        "WORKER-4": "handle 抛错得到带名称、消息和代码的 HANDLER_FAILED，线程继续服务",
+        "WORKER-5": "派发后线程退出，该请求得到 OUTCOME_UNKNOWN，排队的得到 CLOSED",
+        "WORKER-6": "close 处理完已接纳请求再执行 handle 方 close，异常退出时 close 拒绝",
+        "WORKER-7": "terminate 立即终止线程并等待退出，不视为异常",
+        "WORKER-8": "请求在提交时复制",
+        "WORKER-9": "handle 返回 Promise 时线程终止，该请求得到 OUTCOME_UNKNOWN"
+      }
+    }
+  }
+}

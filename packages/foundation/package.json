@@ -1,0 +1,44 @@
+{
+  "name": "@alembic/foundation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "零依赖的可嵌入技术运行库：错误、日志、有界映射、缓存与观测。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GxFn/AlembicFoundation.git",
+    "directory": "packages/foundation"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts"
+  ],
+  "exports": {
+    "./fault": {
+      "types": "./dist/fault.d.ts",
+      "import": "./dist/fault.js"
+    },
+    "./logging": {
+      "types": "./dist/logging.d.ts",
+      "import": "./dist/logging.js"
+    },
+    "./map": {
+      "types": "./dist/map.d.ts",
+      "import": "./dist/map.js"
+    },
+    "./cache": {
+      "types": "./dist/cache.d.ts",
+      "import": "./dist/cache.js"
+    },
+    "./observe": {
+      "types": "./dist/observe.d.ts",
+      "import": "./dist/observe.js"
+    }
+  },
+  "dependencies": {},
+  "engines": {
+    "node": ">=26.13.1"
+  }
+}

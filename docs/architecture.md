@@ -1,0 +1,376 @@
+# AlembicFoundation 架构
+
+2026-12-15 · v1 基线 · 实现、评审和后续接手（Opus、Codex 或人）都以本文为准
+
+本文与调研资料冲突时，以本文为准；本文与代码冲突时，先停下来判断是哪一边错了，不要直接改文档迁就代码。
+
+## 1 定位
+
+**Foundation 是可嵌入技术运行库。** 它保证技术操作正确执行、资源正确释放、失败如实上报。它不知道什么是知识，不决定谁有权限，也不自行启动任何东西。
+
+| 判断问题 | 归属 |
+|---|---|
+| 换一个知识产品，这段代码还成立吗？不成立 | Core |
+| 换一个宿主、项目或权限，这段代码要改吗？要改 | Alembic 主仓或 Plugin |
+| 换一个模型或推理策略，这段代码要改吗？要改 | Agent |
+| 以上都不用改，而且已有真实调用方 | Foundation |
+
+以下各条由用户确认，不得在实现中改变：
+
+- Core 方案 B：完整知识业务引擎。
+- Foundation 方案 B：可嵌入技术运行库。
+- 模块组合方案 A：独立模块加统一 Scope，没有必经的顶层实例。
+- 开发最低版本 Node 26.13.1。
+- 移动端与 AI 相关语言优先，优先使用原生编译器和语言服务。
+- 支持 AI 可观测与 Agent 原生开发。观测必须显式注入，可以完全关闭。
+
+## 2 六条架构原则
+
+实现中遇到本文没写到的情况，按这六条推断。
+
+1. **包边界就是安装成本边界，子路径就是能力边界。** 零依赖的能力进两个基础包。需要第三方或原生依赖的能力，每个依赖族单独一个包。
+2. **一种职责只有一个机制。** 限流只在 Gate，合并与缓存只在 Cache，寿命只在 Scope。模块之间不重复实现对方的能力，由宿主用回调组合。
+3. **错误首先回答“可能已经产生效果吗”。** 调用方靠这一点决定能否重新提交。其余信息只用于诊断。
+4. **谁创建，谁关闭。** 每个资源只有一个关闭责任方。`close()` 可等待、可重复调用，失败不能被静默忽略。
+5. **导入无副作用，没有全局状态。** 导入模块不创建文件、线程、监听器或定时器。不提供默认实例。
+6. **如实上报，不替上层做决定。** 不自动重试，不把失败变成空结果，不猜测业务含义。
+
+## 3 包与模块
+
+```text
+@alembic/foundation            零依赖，不导入任何 node: 模块
+  /fault      技术错误
+  /logging    字段投影日志
+  /map        有界并发映射
+  /cache      派生值缓存与同键合并
+  /observe    操作事实与有界观测通道
+
+@alembic/foundation-node       只依赖 @alembic/foundation 与 Node 内置模块
+  /context    请求身份传递
+  /scope      资源寿命
+  /gate       并发额度
+  /worker     专属线程串行执行
+```
+
+两个包都没有根入口。包内部只允许以下运行时导入：
+
+- `cache → fault`
+- `scope、gate、worker → fault`
+- `gate → node:async_hooks`，`context → node:async_hooks`，`worker → node:worker_threads`
+
+其余模块互不导入。`import type` 不受限制。
+
+### 上层如何使用
+
+| 使用方 | 可以直接导入 | 限制 |
+|---|---|---|
+| Core | 两个包 | 可以调用函数、引用类型，但不自行创建长寿命资源。数据库连接、线程、Gate、Scope、语言适配器都由宿主创建后传入 |
+| 主仓、Plugin | 两个包 | 负责装配、预算、关闭期限和进程信号 |
+| Agent | 两个包中需要的入口 | 不为日志或工具函数引入 Core |
+| Dashboard | 不使用 | 继续使用主仓生成的协议类型 |
+
+Foundation 不得导入任何 Alembic 上层包。
+
+## 4 相对调研原型的改动
+
+调研原型 v0.3 是三包九入口，依赖 p-limit 和 lru-cache。下列改动由架构评审作出，依据是对原型和 Core 源码的实测。若要推翻，需要给出新的实测证据。
+
+| 编号 | 决定 | 依据 | 代价 |
+|---|---|---|---|
+| D1 | 缓存并入基础包，全部九个入口零第三方依赖，三包变两包 | 缓存单独成包只是为了隔离 lru-cache 的 3.9 MB。去掉依赖后理由消失，Core 可以直接使用，两个宿主都无需为缓存改装配 | 自行维护约百行的 LRU 与合并逻辑，用 lru-cache 作开发期对照测试 |
+| D2 | Gate 自行实现先进先出队列，不用 p-limit | 原型中已取消的排队项仍占名额，后来者被误报 `BUSY` | 自行维护约百行队列 |
+| D3 | Cache 的在途加载与已完成条目分开管理，容量只约束后者 | 原型在 `max=1` 时并发读三个键，两个在途加载被淘汰并报错 | 在途数量由 Gate 或调用方约束 |
+| D4 | `invalidate()` 不再让等待者失败。失效前发起的读取仍拿到自己的结果，但结果不入缓存。删除 `INVALIDATED` 错误码 | Core 的 `search()` 会在加载途中建索引并清缓存，原型语义会让首批 64 个查询全部失败。主仓与插件每次知识事件也会清缓存 | 失效前已发起的请求可能得到旧值，与没有缓存时一致。撤销读取权限必须用 `close()` |
+| D5 | Cache 不再限制加载并发，删除 `maxLoading` | 限流属于 Gate。原型中失效前的旧加载会占用名额，让新请求得到 `BUSY` | 需要限流时，宿主在 `load` 里经过 Gate |
+| D6 | 错误码收敛为四个，并增加 `effect` | 原型六个码里，`CLOSED` 与 `NOT_STARTED` 的处置相同。调用方真正需要的是能否安全重提 | 与原型不兼容，原型未发布 |
+| D7 | 用 `isFault()` 识别错误，不用 `instanceof` | 五仓以 `file:` 互相引用，同一进程可能存在多份包副本 | 无 |
+| D8 | Scope 增加 `signal`、`acquire()`、`abort()` | 原型缺少通知工作停止的途径，也让每个宿主自己处理“资源打开途中被关闭”的竞态 | 接口增加三个成员 |
+| D9 | Worker 就绪后才派发；`close()` 在异常退出时拒绝 | 原型在初始化失败时把从未执行的请求报为结果未知。原型要求调用方检查返回值才能发现异常退出，容易漏掉 | 无 |
+| D10 | 每个资源模块接受可选 `onFact`，每次操作结束恰好上报一条事实 | 原型的观测通道没有接到任何模块 | 每个模块多一个可选参数 |
+| D11 | 删除 v0.3 的交接文件、输入摘要、归档目录和演练脚本 | 那套机制服务于没有 Git 的压缩包。正式仓库由提交、接口快照和一条验收命令承担 | 无 |
+
+## 5 行为契约
+
+每条保证有固定编号。**每个编号至少有一个标题包含该编号的测试。** 验收脚本会检查编号与测试是否一一对应。修改保证的含义时，先改本节，再改测试和实现。
+
+### 5.1 fault
+
+```ts
+type FaultCode = 'BUSY' | 'CLOSED' | 'HANDLER_FAILED' | 'OUTCOME_UNKNOWN';
+type Effect = 'none' | 'possible';
+
+class Fault extends Error {
+  constructor(code: FaultCode, message?: string, options?: { cause?: unknown });
+  readonly code: FaultCode;
+  readonly effect: Effect;
+}
+function isFault(error: unknown, code?: FaultCode): error is Fault;
+```
+
+| 错误码 | 含义 | effect | 上层处置 |
+|---|---|---|---|
+| `BUSY` | 已达容量，未接纳 | none | 报告繁忙，或按上层策略延后。不要拆成更多请求 |
+| `CLOSED` | 实例已停止，本次工作未执行 | none | 由所有者决定是否新建实例 |
+| `HANDLER_FAILED` | 线程内处理函数抛出未预期错误 | possible | 按命令语义核实。预期的业务失败应作为返回值，不应抛出 |
+| `OUTCOME_UNKNOWN` | 已派发，回执丢失 | possible | 按操作标识核对，不得盲目重写 |
+
+- `FAULT-1` `effect` 完全由 `code` 决定。`none` 表示可以安全地重新提交。
+- `FAULT-2` `isFault` 能识别来自另一份包副本的错误，不依赖原型链。
+- `FAULT-3` `isFault` 对任意输入都不抛错，包括 null、代理对象和带异常 getter 的对象。
+
+调用方取消时，原样抛出 `signal.reason`，不包装成 Fault。调用方回调自己的异常同样原样传出。
+
+### 5.2 logging
+
+```ts
+function createLogger<T, C = unknown>(options: {
+  min?: 'debug' | 'info' | 'warn' | 'error';        // 默认 info
+  context?: () => C | undefined;
+  project(input: { event: string; fields: Fields; context: C | undefined }): T | null;
+  write(entry: { level: Level; at: number; data: T }): void;
+  onFault?: () => void;
+}): LogPort;  // { debug, info, warn, error }(event: string, fields?: Fields): void
+```
+
+- `LOG-1` 低于 `min` 的调用不执行投影。
+- `LOG-2` 只有 `project` 返回的内容会到达 `write`。返回 null 表示丢弃。
+- `LOG-3` 投影、写出或 `onFault` 抛错时，日志调用本身不抛错。
+
+日志返回不代表已持久化。业务审计不得依赖本模块取得回执。
+
+### 5.3 map
+
+```ts
+function mapBounded<T, R>(values: readonly T[], width: number,
+  fn: (value: T, index: number, signal: AbortSignal) => R | Promise<R>,
+  options?: { signal?: AbortSignal }): Promise<R[]>;
+```
+
+- `MAP-1` 同时执行的回调不超过 `width`，结果保持输入顺序，按需取项。
+- `MAP-2` 任一回调失败或外部取消后不再取新项，通知在途回调停止，等它们结束后再以首个原因拒绝。
+
+### 5.4 cache
+
+```ts
+interface Cache<T> {
+  get(key: string, options?: { signal?: AbortSignal }): Promise<T>;
+  invalidate(): void;
+  close(): Promise<void>;
+  readonly size: number;
+}
+function createCache<T>(options: {
+  max: number;
+  ttlMs: number;
+  load(key: string, signal: AbortSignal): T | Promise<T>;
+  copy?: (value: T) => T;      // 默认 structuredClone
+  now?: () => number;          // 默认单调时钟
+  onFact?: FactSink;
+}): Cache<T>;
+```
+
+用于**可以重新计算、加载过程没有副作用**的值。每个可见范围一个实例。
+
+- `CACHE-1` 同一代次内，同键并发读取只加载一次。
+- `CACHE-2` 已完成条目不超过 `max`，按最近使用淘汰。在途加载不计入、不被淘汰。
+- `CACHE-3` `invalidate()` 清空已完成条目并分离在途加载。此前发起的读取仍得到自己的结果，该结果不入缓存。此后的读取重新加载。
+- `CACHE-4` 在 `load` 内部调用 `invalidate()` 不会让本次读取失败。
+- `CACHE-5` 单个等待者取消只结束它自己的等待。最后一个等待者离开时，加载收到取消信号并被分离，后来者重新加载。
+- `CACHE-6` 每个调用方得到独立副本，修改它不影响缓存和其他调用方。
+- `CACHE-7` 加载失败不入缓存，原始错误传给该次加载的所有等待者。
+- `CACHE-8` `close()` 后等待者和新读取都得到 `CLOSED`，在途加载收到取消信号，`close()` 等它们真正结束。
+- `CACHE-9` 条目从加载完成时起计 `ttlMs`，满 `ttlMs` 即视为过期，不返回旧值。
+
+数据变化用 `invalidate()`，收回读取资格用 `close()`，两者不可混用。关闭后调用 `invalidate()` 没有作用。
+
+### 5.5 observe
+
+```ts
+type Outcome = 'OK' | 'FAILED' | 'CANCELLED' | FaultCode;
+interface Fact {
+  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run';
+  outcome: Outcome;
+  dispatched: boolean;                    // 调用方提供的工作是否已经开始
+  waitMs: number;
+  runMs: number;
+  via?: 'hit' | 'joined' | 'loaded';      // 仅 cache.get
+}
+type FactSink = (fact: Readonly<Fact>) => void;
+```
+
+- `OBS-1` 每次操作结束时恰好上报一条事实，包括被拒绝和被取消的操作。
+- `OBS-2` 事实只含上述字段，不含键、请求内容、返回值或错误文本。
+- `OBS-3` `onFact` 抛错不影响操作结果。不传 `onFact` 时行为完全相同。
+
+结果取值规则：模块自身作出的决定用对应错误码；调用方已取消时用 `CANCELLED`；其余由工作或加载抛出的错误一律用 `FAILED`，即使它本身是 Fault，否则嵌套使用时内层的 `BUSY` 会被外层重复计数。`worker.run` 的 `HANDLER_FAILED` 属于模块自身的决定。
+
+`cache.get` 的 `dispatched` 表示读取已被接纳，`waitMs` 是总耗时，`runMs` 为 0。加载耗时由 `cache.load` 上报。
+
+`createObservationChannel` 沿用原型 v0.3 的设计，作为宿主侧的有界接收端：单次运行一个实例，限定允许的操作名，重建白名单对象，容量满时丢弃并计数。它的结果类型改用上面的 `Outcome`。
+
+- `OBS-4` 通道只转发白名单字段，未知字段和非法标识被拒绝并计数。
+- `OBS-5` 接收端阻塞时，待投递数不超过 `maxPending`，超出的记录计入 `dropped`。
+- `OBS-6` `close()` 停止接纳，等待已接纳记录投递结束，返回最终计数。
+
+模块不生成追踪标识。宿主在 `onFact` 回调里补上操作名、父子关系和追踪标识，再交给通道。
+
+### 5.6 context
+
+```ts
+function createContext<C extends object>(): {
+  run<T>(values: C, fn: () => T): T;
+  current(): Readonly<C> | undefined;
+};
+```
+
+- `CTX-1` 并发的异步调用各自读到自己的值，值被浅冻结。
+- `CTX-2` 两个实例互不影响。
+
+上下文只用于关联和诊断，不能当作授权凭据。
+
+### 5.7 scope
+
+```ts
+interface Scope extends AsyncDisposable {
+  readonly phase: 'open' | 'closing' | 'closed';
+  readonly signal: AbortSignal;
+  child(): Scope;
+  run<T>(work: (signal: AbortSignal) => T | Promise<T>): Promise<T>;
+  acquire<T>(open: (signal: AbortSignal) => T | Promise<T>,
+             release: (resource: T) => unknown): Promise<T>;
+  defer(release: () => unknown): void;
+  close(): Promise<void>;
+  abort(reason?: unknown): Promise<void>;
+}
+function createScope(): Scope;
+```
+
+- `SCOPE-1` `close()` 同步地让自身和所有后代停止接纳，之后的调用得到 `CLOSED`。
+- `SCOPE-2` 释放顺序固定：后代先关闭，在途工作结束，再按取得顺序的逆序释放资源。
+- `SCOPE-3` 单项释放失败不影响其余释放。错误由 `close()` 报告，多个错误合并为 AggregateError。
+- `SCOPE-4` 重复或并发调用 `close()` 得到同一个结果，释放只执行一次。
+- `SCOPE-5` `acquire()` 打开资源途中若开始关闭，资源仍会被释放，调用方得到 `CLOSED`。
+- `SCOPE-6` `abort(reason)` 通知自身和后代的 `signal`，然后关闭。可以在 `close()` 之后调用，用来催促仍未结束的工作。单纯 `close()` 不触发 `signal`。
+- `SCOPE-7` `run()` 的失败只交给它的调用方，不影响作用域，也不出现在 `close()` 的错误里。
+
+关闭期限由宿主决定，典型写法是先 `close()`，到期后 `abort()`。不得在自身的 `run` 或释放回调里等待自己的 `close()`。
+
+### 5.8 gate
+
+```ts
+interface Gate {
+  run<T>(work: (signal?: AbortSignal) => T | Promise<T>,
+         options?: { signal?: AbortSignal }): Promise<T>;
+  readonly running: number;
+  readonly pending: number;
+  close(): Promise<void>;
+}
+function createGate(options: {
+  concurrency: number; maxPending: number; onFact?: FactSink;
+}): Gate;
+```
+
+- `GATE-1` 同时执行的工作不超过 `concurrency`。名额在工作真正结束时才归还，调用方取消不会提前归还。
+- `GATE-2` 等待数已达 `maxPending` 时立即返回 `BUSY`，工作不被调用。
+- `GATE-3` 取消排队项时立即以取消原因拒绝并让出位置，工作不被调用。工作开始后再取消，调用方仍等到工作的真实结果。
+- `GATE-4` 排队项按提交顺序开始。
+- `GATE-5` 工作在提交者的异步上下文中运行。
+- `GATE-6` `close()` 后新提交和排队项得到 `CLOSED`，并等待运行中的工作结束。可重复调用。
+
+同一个受限资源共用一个 Gate，划分依据是实际的服务端、部署和配额主体。持有名额的工作不得再等待同一个 Gate，否则会死锁。
+
+### 5.9 worker
+
+```ts
+interface SerialWorker<Req, Res> {
+  run(request: Req, options?: { signal?: AbortSignal }): Promise<Res>;
+  close(): Promise<void>;
+  terminate(): Promise<void>;
+}
+function createWorker<Req, Res>(options: {
+  entry: URL; capacity: number; init?: unknown;
+  env?: Record<string, string>; onFact?: FactSink;
+}): SerialWorker<Req, Res>;
+
+// 在线程入口文件中调用。handle 与 close 必须同步。
+function serveWorker<Init, Req, Res>(
+  setup: (init: Init) => { handle(request: Req): Res; close(): void }): void;
+```
+
+- `WORKER-1` 请求按提交顺序逐个执行。容量包含运行中和排队中的请求，超出得到 `BUSY`。
+- `WORKER-2` 线程初始化完成后才派发。初始化失败时，所有请求得到带原因的 `CLOSED`。
+- `WORKER-3` 取消排队中的请求立即生效。已派发的请求不因取消提前结束，调用方得到真实结果。
+- `WORKER-4` `handle` 抛错得到 `HANDLER_FAILED`，`cause` 含错误的名称、消息和代码，线程继续服务后续请求。
+- `WORKER-5` 线程在请求派发后退出，该请求得到 `OUTCOME_UNKNOWN`，仍在排队的得到 `CLOSED`。
+- `WORKER-6` `close()` 停止接纳，处理完已接纳的请求，再执行 `handle` 方的 `close`。线程异常退出时 `close()` 以普通 Error 拒绝，`cause` 为退出原因。
+- `WORKER-7` `terminate()` 立即终止线程并等待其退出，不视为异常。
+- `WORKER-8` 请求在提交时复制，提交后修改原对象不影响执行。
+- `WORKER-9` `handle` 返回 Promise 属于编程错误，线程终止，该请求得到 `OUTCOME_UNKNOWN`。
+
+线程不继承父进程的环境变量，需要的变量由 `env` 显式传入。线程隔离状态和阻塞，不构成权限隔离。入口必须是宿主选定的本地文件。
+
+## 6 工程约定
+
+- npm workspaces、TypeScript 5.9 strict、ESM，版本与代码风格对齐 AlembicCore（Biome 2.4.6、Vitest 4）。代码注释用中文，只解释原因和约束。
+- 两个包共用一个版本号，发布前保持 `private: true`。
+- 测试通过公开子路径导入构建产物，不导入源码内部文件。
+- 错误路径先写能失败的测试，再写实现。涉及时序的测试用可控的 Promise 或信号，不用固定时长的 sleep 判断先后。
+- `npm run check` 是唯一验收入口，依次执行：构建、格式与静态检查、依赖边界、契约编号对照、接口快照、测试、空目录安装。
+- 接口快照是签入仓库的声明文件。公开接口变化时，用单独的命令更新快照，并在提交说明中写明理由。验收命令不得自动更新快照。
+
+新增第三方运行依赖、新增包、新增子路径、修改契约含义，都属于架构变更，先改本文再写代码。
+
+### 6.1 防止过度防御
+
+**判断标准只有一条：这段防御代码能指出它服务的契约编号，或者一个能复现的失败吗？两样都指不出，就删掉。**
+
+防御只放在真正不可信的边界：线程、进程、文件、数据库、被分析的用户项目，以及宿主传入的回调。边界以内相信类型和契约。
+
+| 不要写 | 应该怎么做 |
+|---|---|
+| 在内部函数里重复校验类型已保证的参数 | 只在 `createX`、`openX` 入口校验一次数值范围，不合法直接抛 `RangeError` 或 `TypeError` |
+| 捕获后忽略、只记日志、返回空值或默认值 | 让错误原样传出。只有契约要求转换或隔离时才捕获 |
+| 为“理论上不可能”的状态加分支 | 不写。真的发生时，让它以原始错误暴露出来 |
+| 自动重试、自动降级、兜底超时 | 原则 6 禁止。由上层决定 |
+| 兼容旧接口、开关、弃用别名、双路并行 | 项目在开发期，直接改成最终形态，删掉旧代码 |
+| 为将来可能的需求增加选项、抽象层或扩展点 | 等第二个真实调用方出现 |
+| 契约没有要求的额外复制、冻结或加锁 | 不写 |
+| 给每个分支补一条测试，或测试类型禁止的输入 | 每条契约测它承诺的行为和一个关键反例 |
+
+流程上同样不要过度：
+
+- 停止条件只有 `AGENTS.md` 列出的那些。其余情况按契约和原则自行判断并继续，不要反复请求确认。
+- 不新增审批关卡、证据文件、状态清单、摘要校验或交接报告。证据就是提交记录和 `npm run check` 的结果。
+- 不为一次性问题新增检查脚本。新增检查需要说明它拦住了哪个已经发生过的错误。
+- 契约没覆盖的小问题，选最简单的做法，在提交说明里写一句即可。
+
+验收脚本强制执行其中两条：
+
+- **每个 `catch` 都要在注释中写明契约编号。** `packages/*/src` 中没有编号的 `catch` 子句、`.catch()` 或传给 `.then()` 的第二个参数，都会使验收失败。
+- **每个模块有行数预算**，登记在 `contract.json`。超出时先删减；确实需要更多，再提高预算并在提交说明中写明对应哪条契约。
+
+删掉防御代码之后，如果没有任何契约测试失败，说明它本来就不该存在。反过来，为满足第 5 节契约所写的错误处理不是过度防御，不能以简化为由删掉。
+
+## 7 后续模块
+
+契约已全部定稿，尚未实现。实施次序、验收标准与停止条件见 [plan.md](plan.md)。
+
+| 阶段 | 入口 | 职责 | 允许的运行时导入 | 定稿文档 |
+|---|---|---|---|---|
+| M2 | `foundation-node/sqlite` | 连接、事务、备份 | `node:sqlite`、`node:url`、`/fault` | `design/storage.md` |
+| M2 | `foundation-node/receipts` | 同一操作只执行一次 | 无 | `design/storage.md` |
+| M3 | `foundation-node/journal` | 带持有者的任务记录与可续读事件 | `node:sqlite`、`node:crypto`、`node:path`、`node:fs`、`/fault` | `design/journal.md` |
+| M4 | `foundation-node/process` | 受控子进程 | `node:child_process` | `design/runtime.md` |
+| M4 | `foundation-node/git` | Git 只读查询 | `/process`、`node:path`、`node:fs/promises` | `design/runtime.md` |
+| M4 | `foundation-node/input` | 一次安全读取 | `node:fs`、`node:fs/promises`、`node:crypto`、`node:path` | `design/runtime.md` |
+| M5 | `foundation-node/search` | 全文与向量检索 | `node:crypto`、`/fault` | `design/search.md` |
+| M6 | `foundation/language` | 语言适配器的共用类型 | 无 | `design/language.md` |
+| M6 | `@alembic/lang-typescript`、`@alembic/lang-apple` | 每个依赖族一个适配器包 | 各包自定 | `design/language.md` |
+
+除此之外不新增入口。每个模块开始实现时，接口与契约移入第 5 节，`observe` 中 `Fact.op` 的取值同步增加。
+
+## 8 已知限制
+
+- Gate 与 Cache 只在单进程内有效。主仓与插件共享同一模型服务时，跨进程配额需要另行设计。
+- Cache 只按条目数限量，不计字节。不要缓存语法树、大型向量或整份模型输出。
+- 调研数据来自一台 macOS arm64 机器。其他平台、完整双宿主运行和长时间运行尚未验证。
+- 发布方式、包名注册和用户端最低 Node 版本未定。

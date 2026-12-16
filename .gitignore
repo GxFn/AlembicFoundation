@@ -1,0 +1,12 @@
+# 依赖与构建产物
+node_modules/
+dist/
+*.tsbuildinfo
+*.tgz
+coverage/
+# 临时产物与本机文件
+tmp/
+.tmp/
+*.log
+.DS_Store
+.claude/settings.local.json
