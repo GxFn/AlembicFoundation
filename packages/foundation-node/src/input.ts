@@ -83,7 +83,10 @@ async function readAt(real: string, maxBytes: number, io: Io): Promise<ReadOutco
   }
   try {
     const opened = await io(() => handle.stat({ bigint: true }));
-    if (opened.dev !== before.dev || opened.ino !== before.ino) {
+    // INPUT-6：只比 dev、ino 不够。ext4 会立刻复用刚释放的 inode 号，同一路径上新建的 FIFO 或
+    // 普通文件可能拿到同一个号；前者不再是普通文件，后者的 ctime 不同。
+    const swapped = opened.dev !== before.dev || opened.ino !== before.ino;
+    if (swapped || !opened.isFile() || opened.ctimeNs !== before.ctimeNs) {
       return { kind: 'changed' };
     }
     if (opened.size > BigInt(maxBytes)) {

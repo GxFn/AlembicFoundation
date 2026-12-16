@@ -65,7 +65,7 @@
 - 定位先 `realpath`。`ENOENT`、`ENOTDIR` 得到 `missing`，其余错误原样抛出（例如 `ELOOP`）。真实路径不以“根加 `/`”开头且不等于根时得到 `outside-root`；根是 `/` 时前缀就是 `/`。
 - 真实路径与按字面拼出的路径不同时（大小写别名、规范化别名或根内符号链接），按字面路径逐段 `readdir`，核对目录里存储的名字：NFC 规范化后逐码元相同才算相符，否则得到 `name-mismatch`。`readdir` 跟随符号链接，不必逐段 `realpath`。核对途中目录消失同样得到 `missing`。
 - macOS 的 `realpath(3)` 对每一段先 `lstat` 再 `readlink`，两步之间符号链接被换成普通文件时 `readlink` 报 `EINVAL`。实测：并发把一个名字在普通文件与符号链接之间来回替换，约 2 万次调用中出现 43 次 `EINVAL`；在普通文件之间、符号链接之间替换或删除重建都不出现。所以 `EINVAL` 只来自并发替换，`readFile` 归入 `changed`；`stat`、`listDirectory` 没有 `changed`，原样抛出。Linux 的 glibc 把 `readlink` 的 `EINVAL` 当作“不是链接”，不会报出。
-- 读取先 `lstat`。定位之后的 `ENOENT`、`ENOTDIR`、`ELOOP` 都得到 `changed`；定位给出的是真实路径，末级此时是符号链接同样得到 `changed`。不是普通文件就不打开（`not-file`）。打开使用 `O_NOFOLLOW | O_NONBLOCK`：前者挡住检查后被换成链接的末级（包括指向同一 inode 的链接），后者挡住被换成 FIFO 时的阻塞。比对打开前后的 `dev`、`ino`。
+- 读取先 `lstat`。定位之后的 `ENOENT`、`ENOTDIR`、`ELOOP` 都得到 `changed`；定位给出的是真实路径，末级此时是符号链接同样得到 `changed`。不是普通文件就不打开（`not-file`）。打开使用 `O_NOFOLLOW | O_NONBLOCK`：前者挡住检查后被换成链接的末级（包括指向同一 inode 的链接），后者挡住被换成 FIFO 时的阻塞。打开后 fstat，与打开前的 lstat 比对 `dev`、`ino` 与 `ctimeNs`，并要求仍是普通文件。只比 `dev`、`ino` 不够：ext4 会立刻复用刚释放的 inode 号，Linux CI 上 `f.txt` 被删后在同一路径建出的 FIFO 拿到同一个号，大小为 0，被当成空文件返回。APFS 不复用 inode 号，macOS 上测试改写打开所得 FileHandle 的 `stat`，返回同一 `dev`、`ino` 而类型为 FIFO、或 ctime 不同的结果，确定地复现。同一个号被另一个普通文件复用时靠 ctime 发现；新文件建在同一个时间刻内时发现不了，写进已知限制（`INPUT-6`）。
 - 大小超过 `maxBytes` 得到 `too-large`，不读取内容。内容读进恰好大小的 `Uint8Array`。读到末尾仍不够 fstat 给出的大小，说明途中被截断，得到 `changed`；不检查就会一直读到 0 字节而空转。
 - 读完再 fstat，比对 `size` 与 `ctimeNs`。等长改写会改变 ctime；原子替换或删除会改变旧 inode 的链接数，ctime 同样改变，所以不需要读后再查路径。`mtime` 不再比较：改变 mtime 的操作都会改变 ctime。`size` 保留：Linux 的文件时间粒度较粗，同一时间刻内长度变化的写入不改变 ctime。文件被换走又换回原样的情形不在检测范围内。
 - `mode` 只取权限位。

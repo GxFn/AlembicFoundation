@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import {
   appendFileSync,
   chmodSync,
@@ -88,6 +89,22 @@ function whileReading(change: () => void) {
       handle.stat = stat;
       change();
       return stats;
+    }) as FileHandle['stat'];
+    return handle;
+  });
+}
+
+// 模块打开文件之后，该句柄的每次 fstat 都经 disguise 改写。模拟 inode 号被复用：ext4 会立刻
+// 复用刚释放的号，同一路径上新建的文件拿到同一个 dev、ino。APFS 不复用，只能这样确定地复现。
+function reused(disguise: (stats: BigIntStats) => Partial<BigIntStats>) {
+  hook('open', async (...args) => {
+    fsp.open = pristine.open;
+    syncBuiltinESMExports();
+    const handle = (await pristine.open(...args)) as FileHandle;
+    const stat = handle.stat.bind(handle);
+    handle.stat = (async (...options: Parameters<FileHandle['stat']>) => {
+      const stats = (await stat(...options)) as BigIntStats;
+      return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, disguise(stats));
     }) as FileHandle['stat'];
     return handle;
   });
@@ -427,6 +444,20 @@ describe('input', () => {
       });
     });
     expect(await root.readFile('alias.txt', { maxBytes: 100 })).toEqual({ kind: 'changed' });
+  });
+
+  test('INPUT-6 打开后与打开前的 dev、ino 相同，但不是普通文件或 ctime 不同，得到 changed', async () => {
+    const root = await openInputRoot(fresh({ 'f.txt': 'content' }));
+    // Linux CI 上实测：f.txt 被删后，同一路径上新建的 FIFO 拿到同一个 inode 号，大小为 0。
+    reused((stats) => ({ mode: (stats.mode & ~0o170000n) | 0o010000n, size: 0n }));
+    expect(await root.readFile('f.txt', { maxBytes: 100 })).toEqual({ kind: 'changed' });
+    // 同一个号被另一个普通文件复用：类型相同，ctime 不同。
+    reused((stats) => ({ ctimeNs: stats.ctimeNs + 1_000_000_000n }));
+    expect(await root.readFile('f.txt', { maxBytes: 100 })).toEqual({ kind: 'changed' });
+    expect(await root.readFile('f.txt', { maxBytes: 100 })).toMatchObject({
+      kind: 'file',
+      size: 7,
+    });
   });
 
   test('INPUT-7 digest 是原始字节的 sha256，bytes 独占缓冲区', async () => {

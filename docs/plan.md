@@ -219,3 +219,4 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | input | 检查与打开之间中间目录被换成指向根外的链接（挑错 i2） | 写入已知限制，不修。防住它需要逐段 `openat`，Node 不提供 |
 | 2026-12-15 | input | 定位之后中间某段被换成文件时 `listDirectory` 得到 `not-directory` | 路径中间某一段存在但不是目录时三个方法都得到 `missing`（`readFile` 在定位之后遇到的按 `INPUT-6` 得到 `changed`）；`not-directory` 只用于最后一段存在且不是目录，`readdir` 报 `ENOTDIR` 时再 `lstat` 一次区分 |
 | 2026-12-15 | input | `undecodable` 的顺序；并发替换时 `stat`、`listDirectory` 的 `EINVAL` | 写进 `INPUT-8`：按字节序排列。`EINVAL` 写进 5.14 的已知限制 |
+| 2026-12-15 | input | Linux CI（ext4）上 FIFO 复用刚释放的 inode 号：打开后只比 `dev`、`ino` 通过，FIFO 被当成空文件返回（`INPUT-6`） | 打开后的 fstat 不是普通文件、或与打开前 lstat 的 ctime 不同，都得到 `changed`。inode 号被复用且新文件建在同一时间刻内时仍可能发现不了，写进已知限制。macOS 上改写打开所得 FileHandle 的 `stat` 确定地复现 |

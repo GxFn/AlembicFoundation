@@ -536,7 +536,7 @@ function openInputRoot(path: string): Promise<InputRoot>;
 - `INPUT-3` 请求的名字与磁盘上的名字在 NFC 规范化后逐码元相同才读取，大小写不同得到 `name-mismatch`。规范化不同视为同名，与 macOS 上 Git 的 `core.precomposeUnicode` 一致；`listDirectory` 返回磁盘上的原名。
 - `INPUT-4` 目录、FIFO、设备得到 `not-file`，调用不会阻塞。
 - `INPUT-5` 文件大于 `maxBytes` 时得到 `too-large`，不读取内容。`maxBytes` 须为非负安全整数，否则以 `RangeError` 拒绝。
-- `INPUT-6` 读取途中文件被修改、替换或删除时得到 `changed`，不自动重读。定位成功之后的 `ENOENT`、`ENOTDIR`、`ELOOP` 或类型变化都属于此类。`stat`、`listDirectory` 在定位之后路径消失得到 `missing`。
+- `INPUT-6` 读取途中文件被修改、替换或删除时得到 `changed`，不自动重读。定位成功之后的 `ENOENT`、`ENOTDIR`、`ELOOP` 或类型变化都属于此类。`stat`、`listDirectory` 在定位之后路径消失得到 `missing`。已知限制：inode 号被复用、且新文件建在同一个时间刻内时，替换仍可能发现不了，读到的是那一刻路径上的普通文件。
 - `INPUT-7` `digest` 是原始字节的 sha256。`bytes` 独占缓冲区，不来自 Buffer 池。
 - `INPUT-8` 目录条目按 UTF-16 码元排序，与区域设置无关。名字按 UTF-8 严格解码，无法解码的原始名字按字节序放进 `undecodable`（Linux 上可能出现）。最后一段存在且不是目录时 `listDirectory` 得到 `not-directory`；路径中间某一段存在但不是目录时，三个方法都得到 `missing`（定位之后才变成这样的，`readFile` 按 `INPUT-6` 得到 `changed`）。
 - `INPUT-9` 除上述结果外的 IO 错误原样抛出，不转换为 `missing`。
