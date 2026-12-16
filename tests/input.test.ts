@@ -327,7 +327,7 @@ describe('input', () => {
     expect(await read()).toMatchObject({ kind: 'file', bytes: new TextEncoder().encode('CCCCCC') });
   });
 
-  test('INPUT-6 定位之后、打开之前路径消失或被换掉，readFile 得到 changed，stat 与 listDirectory 得到 missing 或 not-directory', async () => {
+  test('INPUT-6 定位之后、打开之前路径消失或被换掉，readFile 得到 changed，stat 与 listDirectory 得到 missing；最后一段被换成文件时 listDirectory 得到 not-directory', async () => {
     const dir = fresh({ 'f.txt': 'AAAA', 'other.txt': 'BBBB', 'd/x.txt': 'x' });
     const root = await openInputRoot(dir);
     const file = join(dir, 'f.txt');
@@ -343,8 +343,12 @@ describe('input', () => {
     };
     const remakeD = () => {
       rmSync(join(dir, 'd'), { recursive: true, force: true });
-      mkdirSync(join(dir, 'd'));
+      mkdirSync(join(dir, 'd', 'sub'), { recursive: true });
       writeFileSync(join(dir, 'd', 'x.txt'), 'x');
+    };
+    const dToFile = () => {
+      rmSync(join(dir, 'd'), { recursive: true });
+      writeFileSync(join(dir, 'd'), 'now a file');
     };
 
     ahead('lstat', () => rmSync(file));
@@ -391,11 +395,15 @@ describe('input', () => {
     ahead('readdir', () => rmSync(join(dir, 'd'), { recursive: true }));
     expect(await root.listDirectory('d')).toEqual({ kind: 'missing' });
     remakeD();
-    ahead('readdir', () => {
-      rmSync(join(dir, 'd'), { recursive: true });
-      writeFileSync(join(dir, 'd'), 'now a file');
-    });
+    ahead('readdir', dToFile);
     expect(await root.listDirectory('d')).toEqual({ kind: 'refused', reason: 'not-directory' });
+    // 中间某段被换成文件：路径已不存在，不是“最后一段不是目录”。
+    remakeD();
+    ahead('readdir', dToFile);
+    expect(await root.listDirectory('d/sub')).toEqual({ kind: 'missing' });
+    remakeD();
+    ahead('lstat', dToFile);
+    expect(await root.stat('d/x.txt')).toEqual({ kind: 'missing' });
   });
 
   test('INPUT-6 定位途中路径消失得到 missing；途经的符号链接被换成普通文件时 readFile 得到 changed', async () => {
@@ -464,6 +472,27 @@ describe('input', () => {
     expect(await root.listDirectory('missing')).toEqual({ kind: 'missing' });
     expect(await root.listDirectory('a')).toEqual({ kind: 'refused', reason: 'not-directory' });
     expect(await root.stat('missing')).toEqual({ kind: 'missing' });
+  });
+
+  test('INPUT-8 路径中间某一段存在但不是目录时三个方法都得到 missing，not-directory 只用于最后一段', async () => {
+    const dir = fresh({ 'f.txt': 'f', 'd/x.txt': 'x' });
+    symlinkSync('f.txt', join(dir, 'link'));
+    const root = await openInputRoot(dir);
+    const missing = { kind: 'missing' };
+    for (const path of ['f.txt/x', 'f.txt/x/y', 'link/x', 'd/x.txt/y']) {
+      expect(await root.readFile(path, { maxBytes: 10 }), path).toEqual(missing);
+      expect(await root.stat(path), path).toEqual(missing);
+      expect(await root.listDirectory(path), path).toEqual(missing);
+    }
+    const notDirectory = { kind: 'refused', reason: 'not-directory' };
+    expect(await root.listDirectory('f.txt')).toEqual(notDirectory);
+    expect(await root.listDirectory('link')).toEqual(notDirectory);
+    expect(await root.listDirectory('d/x.txt')).toEqual(notDirectory);
+    expect(await root.stat('f.txt')).toMatchObject({ kind: 'file' });
+    expect(await root.readFile('d', { maxBytes: 10 })).toEqual({
+      kind: 'refused',
+      reason: 'not-file',
+    });
   });
 
   // macOS 的 APFS 不允许创建名字不是 UTF-8 的文件，这条只在 Linux 上运行。

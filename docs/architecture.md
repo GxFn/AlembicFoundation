@@ -538,12 +538,12 @@ function openInputRoot(path: string): Promise<InputRoot>;
 - `INPUT-5` 文件大于 `maxBytes` 时得到 `too-large`，不读取内容。`maxBytes` 须为非负安全整数，否则以 `RangeError` 拒绝。
 - `INPUT-6` 读取途中文件被修改、替换或删除时得到 `changed`，不自动重读。定位成功之后的 `ENOENT`、`ENOTDIR`、`ELOOP` 或类型变化都属于此类。`stat`、`listDirectory` 在定位之后路径消失得到 `missing`。
 - `INPUT-7` `digest` 是原始字节的 sha256。`bytes` 独占缓冲区，不来自 Buffer 池。
-- `INPUT-8` 目录条目按 UTF-16 码元排序，与区域设置无关。名字按 UTF-8 严格解码，无法解码的原始名字放进 `undecodable`（Linux 上可能出现）。路径不是目录时得到 `not-directory`。
+- `INPUT-8` 目录条目按 UTF-16 码元排序，与区域设置无关。名字按 UTF-8 严格解码，无法解码的原始名字按字节序放进 `undecodable`（Linux 上可能出现）。最后一段存在且不是目录时 `listDirectory` 得到 `not-directory`；路径中间某一段存在但不是目录时，三个方法都得到 `missing`（定位之后才变成这样的，`readFile` 按 `INPUT-6` 得到 `changed`）。
 - `INPUT-9` 除上述结果外的 IO 错误原样抛出，不转换为 `missing`。
 
 `openInputRoot` 的路径不存在或不是目录时以系统错误拒绝（`ENOENT`、`ENOTDIR`）。`listDirectory` 与 `stat` 对根外、名字不符的路径得到 `refused`，同样不读取根外的内容。`readFile` 与 `listDirectory` 在开始时和每次 IO 之前检查 `signal`，已取消时以 `signal.reason` 拒绝，不再访问文件系统；`stat` 没有 `signal`。`mode` 只含权限位（`st_mode & 0o7777`），类型由 `kind` 表达。录制、核验、重放和规范化 JSON 摘要留在 Core。
 
-已知限制：Linux 内核的文件时间粒度较粗（约数毫秒），同一时间刻内的等长原地改写可能检测不到；请求路径是字符串，无法读取名字不是 UTF-8 的文件；另一个进程在检查与打开之间反复把中间目录换成指向根外的链接时，可能读到根外的内容（挑错 i2，6400 次中 5 次），防住它需要逐段 `openat`，Node 不提供。
+已知限制：Linux 内核的文件时间粒度较粗（约数毫秒），同一时间刻内的等长原地改写可能检测不到；并发替换时，`stat` 与 `listDirectory` 可能原样抛出 `EINVAL`（macOS 的 `realpath`，见 `design/runtime.md` 第 4 节）；请求路径是字符串，无法读取名字不是 UTF-8 的文件；另一个进程在检查与打开之间反复把中间目录换成指向根外的链接时，可能读到根外的内容（挑错 i2，6400 次中 5 次），防住它需要逐段 `openat`，Node 不提供。
 
 ## 6 工程约定
 

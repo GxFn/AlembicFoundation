@@ -218,7 +218,7 @@
     "input": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/input",
-      "maxLines": 179,
+      "maxLines": 180,
       "imports": ["node:fs/promises", "node:crypto"],
       "faults": [],
       "contracts": {
@@ -229,7 +229,7 @@
         "INPUT-5": "文件大于 maxBytes 时得到 too-large，不读取内容；maxBytes 不合法以 RangeError 拒绝",
         "INPUT-6": "读取途中被修改、替换或删除时得到 changed，不自动重读；定位后路径消失时 stat、listDirectory 得到 missing",
         "INPUT-7": "digest 是原始字节的 sha256，bytes 独占缓冲区",
-        "INPUT-8": "目录条目按 UTF-16 码元排序，名字严格按 UTF-8 解码，无法解码的放进 undecodable，不是目录得到 not-directory",
+        "INPUT-8": "目录条目按 UTF-16 码元排序，名字严格按 UTF-8 解码，无法解码的按字节序放进 undecodable；最后一段不是目录得到 not-directory，中间某段不是目录得到 missing",
         "INPUT-9": "上述结果之外的 IO 错误原样抛出"
       }
     }

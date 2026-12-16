@@ -69,7 +69,7 @@
 - 大小超过 `maxBytes` 得到 `too-large`，不读取内容。内容读进恰好大小的 `Uint8Array`。读到末尾仍不够 fstat 给出的大小，说明途中被截断，得到 `changed`；不检查就会一直读到 0 字节而空转。
 - 读完再 fstat，比对 `size` 与 `ctimeNs`。等长改写会改变 ctime；原子替换或删除会改变旧 inode 的链接数，ctime 同样改变，所以不需要读后再查路径。`mtime` 不再比较：改变 mtime 的操作都会改变 ctime。`size` 保留：Linux 的文件时间粒度较粗，同一时间刻内长度变化的写入不改变 ctime。文件被换走又换回原样的情形不在检测范围内。
 - `mode` 只取权限位。
-- `listDirectory` 用 `readdir(..., { withFileTypes: true, encoding: 'buffer' })` 取原始名字，能按 UTF-8 无损往返的进 `entries`，其余复制进 `undecodable`。`entries` 按 UTF-16 码元排序，`undecodable` 按字节排序。定位之后目录消失得到 `missing`，`ENOTDIR` 得到 `not-directory`（中间目录被换成文件时同样如此）。
+- `listDirectory` 用 `readdir(..., { withFileTypes: true, encoding: 'buffer' })` 取原始名字，能按 UTF-8 无损往返的进 `entries`，其余复制进 `undecodable`。`entries` 按 UTF-16 码元排序，`undecodable` 按字节排序。定位之后目录消失得到 `missing`。`readdir` 报 `ENOTDIR` 时再 `lstat` 一次：最后一段存在且不是目录得到 `not-directory`；`lstat` 也失败，说明是定位之后中间某段被换成了文件，路径已不存在，得到 `missing`。中间某段在定位时就不是目录的，`realpath` 已报 `ENOTDIR`，三个方法都得到 `missing`。
 - `stat` 用 `lstat`，定位之后路径消失得到 `missing`。
 - `openInputRoot` 取根的真实路径，再用 `opendir` 确认它是目录。
 - 竞争只出现在两步 IO 之间。测试在 `node:fs/promises` 上挂钩子（改默认导出对象，再调用 `module.syncBuiltinESMExports()`），在指定的一步之前确定地注入变化。`realpath` 内部的替换无法这样注入，测试用钩子做同样的替换并给出同样的错误。

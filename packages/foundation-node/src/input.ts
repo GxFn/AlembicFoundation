@@ -173,16 +173,19 @@ export async function openInputRoot(path: string): Promise<InputRoot> {
       if (!('real' in found)) {
         return found;
       }
-      // INPUT-6：定位之后目录消失得到 missing。INPUT-8：不是目录得到 not-directory。
+      // INPUT-6：定位之后目录消失得到 missing。
       const dirents = await io(
         () => readdir(found.real, { withFileTypes: true, encoding: 'buffer' }),
-        {
-          ENOENT: { kind: 'missing' },
-          ENOTDIR: { kind: 'refused', reason: 'not-directory' },
-        } as const
+        { ENOENT: 'missing', ENOTDIR: 'not-directory' } as const
       );
-      if (!Array.isArray(dirents)) {
-        return dirents;
+      if (dirents === 'missing') {
+        return { kind: 'missing' };
+      }
+      // INPUT-8：只有最后一段存在且不是目录才得到 not-directory；ENOTDIR 也可能来自定位之后
+      // 被换成文件的中间某段，这时路径已不存在，得到 missing。
+      if (dirents === 'not-directory') {
+        const last = await io(() => lstat(found.real), absent());
+        return 'kind' in last ? last : { kind: 'refused', reason: 'not-directory' };
       }
       const entries: { name: string; kind: EntryKind }[] = [];
       const undecodable: Uint8Array[] = [];
@@ -195,7 +198,7 @@ export async function openInputRoot(path: string): Promise<InputRoot> {
           undecodable.push(new Uint8Array(dirent.name));
         }
       }
-      // 默认的字符串比较就是按 UTF-16 码元，与区域设置无关；无法解码的名字按字节排序。
+      // 默认的字符串比较就是按 UTF-16 码元，与区域设置无关；无法解码的名字按字节序排列（INPUT-8）。
       entries.sort((a, b) => (a.name < b.name ? -1 : 1));
       undecodable.sort(Buffer.compare);
       return { kind: 'directory', entries, undecodable };
