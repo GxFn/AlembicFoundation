@@ -377,10 +377,12 @@ describe('process', () => {
     expect(limited.stdout.buffer.byteLength).toBe(1000);
   });
 
-  test('PROC-6 超限之后不再保留输出块：写出方忽略 SIGTERM 继续写 64 MB 也不占内存', async () => {
+  test('PROC-6 超限时立即关闭该输出流的本端：之后不再读入数据，写出方忽略 SIGTERM 也写不进去，不占内存', async () => {
     const { code, stderr, value } = await child('retain', { nodeFlags: ['--expose-gc'] });
     expect([code, stderr]).toEqual([0, '']);
     expect(value).toMatchObject({ end: { kind: 'output-limit', stream: 'stdout' }, size: 1000 });
+    // 写出方要写 64 MB；本端关闭后它只写进了超限前读走的数据和管道缓冲区里的数据。
+    expect(value.transferred).toBeLessThan(1 << 20);
     expect(value.retained).toBeLessThan(16 << 20);
   });
 

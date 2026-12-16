@@ -55,17 +55,22 @@ if (mode === 'emfile') {
   }
   say({ code: outcome.error?.code ?? null, facts });
 } else if (mode === 'retain') {
-  // 超限之后写出方忽略 SIGTERM，继续写 64 MB；写完通知本进程，再整理垃圾、量 ArrayBuffer 占用。
+  // 写出方忽略 SIGTERM 与 SIGPIPE，用 dd 写 64 MB。本端不再读取时 dd 的写入得到 EPIPE，dd 结束并
+  // 报告已写出的字节数；本端继续读取时 dd 写完全部 64 MB。dd 结束后通知本进程，再整理垃圾、量
+  // ArrayBuffer 占用。
   const written = fifo('written');
-  const running = run(`trap '' TERM; head -c ${64 << 20} /dev/zero; echo > ${written}; sleep 300`, {
-    maxOutputBytes: 1000,
-  });
+  const stats = join(dir, 'dd-stats');
+  const running = run(
+    `trap '' TERM PIPE; dd if=/dev/zero bs=65536 count=1024 2> ${stats}; echo > ${written}; sleep 300`,
+    { maxOutputBytes: 1000 }
+  );
   await readFile(written);
   globalThis.gc();
   globalThis.gc();
   const retained = process.memoryUsage().arrayBuffers;
   const { end, stdout } = await running;
-  say({ retained, end, size: stdout.length });
+  const transferred = Number(/(\d+) bytes/.exec(readFileSync(stats, 'utf8'))?.[1]);
+  say({ retained, transferred, end, size: stdout.length });
 } else if (mode === 'zombie') {
   // 首进程写出 pid 后退出。事件循环被同步阻塞，Node 无法回收它，它停在僵尸状态，此时取消。
   const sync = fifo('zombie');

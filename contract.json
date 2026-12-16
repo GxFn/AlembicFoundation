@@ -183,7 +183,7 @@
     "process": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/process",
-      "maxLines": 165,
+      "maxLines": 166,
       "imports": ["node:child_process"],
       "faults": [],
       "contracts": {
@@ -192,7 +192,7 @@
         "PROC-3": "取消或超限时向进程组发 SIGTERM，2 秒内未结束发 SIGKILL；返回前首进程已回收，其余组员已退出或已收到 SIGKILL，不等输出流关闭",
         "PROC-4": "运行中取消时清理完成后以 signal.reason 拒绝，首进程已退出的按 PROC-3 终止剩余组员后返回真实结果",
         "PROC-5": "end 只反映观察到的事实，本模块的终止不报成普通退出",
-        "PROC-6": "输出超限时保留前 maxOutputBytes 字节并终止进程组，得到 output-limit；超限后不再保留输出，结果独占缓冲区",
+        "PROC-6": "输出超限时保留前 maxOutputBytes 字节，立即关闭该输出流的本端不再读取，再终止进程组，得到 output-limit；超限后不再保留输出，结果独占缓冲区",
         "PROC-7": "进程无法创建时（含 spawn 同步抛错与描述符耗尽）原样以 Node 的错误拒绝，事实记 FAILED，宿主不受影响",
         "PROC-8": "子进程没有读取 stdin 不会让调用失败",
         "PROC-9": "首进程退出而组员占用输出流时最多再等 2 秒后按 PROC-3 终止整组，结束后不留监听器和定时器"

@@ -166,6 +166,8 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
         if (chunk.length > room) {
           limit = { kind: 'output-limit', stream: name };
           chunk = chunk.subarray(0, room);
+          // PROC-6：立即关闭该输出流的本端，不再读取；写出方再写得到 EPIPE。然后按 PROC-3 终止整组。
+          child[name]!.destroy();
           terminate();
         }
         output[name].push(chunk);

@@ -444,7 +444,7 @@ function runProcess(options: ProcessOptions): Promise<ProcessResult>;
 - `PROC-3` 取消或超限时，向整个进程组发 SIGTERM，组在 2 秒内没有结束就发 SIGKILL。返回前首进程已被回收；组内其余进程或已退出，或已收到 SIGKILL。终止之后不再等待输出流关闭，本端的管道随即关闭：脱离进程组的后代（`setsid`、shell 的 `set -m` 后台作业）继续占用输出流，也不会让调用挂住或让取消失效。
 - `PROC-4` 运行中取消时，清理完成后以 `signal.reason` 拒绝，此时命令可能已产生效果。取消到达时首进程已经退出的，按 `PROC-3` 终止组内剩余进程，然后返回真实结果。
 - `PROC-5` `end` 只反映观察到的事实。本模块发出的终止不会报成普通退出，忽略 SIGTERM 的进程不会在取消后被报为成功。
-- `PROC-6` 输出超过上限时保留前 `maxOutputBytes` 字节并终止进程组，得到 `output-limit`。超限之后不再保留任何输出块；返回的 `stdout`、`stderr` 各自独占缓冲区。
+- `PROC-6` 输出超过上限时保留前 `maxOutputBytes` 字节并终止进程组，得到 `output-limit`。超限时立即关闭该输出流的本端，不再读取，写出方之后的写入失败（SIGPIPE 或 EPIPE），然后按 `PROC-3` 终止整组。超限之后不再保留任何输出块；返回的 `stdout`、`stderr` 各自独占缓冲区。
 - `PROC-7` 进程无法创建时（包括 `spawn` 同步抛错，例如 `cwd` 不是目录、参数含 NUL 或过长，以及文件描述符耗尽），原样以 Node 的错误拒绝，事实记 `FAILED`，宿主进程不受影响。
 - `PROC-8` 子进程没有读取 stdin 不会让调用失败。
 - `PROC-9` 首进程退出而组内其他进程仍占用输出流时，最多再等 2 秒，然后按 `PROC-3` 终止整组，返回首进程的结果，最长约 4 秒。调用结束后不留监听器和定时器。
