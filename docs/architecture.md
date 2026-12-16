@@ -402,6 +402,7 @@ function createReceipts(connection: SqliteConnection): {
 - `ONCE-6` 多个连接或进程同时提交同一标识，恰好一个得到 `applied`。
 - `ONCE-7` 进程在提交前退出，再次提交得到 `applied`；在提交后、返回前退出，再次提交得到 `replayed`。
 - `ONCE-8` `prune()` 单次删除不超过 `limit` 条。凭据被清理后，同一标识会被当作首次提交再次执行。
+- `ONCE-9` `scope`、`id`、`fingerprint` 不是良构的 UTF-16 字符串（`isWellFormed()` 为假）时抛 `TypeError`，不执行 `work`。
 
 **保留期必须长于上层可能重新提交的最长时间。** 标识和指纹由 Core 定义，保留期由宿主决定。
 

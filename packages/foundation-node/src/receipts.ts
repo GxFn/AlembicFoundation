@@ -32,6 +32,10 @@ export function createReceipts(connection: SqliteConnection): {
   return {
     // 先查凭据、再执行、再写凭据，全在一个 atomic 里：写锁保证 ONCE-6，事务保证 ONCE-1、ONCE-4。
     commitOnce<T>({ scope, id, fingerprint }: OperationKey, work: () => T): OnceResult<T> {
+      // ONCE-9：node:sqlite 把孤立代理项替换为 U+FFFD，不同的标识会落到同一条凭据上。
+      if (![scope, id, fingerprint].every((text) => text.isWellFormed())) {
+        throw new TypeError('operation key must be well-formed UTF-16');
+      }
       return connection.atomic(() => {
         const found = connection
           .prepare<{ fingerprint: string; result: string | null }>(

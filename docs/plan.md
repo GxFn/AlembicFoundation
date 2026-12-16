@@ -170,3 +170,4 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | sqlite | 最外层“回调自行结束了事务”的单独检查与提交失败分支重复（挑错变异 S08 存活） | 按 6.1 合并为一处：回调正常返回后直接提交，提交与回滚都失败即得到 `OUTCOME_UNKNOWN` |
 | 2026-12-15 | sqlite | `atomic()` 的签名接受返回 Promise 的回调，错误只在运行时出现 | 签名改为 `atomic<T>(work: () => T extends PromiseLike<unknown> ? never : T): T`，运行时行为不变；被丢弃的 Promise 之后执行的语句不在事务内，属于调用方错误（`SQL-6`）。泛型转发的调用方须带上同样的约束或在边界断言 |
 | 2026-12-15 | sqlite | `SQL-1` 写“只读连接任何写入都失败”，而临时表可以写；以 `write` 打开操作系统只读的文件时 `readOnly` 的含义；`atomic()` 之外的写入如何报错 | `SQL-1` 改为连接不改动数据库文件（临时表不属于数据库文件），`readOnly` 表示打开时请求的模式；5.10 补写 `atomic()` 之外的语句自动提交、错误原样抛出且可能已生效；孤立代理项、只读文件、备份中被杀列为已知限制 |
+| 2026-12-15 | receipts | 标识或指纹含孤立代理项时，`node:sqlite` 把它们都替换为 U+FFFD，得到错误的 `conflict` 或别人的 `replayed` | 新增 `ONCE-9`：`scope`、`id`、`fingerprint` 不是良构的 UTF-16（`isWellFormed()` 为假）时抛 `TypeError`，不执行 `work` |

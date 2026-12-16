@@ -242,4 +242,29 @@ describe('receipts', () => {
       RangeError
     );
   });
+
+  test('ONCE-9 标识或指纹含孤立代理项时抛 TypeError，不执行 work，不会与别的标识混同', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    let calls = 0;
+    const work = () => {
+      calls++;
+      return order(connection, 'x');
+    };
+    // node:sqlite 把孤立代理项都替换为 U+FFFD：不拒绝的话，这两个不同的标识会落到同一条凭据上。
+    for (const bad of [
+      key('\uD800'),
+      key('\uDC00'),
+      key('k', '\uD800'),
+      key('k', 'f', 'a\uDBFFb'),
+    ]) {
+      expect(() => receipts.commitOnce(bad, work)).toThrow(TypeError);
+    }
+    expect(calls).toBe(0);
+    expect(receiptCount(connection)).toBe(0);
+    // 良构的代理对照常使用。
+    expect(receipts.commitOnce(key('\uD83D\uDE00'), work).status).toBe('applied');
+    expect(receipts.commitOnce(key('\uFFFD'), work).status).toBe('applied');
+    expect(calls).toBe(2);
+  });
 });
