@@ -279,6 +279,29 @@ describe('sqlite', () => {
     expect(values(connection)).toEqual(['outer', 'after']);
   });
 
+  test('SQL-6 回调返回不是 Promise 的 thenable 时同样回滚并抛 TypeError，内外层都如此', () => {
+    const connection = table(open());
+    // 类型认不出这种对象（它的 then 不返回 PromiseLike），只能靠运行时检查 then 是否为函数。
+    // biome-ignore lint/suspicious/noThenProperty: SQL-6 要求拒绝的正是这种 thenable
+    const thenable = () => ({ then() {} });
+    expect(() =>
+      connection.atomic(() => {
+        insert(connection, 'outer');
+        return thenable();
+      })
+    ).toThrow(TypeError);
+    connection.atomic(() => {
+      insert(connection, 'kept');
+      expect(() =>
+        connection.atomic(() => {
+          insert(connection, 'inner');
+          return thenable();
+        })
+      ).toThrow(TypeError);
+    });
+    expect(values(connection)).toEqual(['kept']);
+  });
+
   test('SQL-6 回调返回 Promise 时回滚并抛 TypeError，内外层都如此，签名在类型上拒绝', () => {
     const connection = table(open());
     expect(() =>
