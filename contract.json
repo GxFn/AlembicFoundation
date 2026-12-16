@@ -138,6 +138,44 @@
         "WORKER-8": "请求在提交时复制",
         "WORKER-9": "handle 返回 Promise 或其他无法复制的值时线程终止，该请求得到 OUTCOME_UNKNOWN"
       }
+    },
+    "sqlite": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/sqlite",
+      "maxLines": 218,
+      "imports": ["node:sqlite", "node:url", "@alembic/foundation/fault"],
+      "faults": ["BUSY", "CLOSED", "OUTCOME_UNKNOWN"],
+      "contracts": {
+        "SQL-1": "只读或不创建时文件不存在则失败且不建文件，只读连接任何写入都失败",
+        "SQL-2": "打开后外键、锁等待和日志模式已生效，打开途中失败先关闭连接再抛错",
+        "SQL-3": "run 的 lastInsertRowid 总是 bigint、changes 总是 number，写入生效后不因行号过大抛错",
+        "SQL-4": "读取默认 number 且超出安全整数抛错，bigints 返回 bigint，arrays 按列顺序返回数组",
+        "SQL-5": "最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部",
+        "SQL-6": "回调返回 Promise 时回滚并抛 TypeError",
+        "SQL-7": "回调抛错时回滚并原样抛出该错误",
+        "SQL-8": "等待写锁超时得到 BUSY，没有写入任何内容",
+        "SQL-9": "提交失败无法确认或回调自行结束事务得到 OUTCOME_UNKNOWN，事务仍打开时先回滚再按原错误处理",
+        "SQL-10": "close 可重复调用，之后任何调用得到 CLOSED，关闭时事务未结束则回滚并拒绝，连接仍关闭",
+        "SQL-11": "dataVersion 只在其他连接提交后变化",
+        "SQL-12": "backup 产生可独立打开且完整性检查通过的副本，只读连接可作来源"
+      }
+    },
+    "receipts": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/receipts",
+      "maxLines": 69,
+      "imports": [],
+      "faults": [],
+      "contracts": {
+        "ONCE-1": "首次提交时 work 的写入、返回值和凭据在同一事务落盘，得到 applied",
+        "ONCE-2": "同标识同指纹不执行 work 得到 replayed，applied 与 replayed 都返回 JSON 还原后的同一个值",
+        "ONCE-3": "同标识异指纹不执行 work，得到 conflict，不同 scope 互不影响",
+        "ONCE-4": "work 抛错或返回值不能序列化为 JSON 时业务写入与凭据一起撤销，可再次提交",
+        "ONCE-5": "在外层 atomic 中调用时凭据随外层提交或回滚",
+        "ONCE-6": "多个连接或进程同时提交同一标识，恰好一个得到 applied",
+        "ONCE-7": "提交前退出再提交得到 applied，提交后返回前退出再提交得到 replayed",
+        "ONCE-8": "prune 单次删除不超过 limit 条，清理后同一标识被当作首次再次执行"
+      }
     }
   }
 }

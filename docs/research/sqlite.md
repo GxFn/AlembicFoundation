@@ -122,7 +122,7 @@ function pruneOperationReceipts(conn: SqliteConnection,
 | 13 | async 回调 | `BEGIN` 后 `await`，返回时事务仍打开 | — | `SQL-5` |
 | 14 | 只读连接执行 `BEGIN IMMEDIATE` | 成功进入事务，写入时报 8 | — | 只读连接上的 atomic 也会失败于写入而非开始时 |
 
-原始输出由 `01-api-diff.mjs`、`02-tx-busy.mjs` 重新运行得到。【历史】另有：Core 全量 2,537 项在兼容层下通过、直接导出 `DatabaseSync` 时 374 项失败；`@types/node` 26.6.11 缺 `Database` 导出，只能用 `DatabaseSync` 名称；历史迁移摘要算法（`AlembicCore@949c76d:src/infrastructure/database/DatabaseConnection.ts:99` 附近）对迁移文件中的包名敏感。
+原始输出由当时的探测脚本 `01-api-diff.mjs`、`02-tx-busy.mjs` 得到（已删除，仍适用的断言见第 7 节）。【历史】另有：Core 全量 2,537 项在兼容层下通过、直接导出 `DatabaseSync` 时 374 项失败；`@types/node` 26.6.11 缺 `Database` 导出，只能用 `DatabaseSync` 名称；历史迁移摘要算法（`AlembicCore@949c76d:src/infrastructure/database/DatabaseConnection.ts:99` 附近）对迁移文件中的包名敏感。
 
 ## 4 凭据设计
 
@@ -149,7 +149,7 @@ CREATE INDEX IF NOT EXISTS foundation_operation_receipt_age
 
 **保留与清理**：清理由宿主按 scope 定期调用 `pruneOperationReceipts`，分批删除以缩短持锁时间。保留期必须长于上层可能重提同一标识的最长窗口（含进程重启后的恢复扫描）；过期后重提会再次执行（`SQL-15` 已实测）。凭据表应与业务表同库，独立索引库若要幂等需要自己的凭据表。
 
-**实测结果**（`03-once-crash-race.mjs`，连续 6 轮一致）【实测】：
+**实测结果**（当时的 `03-once-crash-race.mjs`，连续 6 轮一致；已删除，见第 7 节）【实测】：
 
 | 场景 | 结果 |
 |---|---|
@@ -173,7 +173,7 @@ CREATE INDEX IF NOT EXISTS foundation_operation_receipt_age
 | 2 | Plugin 开发脚本 `AlembicPlugin@2d5e8e1:scripts/rebuild-local-knowledge-indexes.mjs:162`、`AlembicPlugin@2d5e8e1:scripts/lib/codex-recipe-loop-evidence-checker.mjs:184`、`AlembicPlugin@2d5e8e1:scripts/audit-project-context-plugin.ts:513` | 只读；无 | 对同一临时库新旧输出逐字节比较 |
 | 3 | Plugin 只读 MCP：`AlembicPlugin@2d5e8e1:lib/host-runtime/mcp/host/read-only-*-executor.ts` 四个、`AlembicPlugin@2d5e8e1:lib/repository/*/ReadOnly*Services.ts`、`ProjectSkillKnowledgeRepository.ts`、`SqliteDatabaseAccess.ts` 只读部分 | 类型写死 `better-sqlite3` 的 `Database`；`AlembicPlugin@2d5e8e1:lib/repository/recipe-map/ReadOnlyRecipeMapServices.ts:190` 用 `pragma()`；行原型、BLOB 类型变化；连接跨 `await` 使用（单请求内） | Plugin 只读与指纹相关测试（【历史】47/47）；`--no-addons` 下启动 MCP 并调用四个只读工具 |
 | 4 | Alembic 自行开库的部分：`Alembic@a4c5919:lib/infrastructure/database/StrictResetDatabaseAdapter.ts:39-96`、`Alembic@a4c5919:lib/recipe-pipeline/generate/strict/StrictExternalSetupRecovery.ts:2563` | `backup` 改模块函数；pragma 改 `prepare`；`fileMustExist` 改 URI | Alembic `StrictResetAndPublicCas`、`StrictExternalSetupRecovery` 测试；备份副本 `integrity_check` 与表计数 |
-| 5 | Agent `MemoryStore` / `PersistentMemory` | 生产只依赖结构接口，但要求 `transaction(fn)` 返回函数并可嵌套；连接由宿主注入，实际来自 Core 主库 | `04-agent-memory.mjs` 已在 Agent 现有编译产物上验证：平铺 BEGIN 时嵌套报“cannot start a transaction within a transaction”，保存点版本 4/4 通过；【历史】三份测试 179/179。正式准入应在 Agent 测试中换成 Foundation 连接再跑 179 项 |
+| 5 | Agent `MemoryStore` / `PersistentMemory` | 生产只依赖结构接口，但要求 `transaction(fn)` 返回函数并可嵌套；连接由宿主注入，实际来自 Core 主库 | 当时的 `04-agent-memory.mjs`（已删除）在 Agent 现有编译产物上验证：平铺 BEGIN 时嵌套报“cannot start a transaction within a transaction”，保存点版本 4/4 通过；【历史】三份测试 179/179。正式准入应在 Agent 测试中换成 Foundation 连接再跑 179 项 |
 | 6 | `AlembicCore@949c76d:src/infrastructure/database/SourceIndexDatabase.ts:31`（可重建） | 经 `drizzle-orm/better-sqlite3`；0.45.2 无 node:sqlite 适配器，需 Drizzle 1.0 RC（【历史】rc.6，21 个类型错误、7 个失败后修通）；Drizzle 的事务与 `atomic` 必须二选一 | 【历史】旧→新→旧重开、源码图查询结果哈希一致；加 `--no-addons` |
 | 7 | `AlembicPlugin@2d5e8e1:lib/repository/guard/RequestScopedGuardMaintenance.ts:27` | 读写、Drizzle、直接构造 Core 仓储，随 Core 主库 | Guard 维护测试；双宿主同时写入 |
 | 8 | Core 主库 `AlembicCore@949c76d:src/infrastructure/database/DatabaseConnection.ts`、迁移、全部仓储；`Alembic@a4c5919:lib/infrastructure/cache/CacheCoordinator.ts:96`、`Alembic@a4c5919:lib/Bootstrap.ts:338`、`Alembic@a4c5919:lib/infrastructure/database/StrictResetDatabaseAdapter.ts:100`；`AlembicPlugin@2d5e8e1:lib/bootstrap.ts:217` | Drizzle 驱动；13 处 Drizzle 事务和 `.immediate()`；`isSqliteBusyError`；迁移摘要；全局连接登记 `ACTIVE_DATABASE_CONNECTIONS_BY_ROOT`；用户历史库 | Core 全量测试；旧库升级与回退重开；含未检查点 WAL 的备份；双宿主并行；强制中断；三平台打包 |
@@ -191,14 +191,10 @@ CREATE INDEX IF NOT EXISTS foundation_operation_receipt_age
 
 ## 7 实验脚本
 
-`docs/research/sqlite-probes/` 下 5 个文件，只依赖 Node 26.13.1，在任意目录运行。数据库写在 `PROBE_DIR`，未设置时新建系统临时目录。不要指向用户真实的 Alembic 数据目录。
+M2 实现时，`docs/research/sqlite-probes/` 中仍适用的断言已转成正式测试，脚本随后删除：
 
-| 文件 | 内容 | 运行 |
-|---|---|---|
-| `01-api-diff.mjs` | 打开选项、run 与 BigInt、行与 BLOB、错误形态、关闭后使用、迭代中写入、backup、FTS5；给出 better-sqlite3 目录时并列对照 | `node 01-api-diff.mjs [better-sqlite3 包目录]` |
-| `02-tx-busy.mjs` | 事务中抛错后的状态、RAISE(ROLLBACK)、保存点、busy、DEFERRED 升级、data_version、async 回调 | `node 02-tx-busy.mjs` |
-| `once-proto.mjs` | `atomic` / `commitOnce` / `pruneReceipts` 原型（被 03 导入） | — |
-| `03-once-crash-race.mjs` | 第 4 节全部场景，自行启动并杀死子进程 | `node 03-once-crash-race.mjs` |
-| `04-agent-memory.mjs` | 用 Agent 现有 `dist` 对照三种连接的记忆事务 | `HOME=<临时目录> node 04-agent-memory.mjs <AlembicAgent 目录>` |
-
-将来转为正式测试时，01、02 对应 `SQL-1` 至 `SQL-11` 的底层前提，03 对应 `SQL-12` 至 `SQL-15`，04 对应 M3 准入条件“Agent 记忆事务对照通过”。
+| 原脚本 | 去向 |
+|---|---|
+| `01-api-diff.mjs`、`02-tx-busy.mjs` | `tests/sqlite.test.ts` 的 `SQL-1` 至 `SQL-12`。better-sqlite3 对照、FTS5、迭代器与自定义函数不在契约内，未保留 |
+| `once-proto.mjs`、`03-once-crash-race.mjs` | `tests/receipts.test.ts` 的 `ONCE-1` 至 `ONCE-8`，子进程见 `tests/fixtures/sqlite-child.mjs`。DEFERRED 反例由 `SQL-5` 的写锁断言覆盖 |
+| `04-agent-memory.mjs` | 依赖 AlembicAgent 的构建产物，不能成为本仓测试。其前提“嵌套事务用保存点”由 `SQL-5` 与 `tests/drizzle.test.ts` 覆盖；Agent 侧 179 项准入留给 C4 任务卡 |

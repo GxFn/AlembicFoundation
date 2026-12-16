@@ -6,5 +6,6 @@
     "lib": ["ES2024", "ESNext.Disposable"],
     "types": ["node"]
   },
-  "include": ["tests/**/*.ts", "examples/**/*.ts", "vitest.config.ts"]
+  "include": ["tests/**/*.ts", "examples/**/*.ts", "vitest.config.ts"],
+  "exclude": ["tests/drizzle-session.ts", "tests/drizzle.test.ts"]
 }

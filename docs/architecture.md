@@ -50,6 +50,8 @@
   /scope      资源寿命
   /gate       并发额度
   /worker     专属线程串行执行
+  /sqlite     连接、事务、备份
+  /receipts   同一操作只执行一次
 ```
 
 两个包都没有根入口。包内部只允许以下运行时导入：
@@ -57,6 +59,7 @@
 - `cache → fault`
 - `scope、gate、worker → fault`
 - `gate → node:async_hooks`，`context → node:async_hooks`，`worker → node:worker_threads`
+- `sqlite → node:sqlite、node:url、fault`；`receipts` 没有运行时导入，只引用 `sqlite` 的类型
 
 其余模块互不导入。`import type` 不受限制。
 
@@ -187,7 +190,7 @@ function createCache<T>(options: {
 ```ts
 type Outcome = 'OK' | 'FAILED' | 'CANCELLED' | FaultCode;
 interface Fact {
-  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run';
+  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic';
   outcome: Outcome;
   dispatched: boolean;                    // 调用方提供的工作是否已经开始
   waitMs: number;
@@ -204,6 +207,8 @@ type FactSink = (fact: Readonly<Fact>) => void;
 结果取值规则：模块自身作出的决定用对应错误码；调用方已取消时用 `CANCELLED`；其余由工作或加载抛出的错误一律用 `FAILED`，即使它本身是 Fault，否则嵌套使用时内层的 `BUSY` 会被外层重复计数。`worker.run` 的 `HANDLER_FAILED` 属于模块自身的决定。`cache.load` 只要是被取消的就记 `CANCELLED`，不区分由最后一个等待者离开还是由 `close()` 引起。
 
 `cache.get` 的 `dispatched` 表示读取已被接纳，`waitMs` 是总耗时，`runMs` 为 0。加载耗时由 `cache.load` 上报。
+
+`sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。
 
 `createObservationChannel` 沿用原型 v0.3 的设计，作为宿主侧的有界接收端：单次运行一个实例，限定允许的操作名，重建白名单对象，容量满时丢弃并计数。它的结果类型改用上面的 `Outcome`。
 
@@ -308,6 +313,89 @@ function serveWorker<Init, Req, Res>(
 
 线程不继承父进程的环境变量，需要的变量由 `env` 显式传入。线程隔离状态和阻塞，不构成权限隔离。入口必须是宿主选定的本地文件。
 
+### 5.10 sqlite
+
+运行时只导入 `node:sqlite`、`node:url` 与 `/fault`。
+
+```ts
+type SqlValue = null | number | bigint | string | Uint8Array;
+type Params = SqlValue[] | [Record<string, SqlValue>];
+
+interface Statement<Row> {
+  get(...params: Params): Row | undefined;
+  all(...params: Params): Row[];
+  run(...params: Params): { changes: number; lastInsertRowid: bigint };
+}
+interface SqliteConnection {
+  readonly path: string;
+  readonly readOnly: boolean;
+  readonly inTransaction: boolean;
+  prepare<Row = Record<string, SqlValue>>(sql: string,
+    options?: { bigints?: boolean; arrays?: boolean }): Statement<Row>;
+  exec(sql: string): void;
+  atomic<T>(work: () => T): T;
+  dataVersion(): number;
+  backup(targetPath: string): Promise<void>;
+  close(): Promise<void>;
+}
+function openSqlite(options: {
+  path: string;                        // 允许 ':memory:'
+  mode: 'read' | 'write';
+  create?: boolean;                    // 仅 write，默认 false
+  busyTimeoutMs: number;               // 必填
+  journalMode?: 'wal' | 'delete';      // 仅 write，默认 'wal'
+  onFact?: FactSink;                   // 最外层事务结束时上报 op: 'sqlite.atomic'
+}): SqliteConnection;
+function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误码
+```
+
+- `SQL-1` 只读打开时，文件不存在则失败且不创建任何文件，任何写入都失败。可写打开且 `create` 为假时，文件不存在同样失败且不创建，判断与打开之间没有时间差。
+- `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。
+- `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
+- `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
+- `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。
+- `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。
+- `SQL-7` 回调抛错时回滚，并原样抛出该错误。
+- `SQL-8` 等待写锁超时得到 `BUSY`，没有写入任何内容。
+- `SQL-9` 提交失败且无法确认结果时得到 `OUTCOME_UNKNOWN`。事务仍然打开时先回滚，再按原错误处理。回调自行结束了事务，也得到 `OUTCOME_UNKNOWN`。
+- `SQL-10` `close()` 可重复调用，之后的任何调用得到 `CLOSED`。关闭时事务未结束则先回滚，`close()` 以说明原因的错误拒绝，连接仍然关闭。
+- `SQL-11` `dataVersion()` 只在其他连接提交后变化。它只能提示“有变化”，不能当作业务版本号。
+- `SQL-12` `backup()` 产生可独立打开且完整性检查通过的副本，只读连接也可以作为来源。
+
+除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。
+
+连接是同步的，会阻塞所在线程。大批写入、全量扫描和建索引，应由宿主把连接放进 `/worker` 的入口文件中执行。`/sqlite` 不自行创建线程。
+
+### 5.11 receipts
+
+运行时只导入 `/sqlite` 的类型，不产生额外依赖。
+
+```ts
+interface OperationKey { scope: string; id: string; fingerprint: string }
+type OnceResult<T> =
+  | { status: 'applied'; result: T }
+  | { status: 'replayed'; result: T }
+  | { status: 'conflict' };
+
+function createReceipts(connection: SqliteConnection): {
+  commitOnce<T>(key: OperationKey, work: () => T): OnceResult<T>;
+  prune(options: { scope: string; committedBefore: number; limit: number }): number;
+};
+```
+
+- `ONCE-1` 首次提交时，`work` 的写入、返回值和凭据在同一事务中落盘，得到 `applied`。
+- `ONCE-2` 同一标识、同一指纹再次提交时不执行 `work`，得到 `replayed`。返回值以 JSON 保存，`applied` 与 `replayed` 得到的都是 JSON 还原后的同一个值。
+- `ONCE-3` 同一标识、不同指纹时不执行 `work`，得到 `conflict`。不同 `scope` 的相同标识互不影响。
+- `ONCE-4` `work` 抛错或返回值不能序列化为 JSON 时，业务写入与凭据一起撤销，同一标识可以再次提交。
+- `ONCE-5` 在外层 `atomic()` 中调用时，凭据随外层一起提交或回滚。
+- `ONCE-6` 多个连接或进程同时提交同一标识，恰好一个得到 `applied`。
+- `ONCE-7` 进程在提交前退出，再次提交得到 `applied`；在提交后、返回前退出，再次提交得到 `replayed`。
+- `ONCE-8` `prune()` 单次删除不超过 `limit` 条。凭据被清理后，同一标识会被当作首次提交再次执行。
+
+**保留期必须长于上层可能重新提交的最长时间。** 标识和指纹由 Core 定义，保留期由宿主决定。
+
+`OUTCOME_UNKNOWN` 的标准处置由此固定为：用同一个标识重新提交。没有使用 `commitOnce` 的写入，仍需自行核对。
+
 ## 6 工程约定
 
 - npm workspaces、TypeScript 5.9 strict、ESM、Biome 2.4.6、Vitest 4。公开接口的约定见 [development.md](development.md) 第 2 节，内部写法不要求模仿现有代码。代码注释用中文，只解释原因和约束。
@@ -356,8 +444,6 @@ function serveWorker<Init, Req, Res>(
 
 | 阶段 | 入口 | 职责 | 允许的运行时导入 | 定稿文档 |
 |---|---|---|---|---|
-| M2 | `foundation-node/sqlite` | 连接、事务、备份 | `node:sqlite`、`node:url`、`/fault` | `design/storage.md` |
-| M2 | `foundation-node/receipts` | 同一操作只执行一次 | 无 | `design/storage.md` |
 | M3 | `foundation-node/journal` | 带持有者的任务记录与可续读事件 | `node:sqlite`、`node:crypto`、`node:path`、`node:fs`、`/fault` | `design/journal.md` |
 | M4 | `foundation-node/process` | 受控子进程 | `node:child_process` | `design/runtime.md` |
 | M4 | `foundation-node/git` | Git 只读查询 | `/process`、`node:path`、`node:fs/promises` | `design/runtime.md` |

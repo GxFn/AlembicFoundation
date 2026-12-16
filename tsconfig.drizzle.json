@@ -1,0 +1,8 @@
+{
+  // drizzle-orm 0.45.2 自带的声明文件在 TypeScript 5.9 下有 70 处错误（库自身问题，与选项无关）。
+  // 只对 Drizzle 对照测试这两个文件跳过库声明检查，其余代码仍按 skipLibCheck: false 检查。
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "skipLibCheck": true },
+  "include": ["tests/drizzle-session.ts", "tests/drizzle.test.ts"],
+  "exclude": []
+}

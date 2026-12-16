@@ -1,0 +1,216 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createReceipts } from '@alembic/foundation-node/receipts';
+import { openSqlite, type SqliteConnection } from '@alembic/foundation-node/sqlite';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { child } from './child.ts';
+
+let dir: string;
+let path: string;
+const opened: SqliteConnection[] = [];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'alembic-receipts-'));
+  path = join(dir, 'db.sqlite');
+  const setup = open();
+  setup.exec('CREATE TABLE orders(id INTEGER PRIMARY KEY, op TEXT NOT NULL, payload TEXT)');
+  createReceipts(setup);
+});
+afterEach(async () => {
+  await Promise.allSettled(opened.splice(0).map((c) => c.close()));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function open() {
+  const connection = openSqlite({ path, mode: 'write', create: true, busyTimeoutMs: 1000 });
+  opened.push(connection);
+  return connection;
+}
+const key = (id = 'k', fingerprint = 'f', scope = 's') => ({ scope, id, fingerprint });
+const orders = (connection: SqliteConnection, op = 'k') =>
+  connection
+    .prepare<{ payload: string }>('SELECT payload FROM orders WHERE op = ? ORDER BY id')
+    .all(op)
+    .map((r) => r.payload);
+const receiptCount = (connection: SqliteConnection) =>
+  connection.prepare<{ n: number }>('SELECT count(*) AS n FROM foundation_operation_receipt').get()!
+    .n;
+function order(connection: SqliteConnection, payload: string, op = 'k') {
+  connection.prepare('INSERT INTO orders(op, payload) VALUES (?, ?)').run(op, payload);
+  return { payload, n: 1 };
+}
+
+describe('receipts', () => {
+  test('ONCE-1 首次提交时写入、返回值和凭据在同一事务落盘，得到 applied', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    expect(receipts.commitOnce(key(), () => order(connection, 'first'))).toEqual({
+      status: 'applied',
+      result: { payload: 'first', n: 1 },
+    });
+    const other = open();
+    expect(orders(other)).toEqual(['first']);
+    expect(receiptCount(other)).toBe(1);
+  });
+
+  test('ONCE-2 同标识同指纹不执行 work 得到 replayed，两次都返回 JSON 还原值', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    receipts.commitOnce(key(), () => order(connection, 'first'));
+    receipts.commitOnce(key('void'), () => undefined);
+    let calls = 0;
+    const again = createReceipts(open()).commitOnce(key(), () => {
+      calls++;
+      return order(connection, 'second');
+    });
+    expect(again).toEqual({ status: 'replayed', result: { payload: 'first', n: 1 } });
+    expect(receipts.commitOnce(key('void'), () => 1)).toEqual({
+      status: 'replayed',
+      result: undefined,
+    });
+    expect(calls).toBe(0);
+    expect(orders(connection)).toEqual(['first']);
+    const at = new Date(0);
+    const restored = { at: at.toJSON() };
+    expect(receipts.commitOnce(key('date'), () => ({ at }))).toEqual({
+      status: 'applied',
+      result: restored,
+    });
+    expect(receipts.commitOnce(key('date'), () => ({ at }))).toEqual({
+      status: 'replayed',
+      result: restored,
+    });
+  });
+
+  test('ONCE-3 同标识异指纹不执行 work 得到 conflict，不同 scope 互不影响', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    receipts.commitOnce(key(), () => order(connection, 'first'));
+    let calls = 0;
+    expect(
+      receipts.commitOnce(key('k', 'other'), () => {
+        calls++;
+        return 0;
+      })
+    ).toEqual({ status: 'conflict' });
+    expect(calls).toBe(0);
+    expect(receipts.commitOnce(key('k', 'other', 's2'), () => order(connection, 'x'))).toEqual({
+      status: 'applied',
+      result: { payload: 'x', n: 1 },
+    });
+  });
+
+  test('ONCE-4 work 抛错或返回值不能序列化为 JSON 时一起撤销，可以再次提交', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    expect(() =>
+      receipts.commitOnce(key(), () => {
+        order(connection, 'thrown');
+        throw new Error('business failed');
+      })
+    ).toThrow('business failed');
+    expect(() =>
+      receipts.commitOnce(key(), () => ({ ...order(connection, 'big'), id: 1n }))
+    ).toThrow(TypeError);
+    expect(() =>
+      receipts.commitOnce(key(), async () => {
+        order(connection, 'async');
+      })
+    ).toThrow(TypeError);
+    expect(orders(connection)).toEqual([]);
+    expect(receiptCount(connection)).toBe(0);
+    expect(receipts.commitOnce(key(), () => order(connection, 'retry')).status).toBe('applied');
+  });
+
+  test('ONCE-5 在外层 atomic 中调用时凭据随外层提交或回滚', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    expect(() =>
+      connection.atomic(() => {
+        expect(receipts.commitOnce(key(), () => order(connection, 'nested')).status).toBe(
+          'applied'
+        );
+        throw new Error('outer failed');
+      })
+    ).toThrow('outer failed');
+    expect(receiptCount(connection)).toBe(0);
+    expect(orders(connection)).toEqual([]);
+    connection.atomic(() => receipts.commitOnce(key(), () => order(connection, 'kept')));
+    expect(receipts.commitOnce(key(), () => 0).status).toBe('replayed');
+    expect(orders(connection)).toEqual(['kept']);
+  });
+
+  test('ONCE-6 四个进程同时提交同一组标识，每个标识恰好一个 applied', async () => {
+    const keys = 40;
+    const racers = ['a', 'b', 'c', 'd'].map((label) => child('race', path, label, String(keys)));
+    for (const racer of racers) {
+      expect(await racer.next()).toBe('ready');
+    }
+    for (const racer of racers) {
+      racer.send('go');
+    }
+    const tallies = await Promise.all(racers.map(async (r) => JSON.parse(await r.next())));
+    const sum = (status: string) => tallies.reduce((n, t) => n + (t[status] ?? 0), 0);
+    expect(sum('applied')).toBe(keys);
+    expect(sum('replayed')).toBe(keys * 3);
+    const connection = open();
+    const counts = connection
+      .prepare<{ n: number }>('SELECT count(*) AS n FROM orders GROUP BY op')
+      .all()
+      .map((r) => r.n);
+    expect(counts).toEqual(Array(keys).fill(1));
+    expect(await Promise.all(racers.map((r) => r.exit()))).toEqual([0, 0, 0, 0]);
+  });
+
+  test('ONCE-7 进程在提交前被 SIGKILL，再次提交得到 applied', async () => {
+    const victim = child('kill-in-work', path);
+    expect(await victim.next()).toBe('in-work');
+    expect(await victim.kill()).toBe('SIGKILL');
+    const connection = open();
+    expect(orders(connection)).toEqual([]);
+    expect(receiptCount(connection)).toBe(0);
+    expect(createReceipts(connection).commitOnce(key(), () => order(connection, 'retry'))).toEqual({
+      status: 'applied',
+      result: { payload: 'retry', n: 1 },
+    });
+  });
+
+  test('ONCE-7 进程在提交后、返回前被 SIGKILL，再次提交得到 replayed', async () => {
+    const victim = child('kill-after-commit', path);
+    expect(await victim.next()).toBe('committed');
+    expect(await victim.kill()).toBe('SIGKILL');
+    const connection = open();
+    let calls = 0;
+    expect(
+      createReceipts(connection).commitOnce(key(), () => {
+        calls++;
+        return order(connection, 'retry');
+      })
+    ).toEqual({ status: 'replayed', result: { op: 'k', payload: 'first' } });
+    expect(calls).toBe(0);
+    expect(orders(connection)).toEqual(['first']);
+    expect(Object.values(connection.prepare('PRAGMA integrity_check').get()!)).toEqual(['ok']);
+  });
+
+  test('ONCE-8 prune 单次删除不超过 limit 条，清理后同一标识再次执行', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    for (const id of ['a', 'b', 'c', 'd', 'e']) {
+      receipts.commitOnce(key(id), () => order(connection, 'old', id));
+    }
+    receipts.commitOnce(key('x', 'f', 'other'), () => 0);
+    const before = Date.now() + 1;
+    expect(receipts.prune({ scope: 's', committedBefore: before, limit: 3 })).toBe(3);
+    expect(receipts.prune({ scope: 's', committedBefore: before, limit: 3 })).toBe(2);
+    expect(receipts.prune({ scope: 's', committedBefore: before, limit: 3 })).toBe(0);
+    expect(receiptCount(connection)).toBe(1);
+    expect(receipts.commitOnce(key('a'), () => order(connection, 'again', 'a')).status).toBe(
+      'applied'
+    );
+    expect(orders(connection, 'a')).toEqual(['old', 'again']);
+    expect(() => receipts.prune({ scope: 's', committedBefore: before, limit: -1 })).toThrow(
+      RangeError
+    );
+  });
+});

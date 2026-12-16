@@ -1,0 +1,356 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isFault } from '@alembic/foundation/fault';
+import type { Fact } from '@alembic/foundation/observe';
+import {
+  openSqlite,
+  type SqliteConnection,
+  sqliteErrorCode,
+} from '@alembic/foundation-node/sqlite';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { child } from './child.ts';
+
+let dir: string;
+const opened: SqliteConnection[] = [];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'alembic-sqlite-'));
+});
+afterEach(async () => {
+  await Promise.allSettled(opened.splice(0).map((c) => c.close()));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function open(options: Partial<Parameters<typeof openSqlite>[0]> = {}) {
+  const connection = openSqlite({
+    path: join(dir, 'db.sqlite'),
+    mode: 'write',
+    create: true,
+    busyTimeoutMs: 0,
+    ...options,
+  });
+  opened.push(connection);
+  return connection;
+}
+function table(connection: SqliteConnection) {
+  connection.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)');
+  return connection;
+}
+const insert = (connection: SqliteConnection, v: string) =>
+  connection.prepare('INSERT INTO t(v) VALUES (?)').run(v);
+const values = (connection: SqliteConnection) =>
+  connection
+    .prepare<{ v: string }>('SELECT v FROM t ORDER BY id')
+    .all()
+    .map((r) => r.v);
+const pragma = (connection: SqliteConnection, name: string) =>
+  Object.values(connection.prepare(`PRAGMA ${name}`).get()!)[0];
+
+describe('sqlite', () => {
+  test('SQL-1 只读或不创建时文件不存在则失败且不建文件，只读连接写入失败', async () => {
+    const missing = join(dir, 'missing.sqlite');
+    expect(() => open({ path: missing, mode: 'read' })).toThrow();
+    expect(() => open({ path: missing, mode: 'write', create: false })).toThrow();
+    expect(() => openSqlite({ path: missing, mode: 'write', busyTimeoutMs: 0 })).toThrow();
+    expect(existsSync(missing)).toBe(false);
+
+    table(open()).exec("INSERT INTO t(v) VALUES ('a')");
+    const reader = open({ mode: 'read' });
+    expect(reader.readOnly).toBe(true);
+    expect(values(reader)).toEqual(['a']);
+    let error: unknown;
+    try {
+      insert(reader, 'b');
+    } catch (e) {
+      error = e;
+    }
+    expect(sqliteErrorCode(error)).toBe(8);
+    expect(() => reader.atomic(() => insert(reader, 'c'))).toThrow();
+    expect(open({ create: false }).readOnly).toBe(false);
+  });
+
+  test('SQL-2 打开后外键、锁等待和日志模式已生效，打开途中失败先关闭连接', async () => {
+    const writer = table(open({ busyTimeoutMs: 1234 }));
+    expect(pragma(writer, 'foreign_keys')).toBe(1);
+    expect(pragma(writer, 'busy_timeout')).toBe(1234);
+    expect(pragma(writer, 'journal_mode')).toBe('wal');
+    const reader = open({ mode: 'read', busyTimeoutMs: 77 });
+    expect(pragma(reader, 'foreign_keys')).toBe(1);
+    expect(pragma(reader, 'busy_timeout')).toBe(77);
+
+    // 另一个连接还开着时，WAL 不能切回 delete：打开失败。
+    expect(() => open({ journalMode: 'delete' })).toThrow();
+    await writer.close();
+    await reader.close();
+    // 失败的那次打开若没有关闭连接，它会继续占着 WAL，这里的切换就会失败。
+    const reset = open({ journalMode: 'delete' });
+    expect(pragma(reset, 'journal_mode')).toBe('delete');
+    expect(() => openSqlite({ path: ':memory:', mode: 'write', busyTimeoutMs: -1 })).toThrow(
+      RangeError
+    );
+  });
+
+  test('SQL-3 run 的 lastInsertRowid 总是 bigint，写入生效后不因行号过大而抛错', () => {
+    const connection = table(open());
+    const first = insert(connection, 'a');
+    expect(first).toEqual({ changes: 1, lastInsertRowid: 1n });
+    const huge = 2n ** 60n;
+    expect(connection.prepare('INSERT INTO t(id, v) VALUES (?, ?)').run(huge, 'b')).toEqual({
+      changes: 1,
+      lastInsertRowid: huge,
+    });
+    // 表里已有超大行号后，自动分配的行号也超出安全整数。
+    expect(insert(connection, 'c').lastInsertRowid).toBe(huge + 1n);
+    const update = connection.prepare('UPDATE t SET v = v || ?').run('!');
+    expect(update.changes).toBe(3);
+    expect(typeof update.changes).toBe('number');
+  });
+
+  test('SQL-4 读取默认 number 且超出安全整数抛错，bigints 返回 bigint，arrays 返回数组', () => {
+    const connection = table(open());
+    insert(connection, 'small');
+    connection.prepare('INSERT INTO t(id, v) VALUES (?, ?)').run(2n ** 60n, 'big');
+    expect(() => connection.prepare('SELECT id FROM t').all()).toThrow();
+    expect(connection.prepare('SELECT id FROM t WHERE v = ?').get('small')).toEqual({
+      id: 1,
+    });
+    const big = connection.prepare('SELECT id FROM t ORDER BY id', { bigints: true }).all();
+    expect(big).toEqual([{ id: 1n }, { id: 2n ** 60n }]);
+    const rows = connection
+      .prepare('SELECT v, id FROM t WHERE v = :v', { arrays: true, bigints: true })
+      .all({ v: 'big' });
+    expect(rows).toEqual([['big', 2n ** 60n]]);
+    // 同一条 SQL 不同选项互不影响。
+    expect(connection.prepare('SELECT v FROM t ORDER BY id').all()).toEqual([
+      { v: 'small' },
+      { v: 'big' },
+    ]);
+  });
+
+  test('SQL-5 最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部 OBS-1', () => {
+    const facts: Fact[] = [];
+    const a = table(open({ onFact: (f) => facts.push(f) }));
+    const b = open();
+    a.atomic(() => {
+      // 还没写任何东西，写锁已被取得：另一个连接立即得到 BUSY。
+      expect(() => b.atomic(() => 0)).toThrow(expect.objectContaining({ code: 'BUSY' }));
+      insert(a, 'outer');
+      expect(() =>
+        a.atomic(() => {
+          insert(a, 'inner');
+          throw new Error('inner');
+        })
+      ).toThrow('inner');
+      a.atomic(() => a.atomic(() => insert(a, 'nested')));
+      expect(a.inTransaction).toBe(true);
+    });
+    expect(values(a)).toEqual(['outer', 'nested']);
+    expect(() =>
+      a.atomic(() => {
+        a.atomic(() => insert(a, 'released'));
+        throw new Error('outer');
+      })
+    ).toThrow('outer');
+    expect(values(a)).toEqual(['outer', 'nested']);
+    expect(a.inTransaction).toBe(false);
+    // 只有最外层上报，两次 atomic 各一条。
+    expect(facts.map((f) => [f.op, f.outcome, f.dispatched])).toEqual([
+      ['sqlite.atomic', 'OK', true],
+      ['sqlite.atomic', 'FAILED', true],
+    ]);
+  });
+
+  test('SQL-6 回调返回 Promise 时回滚并抛 TypeError，内外层都如此', () => {
+    const connection = table(open());
+    expect(() =>
+      connection.atomic(async () => {
+        insert(connection, 'async');
+      })
+    ).toThrow(TypeError);
+    connection.atomic(() => {
+      insert(connection, 'kept');
+      expect(() =>
+        connection.atomic(() => {
+          insert(connection, 'inner-async');
+          return Promise.resolve();
+        })
+      ).toThrow(TypeError);
+    });
+    expect(values(connection)).toEqual(['kept']);
+  });
+
+  test('SQL-7 回调抛错时回滚并原样抛出，SQLite 自行结束事务时也不替换错误', () => {
+    const connection = table(open());
+    const failure = new Error('work failed');
+    let caught: unknown;
+    try {
+      connection.atomic(() => {
+        insert(connection, 'x');
+        throw failure;
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBe(failure);
+    // 约束冲突发生在事务中途：前面的写入也被撤销。
+    let conflict: unknown;
+    try {
+      connection.atomic(() => {
+        insert(connection, 'y');
+        insert(connection, 'y');
+      });
+    } catch (e) {
+      conflict = e;
+    }
+    expect(sqliteErrorCode(conflict)).toBe(2067);
+    connection.exec(
+      "CREATE TRIGGER boom BEFORE INSERT ON t WHEN NEW.v = 'boom' BEGIN SELECT RAISE(ROLLBACK, 'boom'); END"
+    );
+    let raised: unknown;
+    try {
+      connection.atomic(() => connection.atomic(() => insert(connection, 'boom')));
+    } catch (e) {
+      raised = e;
+    }
+    expect(sqliteErrorCode(raised)).toBe(1811);
+    expect(values(connection)).toEqual([]);
+    expect(connection.inTransaction).toBe(false);
+  });
+
+  test('SQL-8 两个进程争用写锁，等待超时得到 BUSY 且没有写入 OBS-1', async () => {
+    const path = join(dir, 'db.sqlite');
+    table(open({ path })).exec(
+      'CREATE TABLE orders(id INTEGER PRIMARY KEY, op TEXT, payload TEXT)'
+    );
+    const holder = child('hold-lock', path);
+    expect(await holder.next()).toBe('locked');
+
+    const facts: Fact[] = [];
+    const waiter = open({ path, busyTimeoutMs: 50, onFact: (f) => facts.push(f) });
+    let called = false;
+    let error: unknown;
+    try {
+      waiter.atomic(() => {
+        called = true;
+      });
+    } catch (e) {
+      error = e;
+    }
+    expect(isFault(error, 'BUSY')).toBe(true);
+    expect((error as { effect: string }).effect).toBe('none');
+    expect(called).toBe(false);
+    expect(waiter.inTransaction).toBe(false);
+    expect(facts).toMatchObject([{ op: 'sqlite.atomic', outcome: 'BUSY', dispatched: false }]);
+
+    holder.send('release');
+    expect(await holder.exit()).toBe(0);
+    waiter.atomic(() => insert(waiter, 'after'));
+    expect(values(waiter)).toEqual(['after']);
+  });
+
+  test('SQL-9 回调自行结束事务得到 OUTCOME_UNKNOWN，提交失败而事务仍开时回滚并抛原错误', () => {
+    const connection = table(open());
+    let error: unknown;
+    try {
+      connection.atomic(() => {
+        insert(connection, 'self');
+        connection.exec('COMMIT');
+      });
+    } catch (e) {
+      error = e;
+    }
+    expect(isFault(error, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect((error as { effect: string }).effect).toBe('possible');
+    expect(values(connection)).toEqual(['self']);
+
+    // 延迟外键约束让 COMMIT 失败但事务仍然打开。
+    connection.exec(`CREATE TABLE p(id INTEGER PRIMARY KEY);
+      CREATE TABLE c(p REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)`);
+    let commit: unknown;
+    try {
+      connection.atomic(() => {
+        insert(connection, 'lost');
+        connection.exec('INSERT INTO c VALUES (9)');
+      });
+    } catch (e) {
+      commit = e;
+    }
+    expect(sqliteErrorCode(commit)).toBe(787);
+    expect(connection.inTransaction).toBe(false);
+    expect(values(connection)).toEqual(['self']);
+  });
+
+  test('SQL-9 delete 日志模式下读者占着共享锁，COMMIT 忙时回滚并按 SQL-8 得到 BUSY', () => {
+    const facts: Fact[] = [];
+    const writer = table(open({ journalMode: 'delete', onFact: (f) => facts.push(f) }));
+    const reader = open({ mode: 'read' });
+    reader.exec('BEGIN');
+    values(reader);
+    let error: unknown;
+    try {
+      writer.atomic(() => insert(writer, 'blocked'));
+    } catch (e) {
+      error = e;
+    }
+    expect(isFault(error, 'BUSY')).toBe(true);
+    expect(writer.inTransaction).toBe(false);
+    expect(facts).toMatchObject([{ outcome: 'BUSY', dispatched: true }]);
+    reader.exec('COMMIT');
+    expect(values(reader)).toEqual([]);
+  });
+
+  test('SQL-10 close 可重复调用，之后任何调用得到 CLOSED，未结束的事务被回滚且 close 拒绝', async () => {
+    const path = join(dir, 'db.sqlite');
+    const connection = table(open({ path }));
+    const statement = connection.prepare('SELECT 1 AS x');
+    await connection.close();
+    await connection.close();
+    const closed = (e: unknown) => isFault(e, 'CLOSED');
+    expect(() => statement.get()).toThrow(expect.toSatisfy(closed));
+    expect(() => connection.prepare('SELECT 1')).toThrow(expect.toSatisfy(closed));
+    expect(() => connection.exec('SELECT 1')).toThrow(expect.toSatisfy(closed));
+    expect(() => connection.atomic(() => 1)).toThrow(expect.toSatisfy(closed));
+    expect(() => connection.dataVersion()).toThrow(expect.toSatisfy(closed));
+    expect(() => connection.inTransaction).toThrow(expect.toSatisfy(closed));
+    await expect(connection.backup(join(dir, 'b.sqlite'))).rejects.toSatisfy(closed);
+
+    const pending = open({ path });
+    pending.exec('BEGIN IMMEDIATE');
+    insert(pending, 'uncommitted');
+    await expect(pending.close()).rejects.toThrow(/transaction/);
+    expect(() => pending.exec('SELECT 1')).toThrow(expect.toSatisfy(closed));
+    // 在回调里关闭：回滚生效，atomic 得到 CLOSED。
+    const inner = open({ path });
+    expect(() =>
+      inner.atomic(() => {
+        insert(inner, 'inside');
+        void inner.close().catch(() => {});
+        insert(inner, 'after-close');
+      })
+    ).toThrow(expect.toSatisfy(closed));
+    expect(values(open({ path }))).toEqual([]);
+  });
+
+  test('SQL-11 dataVersion 只在其他连接提交后变化', () => {
+    const a = table(open());
+    const b = open({ mode: 'read' });
+    const [va, vb] = [a.dataVersion(), b.dataVersion()];
+    insert(a, 'x');
+    expect(a.dataVersion()).toBe(va);
+    expect(b.dataVersion()).not.toBe(vb);
+  });
+
+  test('SQL-12 backup 产生可独立打开且完整性检查通过的副本，只读连接可作来源', async () => {
+    const writer = table(open());
+    insert(writer, 'kept');
+    const reader = open({ mode: 'read' });
+    const target = join(dir, 'copy.sqlite');
+    await reader.backup(target);
+    await writer.close();
+    await reader.close();
+    const copy = open({ path: target, mode: 'read' });
+    expect(pragma(copy, 'integrity_check')).toBe('ok');
+    expect(values(copy)).toEqual(['kept']);
+  });
+});

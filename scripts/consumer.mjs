@@ -41,12 +41,17 @@ export { n, ok };
 import { createScope, type Scope } from '@alembic/foundation-node/scope';
 import { createGate } from '@alembic/foundation-node/gate';
 import { createWorker, serveWorker } from '@alembic/foundation-node/worker';
+import { openSqlite } from '@alembic/foundation-node/sqlite';
+import { createReceipts } from '@alembic/foundation-node/receipts';
 const scope: Scope = createScope();
+const db = openSqlite({ path: ':memory:', mode: 'write', busyTimeoutMs: 0 });
+const once = createReceipts(db).commitOnce({ scope: 's', id: 'i', fingerprint: 'f' }, () => 1);
+await db.close();
 const gate = createGate({ concurrency: 1, maxPending: 0 });
 const ctx = createContext<{ id: string }>();
 const v: number = await gate.run(() => ctx.run({ id: 'a' }, () => 1));
 await scope.close();
-export { v, createWorker, serveWorker };
+export { v, once, createWorker, serveWorker };
 `,
 };
 

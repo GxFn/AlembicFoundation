@@ -9,7 +9,7 @@
 | 阶段 | 内容 | 契约定义 | 依赖 | 状态 |
 |---|---|---|---|---|
 | M1 | 九个基础模块 | `architecture.md` 第 5 节 | 无 | 已完成 |
-| M2 | `foundation-node/sqlite`、`/receipts` | `design/storage.md` | M1 | 待开始 |
+| M2 | `foundation-node/sqlite`、`/receipts` | `architecture.md` 5.10、5.11 | M1 | 已实现，待评审 |
 | M3 | `foundation-node/journal` | `design/journal.md` | M2 | 待开始 |
 | M4 | `foundation-node/process`、`/git`、`/input` | `design/runtime.md` | M1 | 待开始 |
 | M5 | `foundation-node/search` | `design/search.md` | M2 | 待开始 |
@@ -43,7 +43,7 @@ Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第
 
 ### M2 sqlite 与 receipts
 
-- **输入**：`design/storage.md`、`research/sqlite.md`、`research/sqlite-probes/`。
+- **输入**：`design/storage.md`、`research/sqlite.md`（探测脚本已转成 `tests/sqlite.test.ts`、`tests/receipts.test.ts` 并删除）。
 - **产出**：两个子路径；Drizzle 会话适配的对照测试（适配代码不超过 80 行，只用开发依赖）；探测脚本转成测试后删除。
 - **验收**：`SQL-*` 与 `ONCE-*` 全部有测试；真实子进程在提交前后被 SIGKILL 时，`ONCE-7` 成立；两个进程争用写锁时 `SQL-8` 成立。
 - **停止**：Drizzle 适配在 80 行内做不到，或需要改 Drizzle 源码。这会影响决定 S4，需要用户决定。
@@ -96,7 +96,7 @@ Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第
 | [C1](tasks/C1-search-cache.md) | 检索缓存 | M1 | Core `SearchEngine` 自带缓存 |
 | [C2](tasks/C2-embedding.md) | 嵌入并发、失败上报 | M1 | 各处并发循环、`batchSync`、provider 内部排队 |
 | [C3](tasks/C3-logging.md) | Agent 日志 | M1 | Agent 对 Core 日志的依赖 |
-| C4 | 存储连接与事务 | M2 | `research/sqlite.md` 所列 better-sqlite3 连接与各套事务写法 |
+| C4 | 存储连接与事务 | M2 | `research/sqlite.md` 所列 better-sqlite3 连接与各套事务写法。Core 的 Drizzle 会话适配以 `tests/drizzle-session.ts` 为起点，它用到 Drizzle 类型中标为内部的 `mapResultRow`，升级 Drizzle 前先跑对照测试 |
 | C5 | 任务记录 | M3 | `research/journal.md` 的可删除清单，包括两个宿主“启动即把他人任务标为失败”的逻辑 |
 | C6 | 进程、Git、输入 | M4 | `research/input-git-process.md` 第 6 节。其中第 4 项以 `design/runtime.md` 的 R5 为准：录制与重放留在 Core |
 | C7 | 全文与向量 | M5、C4 | `research/search.md` 第 6 节。约 4,350 行自研向量代码、代际文件与激活文件 |
@@ -142,3 +142,9 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | worker | 回复无法复制时怎么办 | 与返回 Promise 合并为 `WORKER-9`，删除专门的 Promise 检查，由复制失败自然触发 |
 | 2026-12-15 | map | 回调 `throw undefined` 时首个原因变成 AbortError | 不处理。没有实际调用方会这样做 |
 | 2026-12-15 | worker | 错误对象的 getter 会抛错 | 不处理，线程终止即可。代码字段为对象的情形真实存在，按 `WORKER-4` 省略 |
+| 2026-12-15 | sqlite | `sqlite.atomic` 事实的字段含义 | 只由最外层上报；`dispatched` 为已取得写锁，`waitMs` 为取锁耗时，`runMs` 为回调加提交。写入架构文档 5.5 |
+| 2026-12-15 | sqlite | `SQL-9`“按原错误处理”遇到忙错误怎么办 | delete 日志模式下读者占着共享锁时 `COMMIT` 会忙而事务仍开，回滚后按 `SQL-8` 报 `BUSY`；其余错误原样抛出 |
+| 2026-12-15 | sqlite | `create` 用在只读模式、关闭后读 `inTransaction` | `create` 在只读模式下不起作用；`inTransaction` 关闭后与其他成员一样得到 `CLOSED` |
+| 2026-12-15 | receipts | 返回值的 JSON 规则 | `undefined` 存 NULL，重放得到 `undefined`；`applied` 与 `replayed` 都返回 JSON 还原后的值（裁定修改：原实现首次返回原值，`Date` 在重放时才变成字符串）；`work` 返回 Promise 时按 `SQL-6` 同理拒绝 |
+| 2026-12-15 | receipts | `prune` 的 `limit` 非正整数 | 抛 `RangeError`。SQLite 把负数 LIMIT 当作不限，会违反 `ONCE-8` |
+| 2026-12-15 | sqlite | Drizzle 对照测试的类型检查 | drizzle-orm 0.45.2 自带声明在 TS 5.9 下有 70 处错误，只对两份对照文件用 `tsconfig.drizzle.json` 跳过库声明检查。适配用到运行时导出、类型标为 internal 的 `mapResultRow`；Drizzle 的 `behavior` 选项被忽略，事务一律经 `atomic()` |

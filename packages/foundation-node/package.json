@@ -2,7 +2,7 @@
   "name": "@alembic/foundation-node",
   "version": "0.1.0",
   "private": true,
-  "description": "基于 Node 内置模块的资源寿命、并发额度与专属线程。",
+  "description": "基于 Node 内置模块的资源寿命、并发额度、专属线程与 SQLite 存储。",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -31,6 +31,14 @@
     "./worker": {
       "types": "./dist/worker.d.ts",
       "import": "./dist/worker.js"
+    },
+    "./sqlite": {
+      "types": "./dist/sqlite.d.ts",
+      "import": "./dist/sqlite.js"
+    },
+    "./receipts": {
+      "types": "./dist/receipts.d.ts",
+      "import": "./dist/receipts.js"
     }
   },
   "dependencies": {
