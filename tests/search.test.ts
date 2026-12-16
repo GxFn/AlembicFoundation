@@ -1151,13 +1151,62 @@ describe('search', () => {
     ]);
   });
 
-  test('VEC-2 score 为余弦相似度，前 limit 条与双精度暴力计算一致', () => {
+  test('VEC-2 score 与双精度暴力计算之差不超过 (d+2)·2^-51，暴力计算中分数差超过该界两倍的两条先后与之相同', () => {
     const connection = open();
-    const dimension = 32;
-    const identity = { ...vectorIdentity, dimension };
-    const index = openVectorIndexes(connection, { name: 'kb' }).use(identity);
+    // 双精度暴力计算：点积与两个平方和都按分量次序累加，点积除以两个范数之积。
+    const cosine = (a: Float32Array, b: Float32Array) => {
+      let dot = 0;
+      let na = 0;
+      let nb = 0;
+      for (let j = 0; j < a.length; j++) {
+        dot += a[j]! * b[j]!;
+        na += a[j]! * a[j]!;
+        nb += b[j]! * b[j]!;
+      }
+      return dot / (Math.sqrt(na) * Math.sqrt(nb));
+    };
+    // 返回一次搜索违反契约之处：条数不对；分数与暴力计算之差超过 ε；
+    // 排在后面或落在结果之外的一条，暴力计算的分数高出 2ε 以上。
+    const violations = (
+      stored: ReadonlyMap<string, Float32Array>,
+      query: { vector: Float32Array; limit: number; among?: ReadonlySet<string> },
+      result: SearchResult
+    ) => {
+      if (result.status !== 'ok') {
+        return ['not-ready'];
+      }
+      const epsilon = (query.vector.length + 2) * 2 ** -51;
+      const brute = new Map(
+        [...stored]
+          .filter(([id]) => !query.among || query.among.has(id))
+          .map(([id, vector]) => [id, cosine(vector, query.vector)])
+      );
+      const found: string[] = [];
+      if (result.hits.length !== Math.min(query.limit, brute.size)) {
+        found.push(`${result.hits.length} hits`);
+      }
+      const rank = new Map(result.hits.map((hit, i) => [hit.id, i]));
+      result.hits.forEach((hit, i) => {
+        const want = brute.get(hit.id)!;
+        if (!(Math.abs(hit.score - want) <= epsilon)) {
+          found.push(`${hit.id}: ${hit.score} vs ${want}`);
+        }
+        for (const [other, score] of brute) {
+          if ((rank.get(other) ?? Number.POSITIVE_INFINITY) > i && score - want > 2 * epsilon) {
+            found.push(`${other} after ${hit.id}`);
+          }
+        }
+      });
+      return found;
+    };
     const random = seeded(42);
+
     // 近似重复：每 50 条共用一个中心，只差 1e-4 量级的扰动，余弦彼此只差约 1e-8。
+    const dimension = 32;
+    const index = openVectorIndexes(connection, { name: 'kb' }).use({
+      ...vectorIdentity,
+      dimension,
+    });
     const centers = Array.from({ length: 8 }, () =>
       Float32Array.from({ length: dimension }, () => random() - 0.5)
     );
@@ -1173,41 +1222,55 @@ describe('search', () => {
       }
     });
     index.markReady();
-
-    const cosine = (a: Float32Array, b: Float32Array) => {
-      let dot = 0;
-      let na = 0;
-      let nb = 0;
-      for (let j = 0; j < a.length; j++) {
-        dot += a[j]! * b[j]!;
-        na += a[j]! * a[j]!;
-        nb += b[j]! * b[j]!;
-      }
-      return dot / (Math.sqrt(na) * Math.sqrt(nb));
-    };
-    const brute = (query: Float32Array, limit: number, among?: ReadonlySet<string>) =>
-      [...stored]
-        .filter(([id]) => !among || among.has(id))
-        .map(([id, vector]) => ({ id, score: cosine(vector, query) }))
-        .sort((x, y) => y.score - x.score || (x.id < y.id ? -1 : 1))
-        .slice(0, limit);
-
     const subset = new Set([...stored.keys()].filter((_, i) => i % 3 === 0));
     for (let q = 0; q < 40; q++) {
       const center = centers[q % centers.length]!;
-      const query = Float32Array.from(center, (v) => v + (random() - 0.5) * 1e-3);
-      for (const among of [undefined, subset]) {
-        const result = index.search({ vector: query, limit: 10, ...(among ? { among } : {}) });
-        if (result.status !== 'ok') {
-          throw new Error('not ready');
-        }
-        const want = brute(query, 10, among);
-        expect(result.hits.map((hit) => hit.id)).toEqual(want.map((w) => w.id));
-        result.hits.forEach((hit, i) => {
-          expect(Math.abs(hit.score - want[i]!.score)).toBeLessThan(1e-12);
-        });
+      const vector = Float32Array.from(center, (v) => v + (random() - 0.5) * 1e-3);
+      for (const query of [
+        { vector, limit: 10 },
+        { vector, limit: 10, among: subset },
+      ]) {
+        expect(violations(stored, query, index.search(query)), String(q)).toEqual([]);
       }
     }
+
+    // 高维：误差随维度增长，常数向量的舍入误差同向累积，最接近误差界；
+    // 常数向量之间、同向的倍数之间余弦在数学上相等，先后不作保证，只查误差界。
+    const wide = 4096;
+    const high = openVectorIndexes(connection, { name: 'high' }).use({
+      ...vectorIdentity,
+      dimension: wide,
+    });
+    const base = Float32Array.from({ length: wide }, () => random() - 0.5);
+    const kinds = [
+      () => new Float32Array(wide).fill(0.05 + random()),
+      () => {
+        const level = 0.05 + random();
+        return Float32Array.from({ length: wide }, () => level * (1 + random() * 1e-3));
+      },
+      () => Float32Array.from({ length: wide }, () => random() - 0.5),
+      () =>
+        Float32Array.from(base, (v) => v * [1, 2, 0.5, 1024, 3, 0.1, 7][Math.floor(random() * 7)]!),
+    ];
+    const rows = new Map<string, Float32Array>();
+    connection.atomic(() => {
+      for (let i = 0; i < 48; i++) {
+        const vector = kinds[i % kinds.length]!();
+        rows.set(`h${i}`, vector);
+        high.put({ id: `h${i}`, revision: 'r1', vector });
+      }
+    });
+    high.markReady();
+    for (const make of kinds) {
+      const vector = make();
+      for (const query of [
+        { vector, limit: 48 },
+        { vector, limit: 5 },
+      ]) {
+        expect(violations(rows, query, high.search(query))).toEqual([]);
+      }
+    }
+
     // 余弦只看方向：同向为 1，反向为 -1，正交为 0，与长度无关。
     const basis = openVectorIndexes(connection, { name: 'basis' }).use(vectorIdentity);
     basis.put({ id: 'same', revision: 'r1', vector: Float32Array.from([3, 4, 0, 0]) });
