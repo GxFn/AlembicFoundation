@@ -183,3 +183,4 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | sqlite | delete 日志模式下备份进行中时，其他连接的提交怎样 | 写进已知限制：提交会等待，超过 `busyTimeoutMs` 得到 `BUSY`。实测：另一进程等到备份结束后提交成功，锁等待时间短于备份时得到 `BUSY`；同一线程上的提交（本连接或另一连接）在备份兑现前必然等满 `busyTimeoutMs`，库再小也一样 |
 | 2026-12-15 | receipts | `JsonValue` 不接受没有索引签名的 `interface`，泛型转发 `commitOnce` 的调用方类型检查失败 | 5.11 写明：没有索引签名的 `interface` 不能直接作为 `T`，请用 `type` 别名；泛型转发时带上同样的约束 |
 | 2026-12-15 | sqlite | node:sqlite 把 `file:` 开头的字符串当作 URI：`file:x.db?mode=memory` 打开内存库、不建文件，`file:plain.db` 建出 `plain.db`；备份目标同样受影响 | `path` 永远按文件路径解释，`file:` 开头的也按普通文件名处理，`':memory:'` 保持原义（`SQL-1`）；备份的目标路径同样如此 |
+| 2026-12-15 | sqlite、receipts | 测试缺口：回调返回不是 Promise 的 thenable（挑错变异 S40）、`prune` 不经过 `atomic()`（R09）、凭据主键含指纹（R13）都发现不了 | 补测试：`SQL-6`、`ONCE-4` 的 thenable 同样抛 `TypeError`；`ONCE-8` 补写删除在 `atomic()` 中执行，等写锁超过 `busyTimeoutMs` 得到 `BUSY`；在 `work` 中以同一标识、另一指纹重入时外层同样违反唯一约束、全部回滚，再次提交得到 `applied`（编号沿用 `ONCE-5`，这条规则写在 5.11 列表后的段落中） |

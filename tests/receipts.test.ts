@@ -286,21 +286,29 @@ describe('receipts', () => {
     }
   });
 
-  test('ONCE-5 在 work 中用同一标识再次调用 commitOnce，外层写凭据违反唯一约束，全部回滚', () => {
+  test('ONCE-5 在 work 中用同一标识再次调用 commitOnce，外层写凭据违反唯一约束，全部回滚，再次提交得到 applied', () => {
     const connection = open();
     const receipts = createReceipts(connection);
-    let error: unknown;
-    try {
-      receipts.commitOnce(key(), () => {
-        receipts.commitOnce(key(), () => order(connection, 'inner'));
-        return order(connection, 'outer');
-      });
-    } catch (e) {
-      error = e;
+    // 内层用同一指纹或另一个指纹：主键只含 scope 与 id，两种都让外层写凭据时冲突。
+    for (const fingerprint of ['f', 'other']) {
+      let error: unknown;
+      try {
+        receipts.commitOnce(key(), () => {
+          receipts.commitOnce(key('k', fingerprint), () => order(connection, 'inner'));
+          return order(connection, 'outer');
+        });
+      } catch (e) {
+        error = e;
+      }
+      expect(sqliteErrorCode(error)).toBe(1555);
+      expect(orders(connection)).toEqual([]);
+      expect(receiptCount(connection)).toBe(0);
     }
-    expect(sqliteErrorCode(error)).toBe(1555);
-    expect(orders(connection)).toEqual([]);
-    expect(receiptCount(connection)).toBe(0);
+    expect(receipts.commitOnce(key(), () => order(connection, 'retry'))).toEqual({
+      status: 'applied',
+      result: { payload: 'retry', n: 1 },
+    });
+    expect(receipts.commitOnce(key('k', 'other'), () => 0)).toEqual({ status: 'conflict' });
   });
 
   test('SQL-8 createReceipts 建表要取一次写锁，等待超时得到 BUSY', () => {
@@ -311,6 +319,37 @@ describe('receipts', () => {
     expect(() => createReceipts(waiter)).toThrow(expect.objectContaining({ code: 'BUSY' }));
     holder.exec('ROLLBACK');
     expect(() => createReceipts(waiter)).not.toThrow();
+  });
+
+  test('ONCE-8 另一连接持有写锁时，prune 等满 busyTimeoutMs 后得到 BUSY', () => {
+    const holder = open();
+    const waiter = openSqlite({ path, mode: 'write', busyTimeoutMs: 100 });
+    opened.push(waiter);
+    const receipts = createReceipts(waiter);
+    holder.exec('BEGIN IMMEDIATE');
+    const started = performance.now();
+    expect(() => receipts.prune({ scope: 's', committedBefore: Date.now(), limit: 10 })).toThrow(
+      expect.objectContaining({ code: 'BUSY' })
+    );
+    expect(performance.now() - started).toBeGreaterThanOrEqual(100);
+    holder.exec('ROLLBACK');
+    expect(receipts.prune({ scope: 's', committedBefore: Date.now(), limit: 10 })).toBe(0);
+  });
+
+  test('ONCE-4 work 返回不是 Promise 的 thenable 时同样抛 TypeError，一起撤销', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    // biome-ignore lint/suspicious/noThenProperty: ONCE-4 要求拒绝的正是这种 thenable
+    const thenable = { then() {} };
+    expect(() =>
+      // @ts-expect-error ONCE-2：含函数的对象不是 JSON 值
+      receipts.commitOnce(key(), () => {
+        order(connection, 'thenable');
+        return thenable;
+      })
+    ).toThrow(TypeError);
+    expect(orders(connection)).toEqual([]);
+    expect(receiptCount(connection)).toBe(0);
   });
 
   test('ONCE-9 标识或指纹含孤立代理项时抛 TypeError，不执行 work，不会与别的标识混同', () => {
