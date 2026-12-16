@@ -601,6 +601,8 @@ describe('sqlite', () => {
     expect(() => write.run('late')).toThrow(expect.toSatisfy(closed));
     expect(() => wide.run('late')).toThrow(expect.toSatisfy(closed));
     expect(() => connection.prepare('SELECT 1')).toThrow(expect.toSatisfy(closed));
+    // 关闭前准备过的 SQL 在语句缓存里：prepare() 本身也得到 CLOSED。
+    expect(() => connection.prepare('SELECT 1 AS x')).toThrow(expect.toSatisfy(closed));
     expect(() => connection.exec('SELECT 1')).toThrow(expect.toSatisfy(closed));
     expect(() => connection.atomic(() => 1)).toThrow(expect.toSatisfy(closed));
     expect(() => connection.dataVersion()).toThrow(expect.toSatisfy(closed));
