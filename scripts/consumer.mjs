@@ -43,6 +43,9 @@ import { createGate } from '@alembic/foundation-node/gate';
 import { createWorker, serveWorker } from '@alembic/foundation-node/worker';
 import { openSqlite } from '@alembic/foundation-node/sqlite';
 import { createReceipts } from '@alembic/foundation-node/receipts';
+import { type ProcessEnd, runProcess } from '@alembic/foundation-node/process';
+import { gitFailure, openRepository } from '@alembic/foundation-node/git';
+import { openInputRoot, type ReadOutcome } from '@alembic/foundation-node/input';
 const scope: Scope = createScope();
 const db = openSqlite({ path: ':memory:', mode: 'write', busyTimeoutMs: 0 });
 const once = createReceipts(db).commitOnce({ scope: 's', id: 'i', fingerprint: 'f' }, () => 1);
@@ -51,7 +54,11 @@ const gate = createGate({ concurrency: 1, maxPending: 0 });
 const ctx = createContext<{ id: string }>();
 const v: number = await gate.run(() => ctx.run({ id: 'a' }, () => 1));
 await scope.close();
-export { v, once, createWorker, serveWorker };
+const run = await runProcess({ file: process.execPath, args: ['-e', ''], cwd: '.', env: {}, maxOutputBytes: 1, signal: AbortSignal.timeout(5000) });
+const end: ProcessEnd = run.end;
+const repo = await openRepository('.', { git: 'git', env: {}, maxOutputBytes: 1, signal: AbortSignal.timeout(5000) }).catch(gitFailure);
+const read: ReadOutcome = await (await openInputRoot('.')).readFile('package.json', { maxBytes: 1 << 20 });
+export { v, once, end, repo, read, createWorker, serveWorker };
 `,
 };
 

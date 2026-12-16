@@ -11,7 +11,7 @@
 | M1 | 九个基础模块 | `architecture.md` 第 5 节 | 无 | 已完成 |
 | M2 | `foundation-node/sqlite`、`/receipts` | `architecture.md` 5.10、5.11 | M1 | 已实现，待评审 |
 | M3 | `foundation-node/journal` | `design/journal.md` | M2 | 待开始 |
-| M4 | `foundation-node/process`、`/git`、`/input` | `design/runtime.md` | M1 | 待开始 |
+| M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已实现，待评审 |
 | M5 | `foundation-node/search` | `design/search.md` | M2 | 待开始 |
 | M6a | `foundation/language`、`@alembic/lang-typescript` | `design/language.md` | M4 | 待开始 |
 | M6b | `@alembic/lang-apple` | `design/language.md` | M6a，且用户指定真实 Xcode 工程 | 待开始 |
@@ -57,7 +57,7 @@ Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第
 
 ### M4 process、git、input
 
-- **输入**：`design/runtime.md`、`research/input-git-process.md`、`research/m5-probes/`。
+- **输入**：`design/runtime.md`、`research/input-git-process.md`。原 `research/m5-probes/` 已转成测试并删除。
 - **产出**：三个子路径，按 process、git、input 的次序逐个完成。
 - **验收**：`PROC-*`、`GIT-*`、`INPUT-*` 全部有测试；`GIT-1` 对每个方法都做了 `.git` 前后比对；取消后进程表中没有残留。
 - **停止**：某个 Git 查询只能用会写入 `.git` 的命令实现；Linux 上进程组清理达不到 `PROC-3`。
@@ -148,3 +148,15 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | receipts | 返回值的 JSON 规则 | `undefined` 存 NULL，重放得到 `undefined`；`applied` 与 `replayed` 都返回 JSON 还原后的值（裁定修改：原实现首次返回原值，`Date` 在重放时才变成字符串）；`work` 返回 Promise 时按 `SQL-6` 同理拒绝 |
 | 2026-12-15 | receipts | `prune` 的 `limit` 非正整数 | 抛 `RangeError`。SQLite 把负数 LIMIT 当作不限，会违反 `ONCE-8` |
 | 2026-12-15 | sqlite | Drizzle 对照测试的类型检查 | drizzle-orm 0.45.2 自带声明在 TS 5.9 下有 70 处错误，只对两份对照文件用 `tsconfig.drizzle.json` 跳过库声明检查。适配用到运行时导出、类型标为 internal 的 `mapResultRow`；Drizzle 的 `behavior` 选项被忽略，事务一律经 `atomic()` |
+| 2026-12-15 | process | `process.run` 的事实记什么 | 返回结果一律 `OK`（不论 `end`），取消 `CANCELLED`，无法创建 `FAILED`；`dispatched` 表示进程已创建，`waitMs` 为 0。已写入架构 5.5 |
+| 2026-12-15 | process | 如何确认“组内没有存活的进程” | 终止后每 10 ms 查询 `kill(-pid, 0)`，`ESRCH` 视为结束。实测 macOS 上组内只剩僵尸时返回 `EPERM`，同样视为结束 |
+| 2026-12-15 | process | 正常退出后不占输出流的后台组员 | 不清理。`PROC-3` 只约束取消与超限，`PROC-9` 只约束占用输出流的组员 |
+| 2026-12-15 | git | 设计列出的 `-c` 覆盖挡不住过滤器 | 实测 `status`、`diff-index -p` 会运行 `filter.<名>.clean`/`process`，违反 `GIT-3`。先列出 filter 驱动再逐个清空。代价：LFS 过滤器不运行，见 `design/runtime.md` 第 3 节 |
+| 2026-12-15 | git | 调用方给出的路径与修订 | 全部命令加 `--literal-pathspecs`，修订前加 `--end-of-options` |
+| 2026-12-15 | git | `.git` 目录内或裸仓库算不算“不在工作树内” | 算，`openRepository` 得到 `null` |
+| 2026-12-15 | git | `readBlob` 的路径是目录或子模块 | 返回 `null` |
+| 2026-12-15 | git | `gitFailure().command` 的内容 | 只含子命令名，不含参数 |
+| 2026-12-15 | git、input | 架构第 7 节列出的允许导入多于实际所需 | 只登记实际使用的：git 不用 `node:path`，input 不用 `node:fs`、`node:path`（常量取自 `node:fs/promises`） |
+| 2026-12-15 | input | `listDirectory`、`stat` 遇到根外或名字不符的路径 | 返回 `null`，不读取根外内容 |
+| 2026-12-15 | input | `mode` 含不含类型位 | 只含权限位（`& 0o7777`），类型由 `kind` 表达 |
+| 2026-12-15 | input | 读取途中被替换是否需要读后再查路径 | 不需要。替换或删除会改变旧 inode 的 ctime，比对 fstat 的 ctime 已能发现 |

@@ -52,6 +52,9 @@
   /worker     专属线程串行执行
   /sqlite     连接、事务、备份
   /receipts   同一操作只执行一次
+  /process    受控子进程
+  /git        Git 只读查询
+  /input      一次安全读取
 ```
 
 两个包都没有根入口。包内部只允许以下运行时导入：
@@ -60,6 +63,9 @@
 - `scope、gate、worker → fault`
 - `gate → node:async_hooks`，`context → node:async_hooks`，`worker → node:worker_threads`
 - `sqlite → node:sqlite、node:url、fault`；`receipts` 没有运行时导入，只引用 `sqlite` 的类型
+- `process → node:child_process`
+- `git → process、node:fs/promises`
+- `input → node:fs/promises、node:crypto`
 
 其余模块互不导入。`import type` 不受限制。
 
@@ -190,7 +196,7 @@ function createCache<T>(options: {
 ```ts
 type Outcome = 'OK' | 'FAILED' | 'CANCELLED' | FaultCode;
 interface Fact {
-  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic';
+  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic' | 'process.run';
   outcome: Outcome;
   dispatched: boolean;                    // 调用方提供的工作是否已经开始
   waitMs: number;
@@ -209,6 +215,8 @@ type FactSink = (fact: Readonly<Fact>) => void;
 `cache.get` 的 `dispatched` 表示读取已被接纳，`waitMs` 是总耗时，`runMs` 为 0。加载耗时由 `cache.load` 上报。
 
 `sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。
+
+`process.run` 的 `dispatched` 表示进程已经创建，`waitMs` 为 0。返回结果时记 `OK`（无论 `end` 是什么），取消时记 `CANCELLED`，无法创建进程时记 `FAILED`。
 
 `createObservationChannel` 沿用原型 v0.3 的设计，作为宿主侧的有界接收端：单次运行一个实例，限定允许的操作名，重建白名单对象，容量满时丢弃并计数。它的结果类型改用上面的 `Outcome`。
 
@@ -396,6 +404,117 @@ function createReceipts(connection: SqliteConnection): {
 
 `OUTCOME_UNKNOWN` 的标准处置由此固定为：用同一个标识重新提交。没有使用 `commitOnce` 的写入，仍需自行核对。
 
+### 5.12 process
+
+```ts
+type ProcessEnd =
+  | { kind: 'exit'; code: number }
+  | { kind: 'signal'; signal: string }                      // 不是本模块发出的信号
+  | { kind: 'output-limit'; stream: 'stdout' | 'stderr' };  // 超限后由本模块终止
+interface ProcessResult { end: ProcessEnd; stdout: Uint8Array; stderr: Uint8Array }
+function runProcess(options: {
+  file: string;                             // 不经过 shell
+  args: readonly string[];
+  cwd: string;
+  env: Readonly<Record<string, string>>;    // 完整环境，不继承 process.env
+  input?: Uint8Array;
+  maxOutputBytes: number;                   // stdout、stderr 各自的上限
+  signal: AbortSignal;                      // 必填
+  onFact?: FactSink;                        // op: 'process.run'
+}): Promise<ProcessResult>;
+```
+
+- `PROC-1` 不经过 shell，只使用传入的 `env`。没有 `input` 时，stdin 为空设备。
+- `PROC-2` `signal` 已取消时不创建进程，直接以 `signal.reason` 拒绝。
+- `PROC-3` 取消或超限时，向整个进程组发 SIGTERM，2 秒后仍未结束则发 SIGKILL。返回前首进程已被回收，组内没有存活的进程。
+- `PROC-4` 运行中取消时，清理完成后以 `signal.reason` 拒绝，此时命令可能已产生效果。取消到达时首进程已经退出的，返回真实结果。
+- `PROC-5` `end` 只反映观察到的事实。本模块发出的终止不会报成普通退出，忽略 SIGTERM 的进程不会在取消后被报为成功。
+- `PROC-6` 输出超过上限时保留前 `maxOutputBytes` 字节并终止进程组，得到 `output-limit`。
+- `PROC-7` 进程无法创建时，原样抛出 Node 的错误。
+- `PROC-8` 子进程没有读取 stdin 不会让调用失败。
+- `PROC-9` 首进程退出而组内其他进程仍占用输出流时，最多再等 2 秒，然后终止它们并返回首进程的结果。调用结束后不留监听器和定时器。
+
+退出码、外部信号和输出超限都是返回值，不是错误，由调用方解释。超时由调用方组合 `AbortSignal.timeout()`，需要区分超时与取消时看自己传入的 `signal.reason`。本模块不实现沙箱、重试和并发限制。
+
+已知限制：主动脱离进程组的后代（例如调用了 `setsid`）不在保证范围内；宿主进程自身被杀死时，已创建的进程组不会被清理。Windows 没有进程组，首版只支持 macOS 与 Linux。
+
+### 5.13 git
+
+```ts
+interface GitOptions {
+  git: string;                              // 可执行文件，由宿主选定
+  env: Readonly<Record<string, string>>;
+  maxOutputBytes: number;
+}
+interface Call { signal: AbortSignal }
+interface PathChange {                      // 路径相对仓库根，POSIX 分隔
+  status: 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U';
+  path: string; oldPath?: string; similarity?: number;
+}
+interface WorktreeEntry {
+  path: string; oldPath?: string;
+  index: string; worktree: string;          // porcelain v2 的 XY，未跟踪为 '?'
+  submodule: boolean;
+}
+interface PathList<T> { entries: T[]; undecodable: Uint8Array[] }  // 非 UTF-8 路径单独列出
+interface Repository {
+  readonly root: string; readonly gitDir: string; readonly commonDir: string;  // 绝对真实路径
+  head(call: Call): Promise<{ commit: string | null; tree: string | null; ref: string | null }>;
+  worktreeChanges(call: Call): Promise<PathList<WorktreeEntry>>;
+  changedBetween(from: string, to: string, call: Call): Promise<PathList<PathChange>>;
+  listFiles(which: 'tracked' | 'untracked' | 'ignored', call: Call): Promise<PathList<string>>;
+  listTree(tree: string, call: Call):
+    Promise<PathList<{ mode: string; type: string; oid: string; path: string }>>;
+  readBlob(commit: string, path: string, call: Call): Promise<Uint8Array | null>;
+  fileDiff(path: string, against: 'worktree' | { from: string; to: string }, call: Call): Promise<string>;
+}
+function openRepository(cwd: string, options: GitOptions & Call): Promise<Repository | null>;
+function gitFailure(error: unknown):
+  { command: string; end: ProcessEnd; stderr: string } | undefined;
+```
+
+- `GIT-1` 不写入 `.git` 下的任何文件。测试在文件时间已过期的前提下，比对每个方法调用前后 `.git` 的全部内容与修改时间。
+- `GIT-2` 传入的 `env` 中所有 `GIT_*` 变量都不生效。用户的全局忽略规则仍然生效。
+- `GIT-3` 仓库、全局和系统配置不能让命令启动外部程序，也不能改变返回结果的形状。
+- `GIT-4` 中文、引号、换行、制表符和以 `-` 开头的路径原样返回。非 UTF-8 路径放进 `undecodable`，不替换、不丢弃。
+- `GIT-5` 改名检测始终开启，返回旧路径与相似度，不受用户配置影响。
+- `GIT-6` 未跟踪文件逐个列出，子模块变化总是报告并标记 `submodule`。
+- `GIT-7` `cwd` 不在工作树内时，`openRepository` 得到 `null`。HEAD 尚无提交时 `commit` 与 `tree` 为 `null`，HEAD 分离时 `ref` 为 `null`。其他失败一律抛错，不转换为空结果。
+- `GIT-8` `readBlob` 在该提交中没有此路径时返回 `null`，提交不存在时抛错。
+
+不提供写入命令，写入直接用 `/process`。不新增错误码：Git 命令失败抛普通 Error，用 `gitFailure()` 取出子命令名、结束状态和 stderr。取消时原样抛出 `signal.reason`。多条命令之间不是原子快照，需要时点一致的调用方自行比较前后的 `head()`。
+
+### 5.14 input
+
+```ts
+type ReadOutcome =
+  | { kind: 'file'; bytes: Uint8Array; digest: `sha256:${string}`; size: number; mode: number }
+  | { kind: 'missing' }
+  | { kind: 'refused'; reason: 'outside-root' | 'not-file' | 'too-large' | 'name-mismatch' }
+  | { kind: 'changed' };                    // 读取途中被修改
+type EntryKind = 'file' | 'directory' | 'symlink' | 'other';
+interface InputRoot {
+  readonly path: string;                    // 根的真实路径
+  readFile(relativePath: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<ReadOutcome>;
+  listDirectory(relativePath: string, options?: { signal?: AbortSignal }):
+    Promise<{ name: string; kind: EntryKind }[] | null>;
+  stat(relativePath: string): Promise<{ kind: EntryKind; size: number; mode: number } | null>;
+}
+function openInputRoot(path: string): Promise<InputRoot>;
+```
+
+- `INPUT-1` 路径只能是 POSIX 相对路径，空串表示根。含 `.`、`..`、空段、反斜杠或盘符时抛 `TypeError`。
+- `INPUT-2` 真实路径不在根内时得到 `outside-root`，内容不被读取。根内的符号链接照常跟随。
+- `INPUT-3` 请求的名字与磁盘上的名字逐码元相同才读取，大小写或 Unicode 规范化不同得到 `name-mismatch`。
+- `INPUT-4` 目录、FIFO、设备得到 `not-file`，调用不会阻塞。
+- `INPUT-5` 文件大于 `maxBytes` 时得到 `too-large`，不读取内容。
+- `INPUT-6` 读取途中文件被修改或替换时得到 `changed`，不自动重读。
+- `INPUT-7` `digest` 是原始字节的 sha256。
+- `INPUT-8` 目录条目按 UTF-16 码元排序，与区域设置无关。目录不存在时返回 `null`。
+- `INPUT-9` 除上述结果外的 IO 错误原样抛出，不转换为 `missing`。
+
+`listDirectory` 与 `stat` 遇到 `outside-root` 或 `name-mismatch` 的路径时与不存在相同，返回 `null`，同样不读取根外的内容。`mode` 只含权限位（`st_mode & 0o7777`），类型由 `kind` 表达。取消时原样抛出 `signal.reason`。录制、核验、重放和规范化 JSON 摘要留在 Core。
+
 ## 6 工程约定
 
 - npm workspaces、TypeScript 5.9 strict、ESM、Biome 2.4.6、Vitest 4。公开接口的约定见 [development.md](development.md) 第 2 节，内部写法不要求模仿现有代码。代码注释用中文，只解释原因和约束。
@@ -445,9 +564,6 @@ function createReceipts(connection: SqliteConnection): {
 | 阶段 | 入口 | 职责 | 允许的运行时导入 | 定稿文档 |
 |---|---|---|---|---|
 | M3 | `foundation-node/journal` | 带持有者的任务记录与可续读事件 | `node:sqlite`、`node:crypto`、`node:path`、`node:fs`、`/fault` | `design/journal.md` |
-| M4 | `foundation-node/process` | 受控子进程 | `node:child_process` | `design/runtime.md` |
-| M4 | `foundation-node/git` | Git 只读查询 | `/process`、`node:path`、`node:fs/promises` | `design/runtime.md` |
-| M4 | `foundation-node/input` | 一次安全读取 | `node:fs`、`node:fs/promises`、`node:crypto`、`node:path` | `design/runtime.md` |
 | M5 | `foundation-node/search` | 全文与向量检索 | `node:crypto`、`/fault` | `design/search.md` |
 | M6 | `foundation/language` | 语言适配器的共用类型 | 无 | `design/language.md` |
 | M6 | `@alembic/lang-typescript`、`@alembic/lang-apple` | 每个依赖族一个适配器包 | 各包自定 | `design/language.md` |

@@ -4,7 +4,7 @@
 
 2026-12-15 · 只调研，不是实现 · 本机 macOS arm64（APFS，大小写不敏感）、Node 26.13.1、Apple Git 2.54.0
 
-来源标记：**【源码】** 来自五仓当前提交（Alembic a4c5919、AlembicCore 949c76d、AlembicAgent 83c1f4d、AlembicPlugin 2d5e8e1、AlembicDashboard 991f680），只读生产代码（`src`、`lib`、`bin`、`plugins`），未在五仓内运行 `git status`（它会刷新索引，见第 3 节），因此没有确认工作区是否干净。**【实测】** 来自 `m5-probes/` 中的脚本，全部在临时目录和临时仓库中运行，HOME 与 GIT_CONFIG_GLOBAL 指向临时位置。**【历史】** 来自调研资料《五仓实验明细》第 4、6 节，未复跑。
+来源标记：**【源码】** 来自五仓当前提交（Alembic a4c5919、AlembicCore 949c76d、AlembicAgent 83c1f4d、AlembicPlugin 2d5e8e1、AlembicDashboard 991f680），只读生产代码（`src`、`lib`、`bin`、`plugins`），未在五仓内运行 `git status`（它会刷新索引，见第 3 节），因此没有确认工作区是否干净。**【实测】** 来自当时的探测脚本（已转成 `tests/process.test.ts`、`tests/git.test.ts`、`tests/input.test.ts` 后删除），全部在临时目录和临时仓库中运行，HOME 与 GIT_CONFIG_GLOBAL 指向临时位置。**【历史】** 来自调研资料《五仓实验明细》第 4、6 节，未复跑。
 
 ## 1 结论
 
@@ -245,4 +245,4 @@ M5 完成后，下列代码改为调用新子路径，原实现删除：
 
 ## 9 实验脚本
 
-`m5-probes/` 下的脚本用 `node <脚本>` 运行，只在系统临时目录中工作，输出 JSON，转成正式测试后删除：`01-process.mjs` 覆盖 P1～P9，`02-git-paths.mjs` 覆盖 G6～G11，`03-git-isolation.mjs` 覆盖 G1～G5，`04-input-read.mjs` 覆盖 I1～I6。
+原 `m5-probes/` 下的四个脚本（P1～P9、G1～G11、I1～I6）已在 M4 中转成正式测试并删除。仍适用的断言见 `tests/process.test.ts`、`tests/git.test.ts`、`tests/input.test.ts`；只描述 `execFile` 等旧做法缺陷的断言（P1、P4、P5、P7、P9 中关于 `execFile` 的部分）不再适用，没有保留。

@@ -1,8 +1,8 @@
 # 运行时模块设计：process、git、input
 
-2026-12-15 · 已定稿，待 M1 通过后实现 · 依据见 `docs/research/input-git-process.md`
+2026-12-15 · 已实现（M4） · 依据见 `docs/research/input-git-process.md`
 
-实现时第一步是把第 2 至 4 节移入 `docs/architecture.md` 第 5 节。本文与研究报告不一致时，以本文为准。
+接口与编号契约已移入 `docs/architecture.md` 第 5.12 至 5.14 节，以那里为准。本文只保留决定、理由和实现要点。本文与研究报告不一致时，以本文为准。
 
 ## 1 决定
 
@@ -17,131 +17,42 @@
 
 三个模块都不实现沙箱、重试和并发限制。并发由宿主用 Gate 约束，沙箱命令由调用方作为 `file` 和 `args` 传入。
 
-## 2 process
+## 2 process 实现要点
 
-运行时只导入 `node:child_process`。
+- 用 `spawn` 加 `detached: true` 让子进程自成进程组，信号发给 `-pid`。
+- 没有事件能告知“组内进程全部结束”，终止时每 10 ms 用 `kill(-pid, 0)` 查询一次：得到 `ESRCH` 表示组已空。macOS 上组内只剩僵尸时得到 `EPERM`，同样视为没有存活的进程（实测：首进程退出但尚未被 Node 回收时即如此）。
+- 首进程的结束状态取自 `exit` 事件，输出流全部关闭取自 `close` 事件。正常结束只等 `close`；本模块终止过进程组时，还要等组已空。
+- 无法创建进程时 Node 先发 `error` 再发 `close`，只结算一次。
+- 宿主进程自身被杀死时，已脱离的进程组不会被清理（测试中 Vitest 结束工作进程时实际出现过），属于已知限制。
 
-```ts
-type ProcessEnd =
-  | { kind: 'exit'; code: number }
-  | { kind: 'signal'; signal: string }                      // 不是本模块发出的信号
-  | { kind: 'output-limit'; stream: 'stdout' | 'stderr' };  // 超限后由本模块终止
-interface ProcessResult { end: ProcessEnd; stdout: Uint8Array; stderr: Uint8Array }
-function runProcess(options: {
-  file: string;                             // 不经过 shell
-  args: readonly string[];
-  cwd: string;
-  env: Readonly<Record<string, string>>;    // 完整环境，不继承 process.env
-  input?: Uint8Array;
-  maxOutputBytes: number;                   // stdout、stderr 各自的上限
-  signal: AbortSignal;                      // 必填
-  onFact?: FactSink;                        // op: 'process.run'
-}): Promise<ProcessResult>;
-```
+## 3 git 实现要点
 
-- `PROC-1` 不经过 shell，只使用传入的 `env`。没有 `input` 时，stdin 为空设备。
-- `PROC-2` `signal` 已取消时不创建进程，直接以 `signal.reason` 拒绝。
-- `PROC-3` 取消或超限时，向整个进程组发 SIGTERM，2 秒后仍未结束则发 SIGKILL。返回前首进程已被回收，组内没有存活的进程。
-- `PROC-4` 运行中取消时，清理完成后以 `signal.reason` 拒绝，此时命令可能已产生效果。取消到达时首进程已经退出的，返回真实结果。
-- `PROC-5` `end` 只反映观察到的事实。本模块发出的终止不会报成普通退出，忽略 SIGTERM 的进程不会在取消后被报为成功。
-- `PROC-6` 输出超过上限时保留前 `maxOutputBytes` 字节并终止进程组，得到 `output-limit`。
-- `PROC-7` 进程无法创建时，原样抛出 Node 的错误。
-- `PROC-8` 子进程没有读取 stdin 不会让调用失败。
-- `PROC-9` 首进程退出而组内其他进程仍占用输出流时，最多再等 2 秒，然后终止它们并返回首进程的结果。调用结束后不留监听器和定时器。
-
-已知限制：主动脱离进程组的后代（例如调用了 `setsid`）不在保证范围内。Windows 没有进程组，首版只支持 macOS 与 Linux。
-
-## 3 git
-
-运行时导入 `/process`、`node:path`、`node:fs/promises`。
-
-```ts
-interface GitOptions {
-  git: string;                              // 可执行文件，由宿主选定
-  env: Readonly<Record<string, string>>;
-  maxOutputBytes: number;
-}
-interface Call { signal: AbortSignal }
-interface PathChange {                      // 路径相对仓库根，POSIX 分隔
-  status: 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U';
-  path: string; oldPath?: string; similarity?: number;
-}
-interface WorktreeEntry {
-  path: string; oldPath?: string;
-  index: string; worktree: string;          // porcelain v2 的 XY，未跟踪为 '?'
-  submodule: boolean;
-}
-interface PathList<T> { entries: T[]; undecodable: Uint8Array[] }  // 非 UTF-8 路径单独列出
-interface Repository {
-  readonly root: string; readonly gitDir: string; readonly commonDir: string;  // 绝对真实路径
-  head(call: Call): Promise<{ commit: string | null; tree: string | null; ref: string | null }>;
-  worktreeChanges(call: Call): Promise<PathList<WorktreeEntry>>;
-  changedBetween(from: string, to: string, call: Call): Promise<PathList<PathChange>>;
-  listFiles(which: 'tracked' | 'untracked' | 'ignored', call: Call): Promise<PathList<string>>;
-  listTree(tree: string, call: Call):
-    Promise<PathList<{ mode: string; type: string; oid: string; path: string }>>;
-  readBlob(commit: string, path: string, call: Call): Promise<Uint8Array | null>;
-  fileDiff(path: string, against: 'worktree' | { from: string; to: string }, call: Call): Promise<string>;
-}
-function openRepository(cwd: string, options: GitOptions & Call): Promise<Repository | null>;
-function gitFailure(error: unknown):
-  { command: string; end: ProcessEnd; stderr: string } | undefined;
-```
-
-- `GIT-1` 不写入 `.git` 下的任何文件。测试在文件时间已过期的前提下，比对每个方法调用前后 `.git` 的全部内容与修改时间。
-- `GIT-2` 传入的 `env` 中所有 `GIT_*` 变量都不生效。用户的全局忽略规则仍然生效。
-- `GIT-3` 仓库、全局和系统配置不能让命令启动外部程序，也不能改变返回结果的形状。
-- `GIT-4` 中文、引号、换行、制表符和以 `-` 开头的路径原样返回。非 UTF-8 路径放进 `undecodable`，不替换、不丢弃。
-- `GIT-5` 改名检测始终开启，返回旧路径与相似度，不受用户配置影响。
-- `GIT-6` 未跟踪文件逐个列出，子模块变化总是报告并标记 `submodule`。
-- `GIT-7` `cwd` 不在工作树内时，`openRepository` 得到 `null`。HEAD 尚无提交时 `commit` 与 `tree` 为 `null`，HEAD 分离时 `ref` 为 `null`。其他失败一律抛错，不转换为空结果。
-- `GIT-8` `readBlob` 在该提交中没有此路径时返回 `null`，提交不存在时抛错。
-
-实现要点：
-
-- 所有命令带 `--no-optional-locks`，环境设 `GIT_OPTIONAL_LOCKS=0`、`LC_ALL=C`、`GIT_TERMINAL_PROMPT=0`。
+- 所有命令带 `--no-optional-locks --literal-pathspecs`，环境去掉调用方的全部 `GIT_*` 后设 `GIT_OPTIONAL_LOCKS=0`、`LC_ALL=C`、`GIT_TERMINAL_PROMPT=0`。路径参数按字面匹配，`star*.txt` 不会匹配到别的文件。
 - `-c` 覆盖：`core.fsmonitor=false`、`core.untrackedCache=false`、`core.quotePath=false`、`color.ui=false`、`diff.noprefix=false`、`diff.relative=false`、`log.showSignature=false`。diff 族另加 `--no-ext-diff --no-textconv --no-color`。
+- **过滤器。** 实测 `status` 与 `diff-index -p` 比较工作区内容时会运行 `filter.<名>.clean` 与 `process`（来自仓库、全局或系统配置，属性可来自 `.gitattributes`、`.git/info/attributes` 或 `core.attributesFile`）。`-c` 不能通配，因此这两条命令之前先用 `git config -z --name-only --get-regexp '^filter\.'` 列出驱动名，再对每个驱动覆盖 `clean=`、`smudge=`、`process=`、`required=false`。代价：Git LFS 等过滤器不会运行，索引时间过期的 LFS 文件会显示为已修改，`fileDiff` 比较的是工作区原始字节。
 - 工作区变化用 `status --porcelain=v2 -z -uall --ignore-submodules=none --find-renames`。与工作区的差异用 `diff-index -p`。**不要使用 `git diff`**：实测关闭可选锁后它仍会重写 `.git/index`。
+- 两个提交之间用 `diff-tree -r -z --name-status --find-renames`，补丁用 `diff-tree -p`。修订参数前加 `--end-of-options`，以 `-` 开头的修订不会被当作选项（例如 `--output=<文件>`）。
+- `openRepository` 先用 `rev-parse --is-inside-work-tree` 判断：退出码 128 且 stderr 以 `fatal: not a git repository` 开头，或输出不是 `true`（位于 `.git` 目录或裸仓库），都得到 `null`。再用 `rev-parse --path-format=absolute` 取三个目录并求真实路径。
+- `head()` 用 `symbolic-ref -q`（退出码 1 表示分离）、`rev-parse -q --verify HEAD^{commit}`（退出码 1 表示未出生），树取自同一个提交。
+- `readBlob` 先 `ls-tree <commit>^{commit} -- <path>`：提交不存在时失败抛错；没有条目或条目不是 blob（目录、子模块）时返回 `null`；否则 `cat-file blob`。
+- 路径字节按 UTF-8 解码后再编码，与原字节不同即放进 `undecodable`。改名条目的任一路径无法解码时，整条放进 `undecodable`。
+- `gitFailure` 的 `command` 只是子命令名，不含参数，参数里可能有路径。细节挂在全局注册的符号上，多份包副本之间也能取出。
 - 多条命令之间不是原子快照。需要时点一致的调用方，自行比较前后的 `head()`。
 
-## 4 input
+## 4 input 实现要点
 
-运行时只导入 `node:fs`、`node:fs/promises`、`node:crypto`、`node:path`。
-
-```ts
-type ReadOutcome =
-  | { kind: 'file'; bytes: Uint8Array; digest: `sha256:${string}`; size: number; mode: number }
-  | { kind: 'missing' }
-  | { kind: 'refused'; reason: 'outside-root' | 'not-file' | 'too-large' | 'name-mismatch' }
-  | { kind: 'changed' };                    // 读取途中被修改
-type EntryKind = 'file' | 'directory' | 'symlink' | 'other';
-interface InputRoot {
-  readonly path: string;                    // 根的真实路径
-  readFile(relativePath: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<ReadOutcome>;
-  listDirectory(relativePath: string, options?: { signal?: AbortSignal }):
-    Promise<{ name: string; kind: EntryKind }[] | null>;
-  stat(relativePath: string): Promise<{ kind: EntryKind; size: number; mode: number } | null>;
-}
-function openInputRoot(path: string): Promise<InputRoot>;
-```
-
-- `INPUT-1` 路径只能是 POSIX 相对路径，空串表示根。含 `.`、`..`、空段、反斜杠或盘符时抛 `TypeError`。
-- `INPUT-2` 真实路径不在根内时得到 `outside-root`，内容不被读取。根内的符号链接照常跟随。
-- `INPUT-3` 请求的名字与磁盘上的名字逐码元相同才读取，大小写或 Unicode 规范化不同得到 `name-mismatch`。
-- `INPUT-4` 目录、FIFO、设备得到 `not-file`，调用不会阻塞。
-- `INPUT-5` 文件大于 `maxBytes` 时得到 `too-large`，不读取内容。
-- `INPUT-6` 读取途中文件被修改或替换时得到 `changed`，不自动重读。
-- `INPUT-7` `digest` 是原始字节的 sha256。
-- `INPUT-8` 目录条目按 UTF-16 码元排序，与区域设置无关。目录不存在时返回 `null`。
-- `INPUT-9` 除上述结果外的 IO 错误原样抛出，不转换为 `missing`。
-
-实现要点：打开时使用 `O_NOFOLLOW | O_NONBLOCK`，比对打开前后的 `dev`、`ino`，以及读取前后的 `size`、`mtimeNs`、`ctimeNs`。文件被换走又换回原样的情形不在检测范围内。
+- 先 `realpath`：`ENOENT`、`ENOTDIR` 得到 `missing`，其余错误原样抛出。真实路径不在根内得到 `outside-root`。
+- 真实路径与按字面拼出的路径不同时（大小写别名、规范化别名或根内符号链接），逐段用 `readdir` 核对存储的名字，不同得到 `name-mismatch`。
+- 打开前先 `lstat` 判断类型，不是普通文件就不打开。打开使用 `O_NOFOLLOW | O_NONBLOCK`，比对打开前后的 `dev`、`ino`。
+- 读取前后比对 fstat 的 `size`、`mtimeNs`、`ctimeNs`。等长改写会改变 ctime；原子替换或删除会改变旧 inode 的链接数，ctime 同样改变，所以不需要读后再查路径。文件被换走又换回原样的情形不在检测范围内。
+- 每次读取前检查 `signal`。`mode` 只取权限位。
+- `listDirectory` 与 `stat` 遇到根外或名字不符的路径返回 `null`；`listDirectory` 的路径不是目录时同样返回 `null`。
 
 Core 在此之上实现录制、核验与重放，快照条目改用码元排序。
 
 ## 5 验收重点
 
 - 取消后用系统进程表确认孙进程已不存在，包括忽略 SIGTERM 的孙进程。
-- Git 测试在临时仓库中设置恶意配置：外部 diff、textconv、fsmonitor 和钩子都写标记文件，断言标记不存在。
+- Git 测试在临时仓库中设置恶意配置：外部 diff、textconv、过滤器、fsmonitor 和钩子都写标记文件，断言标记不存在。
 - 输入测试覆盖 FIFO、指向根外的链接、大小写别名、读取途中改写。
-- 把 `docs/research/m5-probes/` 中的断言转成正式测试后删除该目录。
+- 原 `docs/research/m5-probes/` 中仍适用的断言已转成 `tests/process.test.ts`、`tests/git.test.ts`、`tests/input.test.ts`，目录已删除。

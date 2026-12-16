@@ -176,6 +176,59 @@
         "ONCE-7": "提交前退出再提交得到 applied，提交后返回前退出再提交得到 replayed",
         "ONCE-8": "prune 单次删除不超过 limit 条，清理后同一标识被当作首次再次执行"
       }
+    },
+    "process": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/process",
+      "maxLines": 160,
+      "imports": ["node:child_process"],
+      "faults": [],
+      "contracts": {
+        "PROC-1": "不经过 shell，只使用传入的 env，没有 input 时 stdin 为空设备",
+        "PROC-2": "signal 已取消时不创建进程，直接以 signal.reason 拒绝",
+        "PROC-3": "取消或超限时向进程组发 SIGTERM，2 秒后 SIGKILL，返回前组内没有存活进程",
+        "PROC-4": "运行中取消时清理完成后以 signal.reason 拒绝，首进程已退出的返回真实结果",
+        "PROC-5": "end 只反映观察到的事实，本模块的终止不报成普通退出",
+        "PROC-6": "输出超限时保留前 maxOutputBytes 字节并终止进程组，得到 output-limit",
+        "PROC-7": "进程无法创建时原样抛出 Node 的错误",
+        "PROC-8": "子进程没有读取 stdin 不会让调用失败",
+        "PROC-9": "首进程退出而组员占用输出流时最多再等 2 秒后终止它们，结束后不留监听器和定时器"
+      }
+    },
+    "git": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/git",
+      "maxLines": 315,
+      "imports": ["./process.js", "node:fs/promises"],
+      "faults": [],
+      "contracts": {
+        "GIT-1": "不写入 .git 下的任何文件",
+        "GIT-2": "传入 env 中的 GIT_* 变量都不生效，用户的全局忽略规则仍然生效",
+        "GIT-3": "仓库、全局和系统配置不能启动外部程序，也不能改变结果形状",
+        "GIT-4": "特殊字符路径原样返回，非 UTF-8 路径放进 undecodable",
+        "GIT-5": "改名检测始终开启，返回旧路径与相似度",
+        "GIT-6": "未跟踪文件逐个列出，子模块变化总是报告并标记 submodule",
+        "GIT-7": "不在工作树内得到 null，未出生 HEAD 与分离 HEAD 用 null 表达，其他失败抛错",
+        "GIT-8": "readBlob 在提交中没有此路径时返回 null，提交不存在时抛错"
+      }
+    },
+    "input": {
+      "package": "@alembic/foundation-node",
+      "entry": "@alembic/foundation-node/input",
+      "maxLines": 158,
+      "imports": ["node:fs/promises", "node:crypto"],
+      "faults": [],
+      "contracts": {
+        "INPUT-1": "路径只能是 POSIX 相对路径，含 .、..、空段、反斜杠或盘符时抛 TypeError",
+        "INPUT-2": "真实路径不在根内时得到 outside-root 且内容不被读取，根内符号链接照常跟随",
+        "INPUT-3": "名字与磁盘上逐码元相同才读取，否则得到 name-mismatch",
+        "INPUT-4": "目录、FIFO、设备得到 not-file，调用不会阻塞",
+        "INPUT-5": "文件大于 maxBytes 时得到 too-large，不读取内容",
+        "INPUT-6": "读取途中被修改或替换时得到 changed，不自动重读",
+        "INPUT-7": "digest 是原始字节的 sha256",
+        "INPUT-8": "目录条目按 UTF-16 码元排序，目录不存在时返回 null",
+        "INPUT-9": "上述结果之外的 IO 错误原样抛出"
+      }
     }
   }
 }
