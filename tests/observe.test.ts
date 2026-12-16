@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createCache } from '@alembic/foundation/cache';
 import { createObservationChannel, type Fact, type Point } from '@alembic/foundation/observe';
 import { createGate } from '@alembic/foundation-node/gate';
+import { openSqlite } from '@alembic/foundation-node/sqlite';
 import { createWorker } from '@alembic/foundation-node/worker';
 import { describe, expect, test } from 'vitest';
 import { defer, flush } from './helpers.ts';
@@ -8,7 +12,7 @@ import { defer, flush } from './helpers.ts';
 const entry = new URL('./fixtures/worker.mjs', import.meta.url);
 const allowed = new Set(['op', 'outcome', 'dispatched', 'waitMs', 'runMs', 'via']);
 
-// 在三个资源模块上各执行一组成功、拒绝、取消和关闭的操作，返回操作数与收到的事实。
+// 在四个资源模块上各执行一组成功、拒绝、取消和关闭的操作，返回操作数与各操作的结果。
 async function exercise(onFact?: (fact: Readonly<Fact>) => void) {
   const results: string[] = [];
   const note = (p: Promise<unknown>) =>
@@ -73,6 +77,51 @@ async function exercise(onFact?: (fact: Readonly<Fact>) => void) {
   await track(worker.run({ kind: 'throw' }));
   await worker.close();
   await track(worker.run({ kind: 'echo' })); // CLOSED
+
+  const dir = mkdtempSync(join(tmpdir(), 'alembic-observe-'));
+  const path = join(dir, 'db.sqlite');
+  const sqlite = openSqlite({
+    path,
+    mode: 'write',
+    create: true,
+    busyTimeoutMs: 0,
+    ...(onFact ? { onFact } : {}),
+  });
+  const other = openSqlite({ path, mode: 'write', busyTimeoutMs: 0 });
+  const attempt = (work: () => unknown) => {
+    operations++;
+    try {
+      results.push(`ok:${JSON.stringify(work())}`);
+    } catch (e) {
+      results.push(`err:${(e as { code?: string }).code ?? (e as Error).message}`);
+    }
+  };
+  const add = (v: string) => sqlite.prepare('INSERT INTO t(v) VALUES (?)').run(v);
+  attempt(() =>
+    sqlite.atomic(() => {
+      sqlite.exec('CREATE TABLE t(v TEXT)');
+      add('secret-row');
+      return 1;
+    })
+  );
+  results.push(`rows:${JSON.stringify(other.prepare('SELECT count(*) AS n FROM t').get())}`);
+  attempt(() =>
+    sqlite.atomic(() => {
+      add('discarded');
+      throw new Error('work failed');
+    })
+  );
+  other.exec('BEGIN IMMEDIATE');
+  attempt(() => sqlite.atomic(() => 0)); // BUSY
+  other.exec('ROLLBACK');
+  attempt(() => sqlite.atomic(() => sqlite.exec('COMMIT'))); // OUTCOME_UNKNOWN
+  sqlite.exec('BEGIN');
+  attempt(() => sqlite.atomic(() => 0)); // SQL-5：exec() 开启的事务中被拒绝
+  sqlite.exec('ROLLBACK');
+  await sqlite.close();
+  attempt(() => sqlite.atomic(() => 0)); // CLOSED
+  await other.close();
+  rmSync(dir, { recursive: true, force: true });
   await flush();
   return { operations, results };
 }
@@ -114,7 +163,49 @@ describe('observe', () => {
       'worker.run:OK:true',
       'worker.run:HANDLER_FAILED:true',
       'worker.run:CLOSED:false',
+      'sqlite.atomic:OK:true',
+      'sqlite.atomic:FAILED:true',
+      'sqlite.atomic:BUSY:false',
+      'sqlite.atomic:OUTCOME_UNKNOWN:true',
+      'sqlite.atomic:FAILED:false',
+      'sqlite.atomic:CLOSED:false',
     ]);
+  });
+
+  test('OBS-1 sqlite.atomic 的 waitMs 是取得写锁的耗时，runMs 含回调与提交的耗时', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'alembic-observe-'));
+    const path = join(dir, 'db.sqlite');
+    const facts: Fact[] = [];
+    const connection = openSqlite({
+      path,
+      mode: 'write',
+      create: true,
+      busyTimeoutMs: 50,
+      onFact: (f) => facts.push({ ...f }),
+    });
+    let spent = 0;
+    connection.atomic(() => {
+      const started = performance.now();
+      connection.exec('CREATE TABLE t(v BLOB)');
+      const add = connection.prepare('INSERT INTO t(v) VALUES (randomblob(1000))');
+      for (let i = 0; i < 2000; i++) {
+        add.run();
+      }
+      spent = performance.now() - started;
+    });
+    const other = openSqlite({ path, mode: 'write', busyTimeoutMs: 0 });
+    other.exec('BEGIN IMMEDIATE');
+    expect(() => connection.atomic(() => 0)).toThrow(expect.objectContaining({ code: 'BUSY' }));
+    other.exec('ROLLBACK');
+    await other.close();
+    await connection.close();
+    rmSync(dir, { recursive: true, force: true });
+    expect(facts).toMatchObject([
+      { outcome: 'OK', dispatched: true },
+      { outcome: 'BUSY', dispatched: false, runMs: 0 },
+    ]);
+    expect(facts[0]!.runMs).toBeGreaterThanOrEqual(spent);
+    expect(facts[1]!.waitMs).toBeGreaterThanOrEqual(50);
   });
 
   test('OBS-1 取消、加载取消和线程退出各恰好上报一条事实', async () => {
