@@ -362,7 +362,7 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用。
 - `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
 - `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
-- `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。在 `exec()` 自行开启的事务中调用最外层 `atomic()` 抛 `TypeError`：`atomic()` 是唯一的事务入口。
+- `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。在 `exec()` 自行开启的事务中调用最外层 `atomic()` 抛 `TypeError`：`atomic()` 是唯一的写事务入口，读快照用 `read()`。
 - `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。签名在类型上拒绝这样的回调；被丢弃的 Promise 之后执行的语句不在事务内，属于调用方错误。
 - `SQL-7` 回调抛错且事务仍在时，回滚并原样抛出该错误；事务已被结束的，按 `SQL-9` 处理。
 - `SQL-8` `atomic()` 取写锁、`openSqlite()` 切换日志模式时，等待超过 `busyTimeoutMs` 得到 `BUSY`，没有写入任何内容；打开时得到 `BUSY` 的连接已关闭。
@@ -373,11 +373,11 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-13` 事务在回调执行期间被结束后，经本连接执行的语句（`Statement` 的三个方法与 `exec()`）不再执行，抛 `OUTCOME_UNKNOWN`，直到最外层 `atomic()` 返回。回调后续的语句不会以自动提交方式生效。
 - `SQL-14` `read()` 不在事务中时用 `BEGIN`（延迟）开启读事务，回调中的读取都看到同一时刻已提交的内容，结束时提交；回调抛错或提交失败时回滚并原样抛出。已在事务中（包括 `atomic()` 回调中）时直接执行回调；在事务已被结束的 `atomic()` 回调中调用时，按 `SQL-13` 抛 `OUTCOME_UNKNOWN`。回调返回 Promise 时回滚并抛 `TypeError`，签名在类型上拒绝这样的回调，与 `SQL-6` 相同；回调中调用 `atomic()` 抛 `TypeError`，与 `SQL-5` 相同。关闭后调用得到 `CLOSED`。`read()` 不上报事实。读事务中的写入由 SQLite 决定是否升级为写事务，应改用 `atomic()`。
 
-除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。写入应放在 `atomic()` 中。`atomic()` 之外直接执行的语句以自动提交方式运行，错误原样抛出，包括锁等待超时；抛错时写入可能已经生效，例如用 `RETURNING` 读回超出安全整数的值。
+除 `BUSY`、`CLOSED`、`OUTCOME_UNKNOWN` 外，SQLite 错误原样抛出，由调用方用 `sqliteErrorCode` 判断约束冲突等情况。写入应放在 `atomic()` 中。`atomic()` 与 `read()` 之外直接执行的语句以自动提交方式运行，错误原样抛出，包括锁等待超时；抛错时写入可能已经生效，例如用 `RETURNING` 读回超出安全整数的值。
 
 连接是同步的，会阻塞所在线程。大批写入、全量扫描和建索引，应由宿主把连接放进 `/worker` 的入口文件中执行。`/sqlite` 不自行创建线程。
 
-已知限制：绑定的字符串中的孤立代理项会被 `node:sqlite` 替换为 U+FFFD。以 `write` 打开操作系统层面只读的文件时，需要切换日志模式的会在打开时失败；不需要切换的会打开成功，写入时得到 SQLite 的只读错误（扩展错误码 8）。delete 日志模式下，备份进行中，其他连接（包括本连接）的提交会等待，超过 `busyTimeoutMs` 得到 `BUSY`；同一线程上的提交要等回到事件循环、备份释放读锁后才能完成，所以在备份兑现前必然等满 `busyTimeoutMs`。进程在备份途中被杀死时，临时文件留在目标目录。
+已知限制：绑定的字符串中的孤立代理项会被 `node:sqlite` 替换为 U+FFFD。以 `write` 打开操作系统层面只读的文件时，需要切换日志模式的会在打开时失败；不需要切换的会打开成功，写入时得到 SQLite 的只读错误（扩展错误码 8）。delete 日志模式下，备份进行中，其他连接（包括本连接）的提交会等待，超过 `busyTimeoutMs` 得到 `BUSY`；同一线程上的提交要等回到事件循环、备份释放读锁后才能完成，所以在备份兑现前必然等满 `busyTimeoutMs`。`read()` 的回调执行期间，其他连接的提交同样会等待。进程在备份途中被杀死时，临时文件留在目标目录。`path` 为空串时打开失败，不提供 SQLite 的临时库。
 
 ### 5.11 receipts
 
