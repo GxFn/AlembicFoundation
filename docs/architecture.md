@@ -310,7 +310,7 @@ function serveWorker<Init, Req, Res>(
 
 ## 6 工程约定
 
-- npm workspaces、TypeScript 5.9 strict、ESM，版本与代码风格对齐 AlembicCore（Biome 2.4.6、Vitest 4）。代码注释用中文，只解释原因和约束。
+- npm workspaces、TypeScript 5.9 strict、ESM、Biome 2.4.6、Vitest 4。公开接口的约定见 [development.md](development.md) 第 2 节，内部写法不要求模仿现有代码。代码注释用中文，只解释原因和约束。
 - 两个包共用一个版本号，发布前保持 `private: true`。
 - 测试通过公开子路径导入构建产物，不导入源码内部文件。
 - 错误路径先写能失败的测试，再写实现。涉及时序的测试用可控的 Promise 或信号，不用固定时长的 sleep 判断先后。
