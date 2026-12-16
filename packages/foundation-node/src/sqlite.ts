@@ -28,6 +28,7 @@ export interface SqliteConnection {
 
 const CACHE_SIZE = 128; // 决定 S7：固定值，不做成选项
 const SAVEPOINT = 'alembic_atomic'; // 保存点严格后进先出，同名时总是落到最内层
+const RETRY_MS = 5; // 切换日志模式时两次尝试的间隔
 
 export function sqliteErrorCode(error: unknown): number | undefined {
   const code = (error as { errcode?: unknown } | null | undefined)?.errcode;
@@ -64,12 +65,22 @@ export function openSqlite(options: {
     enableForeignKeyConstraints: true,
   });
   if (!readOnly) {
-    try {
-      db.exec(`PRAGMA journal_mode = ${journalMode === 'wal' ? 'WAL' : 'DELETE'}`);
-    } catch (error) {
-      // SQL-2：打开途中失败时先关闭连接再抛错。
-      db.close();
-      throw error;
+    // SQL-8：切换日志模式要把读锁升级为独占锁，SQLite 为避免死锁此时不调用忙等待、立即报忙，
+    // 只能在截止时间内自己重试。已是目标模式时 SQLite 不取锁，第一次就成功。
+    const deadline = performance.now() + busyTimeoutMs;
+    for (;;) {
+      try {
+        db.exec(`PRAGMA journal_mode = ${journalMode === 'wal' ? 'WAL' : 'DELETE'}`);
+        break;
+      } catch (error) {
+        const fault = busy(error);
+        if (fault === error || performance.now() >= deadline) {
+          // SQL-2：打开途中失败时先关闭连接再抛错。
+          db.close();
+          throw fault;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RETRY_MS);
+      }
     }
   }
 

@@ -89,6 +89,11 @@ describe('sqlite', () => {
     expect(() => openSqlite({ path: ':memory:', mode: 'write', busyTimeoutMs: -1 })).toThrow(
       RangeError
     );
+    // ':memory:' 的日志模式固定为 memory，journalMode 不起作用。
+    expect(pragma(open({ path: ':memory:' }), 'journal_mode')).toBe('memory');
+    expect(pragma(open({ path: ':memory:', journalMode: 'delete' }), 'journal_mode')).toBe(
+      'memory'
+    );
   });
 
   test('SQL-3 run 的 lastInsertRowid 总是 bigint，写入生效后不因行号过大而抛错', () => {
@@ -247,6 +252,41 @@ describe('sqlite', () => {
     expect(await holder.exit()).toBe(0);
     waiter.atomic(() => insert(waiter, 'after'));
     expect(values(waiter)).toEqual(['after']);
+  });
+
+  test('SQL-8 切换日志模式等不到独占锁时，等待超过 busyTimeoutMs 才得到 BUSY 且没有写入', async () => {
+    // SQLite 在锁升级时不调用忙等待：切换日志模式不能依赖它的锁等待时间。
+    const holder = table(open({ journalMode: 'delete' }));
+    holder.exec('BEGIN IMMEDIATE');
+    insert(holder, 'held');
+    const started = performance.now();
+    let error: unknown;
+    try {
+      open({ busyTimeoutMs: 100 });
+    } catch (e) {
+      error = e;
+    }
+    expect(isFault(error, 'BUSY')).toBe(true);
+    expect((error as { effect: string }).effect).toBe('none');
+    expect(performance.now() - started).toBeGreaterThanOrEqual(100);
+    holder.exec('ROLLBACK');
+    expect(pragma(holder, 'journal_mode')).toBe('delete');
+    expect(values(holder)).toEqual([]);
+  });
+
+  test('SQL-8 多个进程同时首次打开同一个新库，切换日志模式在锁等待时间内完成', async () => {
+    for (let round = 0; round < 5; round++) {
+      const path = join(dir, `fresh-${round}.sqlite`);
+      const openers = Array.from({ length: 4 }, () => child('open', path));
+      for (const opener of openers) {
+        expect(await opener.next()).toBe('ready');
+      }
+      for (const opener of openers) {
+        opener.send('go');
+      }
+      expect(await Promise.all(openers.map((o) => o.next()))).toEqual(['wal', 'wal', 'wal', 'wal']);
+      expect(await Promise.all(openers.map((o) => o.exit()))).toEqual([0, 0, 0, 0]);
+    }
   });
 
   test('SQL-9 回调自行结束事务得到 OUTCOME_UNKNOWN，提交失败而事务仍开时回滚并抛原错误', () => {

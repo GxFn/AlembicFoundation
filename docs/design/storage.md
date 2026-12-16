@@ -20,6 +20,7 @@
 ## 2 实现要点
 
 - 可写且不创建时，用 `file:` URI 的 `mode=rw` 打开（`SQL-1`），所以需要 `node:url`。
+- 切换日志模式要把读锁升级为独占锁，SQLite 为避免死锁此时不调用忙等待，立即报忙：两个进程同时首次打开新库时约三成失败。`openSqlite()` 在 `busyTimeoutMs` 内每 5 ms 重试一次（同步等待用 `Atomics.wait`），超时先关闭连接再得到 `BUSY`（`SQL-8`）。已是目标模式时 SQLite 不取锁，第一次就成功。
 - `run()` 临时打开该语句的 `setReadBigInts`，执行后恢复，再把 `changes` 转回 number（`SQL-3`、决定 S6）。
 - 嵌套 `atomic()` 用固定名字的保存点。保存点严格后进先出，`ROLLBACK TO` 总是落到最内层的同名保存点。
 - 回调抛错后只在事务仍然打开时回滚：触发器 `RAISE(ROLLBACK)` 会让 SQLite 自行结束事务，此时再回滚会用“没有活动事务”替换原错误（`SQL-7`）。

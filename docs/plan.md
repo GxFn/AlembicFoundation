@@ -161,3 +161,4 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | input | `mode` 含不含类型位 | 只含权限位（`& 0o7777`），类型由 `kind` 表达 |
 | 2026-12-15 | input | 读取途中被替换是否需要读后再查路径 | 不需要。替换或删除会改变旧 inode 的 ctime，比对 fstat 的 ctime 已能发现 |
 | 2026-12-15 | sqlite | 关闭前准备好的语句，关闭后调用 `run()` 得到 node 的 `ERR_INVALID_STATE` | 与其他调用一样得到 `CLOSED`：先检查连接，再设语句选项（`SQL-10`） |
+| 2026-12-15 | sqlite | 切换日志模式时 SQLite 不调用忙等待：两个进程同时首次打开新库、delete 切换到 WAL 时立即以原始错误码 5 失败 | `openSqlite()` 在 `busyTimeoutMs` 内每 5 ms 重试，超时关闭连接并得到 `BUSY`（`SQL-8` 改写）。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用（`SQL-2`） |

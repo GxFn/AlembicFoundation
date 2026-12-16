@@ -2,7 +2,7 @@
 import { writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createReceipts } from '@alembic/foundation-node/receipts';
-import { openSqlite } from '@alembic/foundation-node/sqlite';
+import { openSqlite, sqliteErrorCode } from '@alembic/foundation-node/sqlite';
 
 const [mode, path] = process.argv.slice(2);
 const say = (line) => writeSync(1, `${line}\n`);
@@ -65,5 +65,16 @@ if (mode === 'hold-lock') {
   }
   say(JSON.stringify(tally));
   await connection.close();
+} else if (mode === 'open') {
+  // 收到 go 后以默认 WAL 打开（必要时新建），输出实际的日志模式或失败的错误码。
+  say('ready');
+  await hear();
+  try {
+    const connection = openSqlite({ path, mode: 'write', create: true, busyTimeoutMs: 10_000 });
+    say(connection.prepare('PRAGMA journal_mode').get().journal_mode);
+    await connection.close();
+  } catch (error) {
+    say(`failed ${error?.code} ${sqliteErrorCode(error)}`);
+  }
 }
 process.exit(0);

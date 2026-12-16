@@ -358,13 +358,13 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 ```
 
 - `SQL-1` 只读打开时，文件不存在则失败且不创建任何文件，任何写入都失败。可写打开且 `create` 为假时，文件不存在同样失败且不创建，判断与打开之间没有时间差。
-- `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。
+- `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用。
 - `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
 - `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
 - `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。
 - `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。
 - `SQL-7` 回调抛错时回滚，并原样抛出该错误。
-- `SQL-8` 等待写锁超时得到 `BUSY`，没有写入任何内容。
+- `SQL-8` `atomic()` 取写锁、`openSqlite()` 切换日志模式时，等待超过 `busyTimeoutMs` 得到 `BUSY`，没有写入任何内容；打开时得到 `BUSY` 的连接已关闭。
 - `SQL-9` 提交失败且无法确认结果时得到 `OUTCOME_UNKNOWN`。事务仍然打开时先回滚，再按原错误处理。回调自行结束了事务，也得到 `OUTCOME_UNKNOWN`。
 - `SQL-10` `close()` 可重复调用，之后的任何调用得到 `CLOSED`，包括关闭前已准备好的语句。关闭时事务未结束则先回滚，`close()` 以说明原因的错误拒绝，连接仍然关闭。
 - `SQL-11` `dataVersion()` 只在其他连接提交后变化。它只能提示“有变化”，不能当作业务版本号。
