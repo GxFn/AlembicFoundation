@@ -142,7 +142,7 @@
     "sqlite": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/sqlite",
-      "maxLines": 259,
+      "maxLines": 253,
       "imports": ["node:sqlite", "node:fs/promises", "node:url", "@alembic/foundation/fault"],
       "faults": ["BUSY", "CLOSED", "OUTCOME_UNKNOWN"],
       "contracts": {

@@ -272,13 +272,7 @@ export function openSqlite(options: {
         closed = true;
         statements.clear();
         const open = db.isTransaction;
-        try {
-          if (open) {
-            db.exec('ROLLBACK'); // SQL-10：先回滚，再如实报告
-          }
-        } finally {
-          db.close();
-        }
+        db.close(); // SQL-10：SQLite 关闭连接时回滚未结束的事务并释放锁
         await Promise.allSettled(copies); // SQL-10：备份用自己的连接，继续完成后才兑现
         if (open) {
           throw new Error('sqlite connection closed with an open transaction; rolled back');
