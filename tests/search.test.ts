@@ -163,11 +163,6 @@ describe('search', () => {
     expect(vector!.indexes.list().find((info) => info.id === vector!.index.id)?.identity).toEqual(
       vectorIdentity
     );
-    // name 拼进表名，只允许小写字母开头的 [a-z0-9_]。
-    for (const name of ['', 'Kb', '1kb', 'kb-x', 'kb; DROP TABLE t']) {
-      expect(() => openTextIndexes(connection, { name }), name).toThrow(TypeError);
-      expect(() => openVectorIndexes(connection, { name }), name).toThrow(TypeError);
-    }
   });
 
   test('IDX-1 未登记的索引上 remove 不做任何事：不抛错，不建表，也不登记', () => {
@@ -778,6 +773,57 @@ describe('search', () => {
       k.put('a\u0000b', 'r1');
       expect(seen(k.all()), k.kind).toEqual(['a\u0000b:r1', 'x\uFFFD:r1']);
     }
+  });
+
+  test('IDX-10 name 与身份在入口校验：保留的名字、空的或重复的字段、过多的字段、不是正的安全整数的 dimension', () => {
+    const connection = open();
+    // name 拼进表名，只允许小写字母开头的 [a-z0-9_]，SQLite 保留 sqlite 与 sqlite_ 开头的名字。
+    for (const name of [
+      '',
+      'Kb',
+      '1kb',
+      'kb-x',
+      'kb; DROP TABLE t',
+      'sqlite',
+      'sqlite_',
+      'sqlite_x',
+    ]) {
+      expect(() => openTextIndexes(connection, { name }), name).toThrow(TypeError);
+      expect(() => openVectorIndexes(connection, { name }), name).toThrow(TypeError);
+    }
+    for (const name of ['sqlitex', 'sqlite1']) {
+      const index = openTextIndexes(connection, { name }).use({
+        fields: ['body'],
+        tokenizerVersion: 't',
+      });
+      index.put({ id: 'a', revision: 'r1', terms: { body: ['x'] } });
+      index.markReady();
+      expect(ids(index.search({ terms: ['x'], limit: 5 })), name).toEqual(['a']);
+    }
+
+    const texts = openTextIndexes(connection, { name: 'kb' });
+    const names = (n: number) => Array.from({ length: n }, (_, i) => `f${i}`);
+    for (const fields of [[], ['a', 'a'], ['a', 'b', 'a'], names(1000)]) {
+      expect(() => texts.use({ fields, tokenizerVersion: 't' }), String(fields)).toThrow(TypeError);
+    }
+    // 999 个字段时写入与搜索都可以。
+    const wide = texts.use({ fields: names(999), tokenizerVersion: 't' });
+    wide.put({
+      id: 'a',
+      revision: 'r1',
+      terms: Object.fromEntries(names(999).map((field) => [field, ['x']])),
+    });
+    wide.markReady();
+    expect(ids(wide.search({ terms: ['x'], limit: 5, weights: { f998: 2 } }))).toEqual(['a']);
+
+    // NaN 与 Infinity 在 JSON 中都是 null，此前会得到同一个 id。
+    const vectors = openVectorIndexes(connection, { name: 'kb' });
+    for (const dimension of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+      expect(() => vectors.use({ ...vectorIdentity, dimension }), String(dimension)).toThrow(
+        RangeError
+      );
+    }
+    expect(vectors.list()).toEqual([]);
   });
 
   test('FTS-1 词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构时抛 TypeError 且不写入', () => {

@@ -609,7 +609,7 @@ function openVectorIndexes(connection: SqliteConnection,
   options: { name: string; onFact?: FactSink }): VectorIndexes;
 ```
 
-`name` 是表名前缀，只允许 `[a-z][a-z0-9_]*`。每次 `search` 上报一条事实，`op` 为 `search.text` 或 `search.vector`，由宿主据此观察耗时。
+`name` 是表名前缀（`IDX-10`）。每次 `search` 上报一条事实，`op` 为 `search.text` 或 `search.vector`，由宿主据此观察耗时。
 
 共同部分：
 
@@ -622,6 +622,7 @@ function openVectorIndexes(connection: SqliteConnection,
 - `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。`missing` 与 `stale` 按 `expected` 的次序，`orphan` 按 `id` 的码点次序升序。
 - `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
 - `IDX-9` `id` 与 `revision` 不是良构的 UTF-16（`isWellFormed()` 为假）时，`put` 与 `remove` 抛 `TypeError`，不写入。
+- `IDX-10` `name` 与身份在入口校验，不等到第一次写入或搜索才得到 SQLite 的错误。`openTextIndexes`、`openVectorIndexes` 的 `name` 只允许 `[a-z][a-z0-9_]*`，且不能是 SQLite 保留的 `sqlite` 或以 `sqlite_` 开头，否则抛 `TypeError`。全文身份的 `fields` 须为 1 到 999 个互不相同的名字，否则 `use()` 抛 `TypeError`：没有字段时 FTS5 拒绝建表，`bm25()` 最多接受 1,000 个参数（表本身占一个），重复的名字会对应两列。向量身份的 `dimension` 须为正的安全整数，否则 `use()` 抛 `RangeError`。
 
 全文：
 

@@ -236,7 +236,7 @@
     "search": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/search",
-      "maxLines": 467,
+      "maxLines": 475,
       "imports": ["node:crypto"],
       "faults": [],
       "contracts": {
@@ -249,6 +249,7 @@
         "IDX-7": "verify 按 id 与 revision 给出缺失、过期和多余项，不修复，missing 与 stale 按 expected 的次序，orphan 按 id 升序",
         "IDX-8": "drop 删除该索引的全部数据与登记，不影响其他索引，之后同一身份搜索得到 not-ready",
         "IDX-9": "id 与 revision 不是良构的 UTF-16 时，put 与 remove 抛 TypeError 且不写入",
+        "IDX-10": "name 只允许 [a-z][a-z0-9_]* 且不能是 sqlite 或以 sqlite_ 开头，fields 须为 1 到 999 个互不相同的名字，否则抛 TypeError；dimension 须为正的安全整数，否则抛 RangeError；都在入口校验",
         "FTS-1": "词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构时抛 TypeError 且不写入，查询词元同此",
         "FTS-2": "查询词元不会被当作查询语法，词元列表为空时返回空结果且 exhausted 为真",
         "FTS-3": "排序使用按字段加权的 BM25",

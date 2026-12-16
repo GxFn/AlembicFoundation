@@ -20,6 +20,7 @@
 
 - 表名只由调用方给出的 `name` 和自算的十六进制 id 组成。登记表 `<name>_text`、`<name>_vector` 每行一个身份：`serial`（自增，删除后不复用）、`id`、`identity`（规范化 JSON）、`ready`、`version`。全文每个索引两张表：文档表 `<name>_text_<id>` 存 `doc`（整数主键，即 FTS 的 rowid）、`id`、`revision`；FTS5 表 `<name>_text_<id>_fts` 的列按字段次序命名为 `c0`、`c1`……。向量每个索引一张表 `<name>_vector_<id>`，存 `id`、`revision`、`vector`（float32 原始字节）、`norm`。`drop` 只处理已登记的 id，未登记的字符串不会拼进 SQL。
 - 身份的规范化 JSON：只取接口列出的字段，键按字母序，`fields` 保持调用方给出的次序。字段次序决定列与权重的对应，次序不同即为不同身份。
+- `name` 与身份在入口校验（`IDX-10`），范围按实测会出错的取值：`sqlite` 与 `sqlite_` 开头的名字在建表时得到 “object name reserved for internal use”；空的 `fields` 在建表时得到 “vtable constructor failed”；1,000 个字段时写入成功，搜索得到 “too many arguments on function bm25”（999 个可以）；`dimension` 为 0、负数或非整数时任何向量都写不进去，`NaN` 与 `Infinity` 还得到同一个 id。重复的字段名 SQLite 并不拒绝（列按位置命名），但同一组词元与权重会计两次，按裁定一并拒绝。
 - FTS5 表使用 `content=''`、`contentless_delete=1`、`tokenize="unicode61 remove_diacritics 0 categories 'L* M* N* P* S* Z* C*' separators ' '"`。设计稿原为 `categories 'L* M* N* P* S* Co'`，实测会把零宽连接符组成的表情、软连字符、零宽空格、词连接符、U+180E 切开，违反 `FTS-1`。现在只有 U+0020 是分隔符，而含空白的词元在写入前已被拒绝。
 - 查询词元按 `FTS-1` 的规则校验，用双引号包裹，内部双引号加倍，以 `OR` 连接。含空格的词元加引号后会变成短语查询，所以也抛 `TypeError`。`bm25()` 按字段次序传入权重，取负值作为 `score`。
 - `among` 在读快照开始之前迭代一次（`IDX-4`）：全文转成 JSON 数组传给 `json_each`，用 `d.id IN (SELECT value FROM json_each(?))` 联表过滤；向量复制成自己的 `Set` 再逐行查。调用方的 `has` 与迭代器都不会在读快照中执行，在其中写入同一连接也不会因 `SQL-14` 抛 `TypeError`。全文多取一条，据此判断 `exhausted`。

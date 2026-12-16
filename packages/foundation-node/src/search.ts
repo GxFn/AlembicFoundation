@@ -84,9 +84,12 @@ interface State {
 const digest = (canonical: string) =>
   createHash('sha256').update(canonical).digest('hex').slice(0, 16);
 
+// IDX-10：name 拼进表名，SQLite 保留 sqlite 与 sqlite_ 开头的名字，等到第一次写入才会出错。
 function checkName(name: string) {
-  if (!/^[a-z][a-z0-9_]*$/.test(name)) {
-    throw new TypeError('search index name must match [a-z][a-z0-9_]*');
+  if (!/^(?!sqlite(?:_|$))[a-z][a-z0-9_]*$/.test(name)) {
+    throw new TypeError(
+      'search index name must match [a-z][a-z0-9_]* and not be sqlite or sqlite_*'
+    );
   }
 }
 // IDX-4：SQLite 把负数 LIMIT 当作不限，恰好返回 limit 条就无从谈起。
@@ -265,6 +268,10 @@ export function openTextIndexes(
 
   function use<F extends string>(identity: TextIdentity<F>): TextIndex<F> {
     const fields = [...identity.fields];
+    // IDX-10：没有字段时 FTS5 拒绝建表；bm25() 最多 1000 个参数，表本身占一个；重复的名字对应两列。
+    if (fields.length === 0 || fields.length > 999 || new Set(fields).size !== fields.length) {
+      throw new TypeError('search text fields must be 1 to 999 distinct names');
+    }
     const canonical = JSON.stringify({ fields, tokenizerVersion: identity.tokenizerVersion });
     const id = digest(canonical);
     const [docTable, ftsTable] = [docs(id), fts(id)];
@@ -373,6 +380,10 @@ export function openVectorIndexes(
 
   function use(identity: VectorIdentity): VectorIndex {
     const { dimension, inputProfile, model, modelRevision, projectionVersion, provider } = identity;
+    // IDX-10：NaN 与 Infinity 在规范化 JSON 中都是 null；不是正整数时任何向量都写不进去。
+    if (!Number.isSafeInteger(dimension) || dimension < 1) {
+      throw new RangeError('search vector dimension must be a positive integer');
+    }
     const canonical = JSON.stringify({
       dimension,
       inputProfile,
