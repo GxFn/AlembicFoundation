@@ -215,6 +215,10 @@ function catalog<I>(
       const missing: string[] = [];
       const stale: string[] = [];
       for (const item of expected) {
+        // IDX-7：同一 id 出现两次时，缺失会报两次，过期与否也可能前后矛盾。
+        if (wanted.has(item.id)) {
+          throw new TypeError('search verify expected ids must be unique');
+        }
         wanted.add(item.id);
         const revision = stored.get(item.id);
         if (revision === undefined) {

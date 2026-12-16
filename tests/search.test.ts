@@ -659,7 +659,7 @@ describe('search', () => {
     }
   });
 
-  test('IDX-7 verify 按 id 与 revision 给出缺失、过期和多余项，不修复', () => {
+  test('IDX-7 verify 按 id 与 revision 给出缺失、过期和多余项，不修复，expected 中 id 重复时抛 TypeError', () => {
     const connection = open();
     for (const k of kinds(connection)) {
       // 索引尚不存在：期望的条目全部缺失。
@@ -690,6 +690,24 @@ describe('search', () => {
       const report = { missing: ['z', 'd'], stale: ['h', 'c'], orphan: ['b', 'e', 'f'] };
       expect(k.index.verify(expected()), k.kind).toEqual(report);
       expect(k.index.verify(expected()), k.kind).toEqual(report);
+      // 重复的 id：无论 revision 是否相同、条目是否存在，都抛 TypeError。
+      for (const duplicated of [
+        [
+          { id: 'a', revision: 'r1' },
+          { id: 'a', revision: 'r1' },
+        ],
+        [
+          { id: 'a', revision: 'r1' },
+          { id: 'z', revision: 'r1' },
+          { id: 'a', revision: 'r2' },
+        ],
+        [
+          { id: 'm', revision: 'r1' },
+          { id: 'm', revision: 'r1' },
+        ],
+      ]) {
+        expect(() => k.index.verify(duplicated), JSON.stringify(duplicated)).toThrow(TypeError);
+      }
       k.index.markReady();
       expect(seen(k.all()), k.kind).toEqual(['a:r1', 'b:r1', 'c:r2', 'e:r1', 'f:r1', 'h:r1']);
     }

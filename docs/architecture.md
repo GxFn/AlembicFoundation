@@ -619,7 +619,7 @@ function openVectorIndexes(connection: SqliteConnection,
 - `IDX-4` `among` 在排序截断之前生效。满足条件的命中不少于 `limit` 时，恰好返回 `limit` 条。`among` 在读取索引之前被完整读出一次：只迭代一次，不调用它的 `has`，之后对它的修改不影响本次搜索。在 `among` 的方法里修改同一索引，等同于在搜索之前修改。
 - `IDX-5` `score` 越大越好，只在同一次查询内可比较，同分按 `id` 的码点次序升序，与 JavaScript 默认比较在辅助平面字符上不同。`exhausted` 为真表示满足条件的命中已全部返回。
 - `IDX-6` `search`、`list`、`verify` 各自在一个读快照中读取（`SQL-14`）。不在事务中时，看到某一时刻已提交的完整索引，其他连接同时写入、`drop` 或重建不会让它们抛错或看到不完整的内容。在事务中时，看到本连接可见的内容，包括当前事务中尚未提交的写入；事务回滚后，再次搜索不会看到已撤销的内容。
-- `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。`missing` 与 `stale` 按 `expected` 的次序，`orphan` 按 `id` 的码点次序升序。
+- `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。`missing` 与 `stale` 按 `expected` 的次序，`orphan` 按 `id` 的码点次序升序。`expected` 中 `id` 重复时抛 `TypeError`。
 - `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
 - `IDX-9` `id` 与 `revision` 不是良构的 UTF-16（`isWellFormed()` 为假）时，`put` 与 `remove` 抛 `TypeError`，不写入。
 - `IDX-10` `name` 与身份在入口校验，不等到第一次写入或搜索才得到 SQLite 的错误。`openTextIndexes`、`openVectorIndexes` 的 `name` 只允许 `[a-z][a-z0-9_]*`，且不能是 SQLite 保留的 `sqlite` 或以 `sqlite_` 开头，否则抛 `TypeError`。全文身份的 `fields` 须为 1 到 999 个互不相同的名字，否则 `use()` 抛 `TypeError`：没有字段时 FTS5 拒绝建表，`bm25()` 最多接受 1,000 个参数（表本身占一个），重复的名字会对应两列。向量身份的 `dimension` 须为正的安全整数，否则 `use()` 抛 `RangeError`。
