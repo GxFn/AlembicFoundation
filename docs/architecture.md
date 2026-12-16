@@ -447,7 +447,7 @@ function runProcess(options: ProcessOptions): Promise<ProcessResult>;
 - `PROC-6` 输出超过上限时保留前 `maxOutputBytes` 字节并终止进程组，得到 `output-limit`。超限时立即关闭该输出流的本端，不再读取，写出方之后的写入失败（SIGPIPE 或 EPIPE），然后按 `PROC-3` 终止整组。超限之后不再保留任何输出块；返回的 `stdout`、`stderr` 各自独占缓冲区。
 - `PROC-7` 进程无法创建时（包括 `spawn` 同步抛错，例如 `cwd` 不是目录、参数含 NUL 或过长，以及文件描述符耗尽），原样以 Node 的错误拒绝，事实记 `FAILED`，宿主进程不受影响。
 - `PROC-8` 子进程没有读取 stdin 不会让调用失败。
-- `PROC-9` 首进程退出而组内其他进程仍占用输出流时，最多再等 2 秒，然后按 `PROC-3` 终止整组，返回首进程的结果，最长约 4 秒。调用结束后不留监听器和定时器。
+- `PROC-9` 首进程退出而组内其他进程仍占用输出流时，最多再等 2 秒，然后按 `PROC-3` 终止整组，返回首进程的结果，最长约 4 秒。调用结束后不留监听器和定时器。创建失败时（`PROC-7`），子进程的管道由 Node 随后自行关闭。
 
 `runProcess` 不同步抛错：`maxOutputBytes` 不是非负安全整数时以 `RangeError` 拒绝，事实记 `FAILED`。退出码、外部信号和输出超限都是返回值，不是错误，由调用方解释。超时由调用方组合 `AbortSignal.timeout()`，需要区分超时与取消时看自己传入的 `signal.reason`。本模块不实现沙箱、重试和并发限制。
 
