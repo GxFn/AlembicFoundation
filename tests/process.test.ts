@@ -242,6 +242,35 @@ describe('process', () => {
     });
   });
 
+  // Linux 上组内有未被回收的僵尸时 kill(-pid, 0) 一直成功，继续查询会让调用挂住；macOS 上组内
+  // 只剩僵尸时得到 EPERM，查询也会结束。所以这条只在 Linux 上能区分实现。
+  test('PROC-3 发出 SIGKILL 之后不再等组员消失：父进程不回收的僵尸组员不会让调用挂住', async () => {
+    const sync = fifo();
+    const c = new AbortController();
+    // P 在同一会话里自立一组后派生 D，D 加入首进程的组并忽略 SIGTERM；P 只睡眠，不回收 D。
+    const run = sh(
+      `perl -e '
+         my $g = getpgrp(); setpgrp(0, 0);
+         if (fork) { sleep 300; exit }
+         setpgrp(0, $g); $SIG{TERM} = "IGNORE";
+         open(my $f, ">", $ARGV[0]) or die; print $f "$g " . getppid() . " $$\\n"; close $f;
+         sleep 300' ${sync} >/dev/null 2>&1 &
+       wait`,
+      { signal: c.signal }
+    );
+    const [leader, parent, member] = (await pids(sync)) as [number, number, number];
+    const t0 = performance.now();
+    c.abort(new Error('stop'));
+    await expect(run).rejects.toThrow('stop');
+    expect(performance.now() - t0).toBeLessThan(4000);
+    // 2 秒后的 SIGKILL 让 D 成为僵尸：父进程还活着、不回收它，它仍在首进程的组里。
+    const state = spawnSync('ps', ['-o', 'stat=,pgid=', '-p', String(member)], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    expect(state).toMatch(new RegExp(`^Z\\S*\\s+${leader}$`));
+    process.kill(parent, 'SIGKILL');
+  });
+
   test('PROC-4 运行中取消以 reason 拒绝；取消到达时首进程已退出则返回真实结果', async () => {
     const facts: Fact[] = [];
     const c = new AbortController();
