@@ -117,6 +117,16 @@ function snapshot(gitDir: string) {
 }
 
 const text = (bytes: Uint8Array | null) => Buffer.from(bytes!).toString('utf8');
+// 在工作区放入未跟踪的文件；以 / 结尾的名字建成空目录。
+function place(dir: string, names: readonly string[]) {
+  for (const name of names) {
+    mkdirSync(join(dir, name.endsWith('/') ? name : join(name, '..')), { recursive: true });
+    if (!name.endsWith('/')) {
+      writeFileSync(join(dir, name), 'x\n');
+    }
+  }
+}
+const ignored = async (dir: string) => (await open(dir)).listFiles('ignored', call);
 
 afterAll(() => {
   rmSync(base, { recursive: true, force: true });
@@ -537,12 +547,8 @@ describe('git', () => {
     );
   });
 
-  test("GIT-6 listFiles('tracked') 每个路径只出现一次，listFiles('ignored') 折叠整个被忽略的目录", async () => {
-    const dir = repo({
-      'c.txt': 'base\n',
-      '.gitignore': 'build/\n*.log\n',
-      'mixed/keep.txt': 'k\n',
-    });
+  test("GIT-6 listFiles('tracked') 每个路径只出现一次，冲突中的路径不重复", async () => {
+    const dir = repo({ 'c.txt': 'base\n', 'mixed/keep.txt': 'k\n' });
     git(dir, ['checkout', '-q', '-b', 'side']);
     writeFileSync(join(dir, 'c.txt'), 'side\n');
     git(dir, ['commit', '-qam', 'side']);
@@ -551,17 +557,79 @@ describe('git', () => {
     git(dir, ['commit', '-qam', 'main']);
     // 合并冲突：c.txt 在索引里有三个阶段。
     expect(() => git(dir, ['merge', '-q', 'side'])).toThrow();
-    for (const file of ['build/x.o', 'build/sub/y.o', 'logs/a.log', 'logs/b.log', 'mixed/m.log']) {
-      mkdirSync(join(dir, file, '..'), { recursive: true });
-      writeFileSync(join(dir, file), 'x\n');
-    }
-    const repository = await open(dir);
-    expect(await repository.listFiles('tracked', call)).toEqual({
-      entries: ['.gitignore', 'c.txt', 'mixed/keep.txt'],
+    expect(await (await open(dir)).listFiles('tracked', call)).toEqual({
+      entries: ['c.txt', 'mixed/keep.txt'],
       undecodable: [],
     });
-    expect(await repository.listFiles('ignored', call)).toEqual({
-      entries: ['build/', 'logs/', 'mixed/m.log'],
+  });
+
+  test('GIT-6 被忽略规则整体匹配的目录列成一个以 / 结尾的条目，不展开', async () => {
+    const dir = repo({ '.gitignore': 'build/\nnode_modules/\n', 'app/main.ts': 'm\n' });
+    place(dir, ['build/x.o', 'build/sub/y.o', 'app/node_modules/y/i.js']);
+    expect(await ignored(dir)).toEqual({
+      entries: ['app/node_modules/', 'build/'],
+      undecodable: [],
+    });
+  });
+
+  test('GIT-6 被忽略的空目录也列成一个条目，不被忽略的空目录不列', async () => {
+    const dir = repo({ '.gitignore': 'tmp/\ncache/\n' });
+    place(dir, ['tmp/', 'cache/empty/', 'plain/']);
+    expect(await ignored(dir)).toEqual({ entries: ['cache/', 'tmp/'], undecodable: [] });
+  });
+
+  test('GIT-6 已跟踪的目录、同时含有不被忽略内容的未跟踪目录，逐个列出其中被忽略的文件与目录', async () => {
+    const dir = repo({ '.gitignore': 'node_modules/\n*.log\ntmp/\n', 'app/main.ts': 'm\n' });
+    place(dir, [
+      'app/app.log',
+      'newpkg/src/a.ts',
+      'newpkg/debug.log',
+      'newpkg/node_modules/x/index.js',
+      'newpkg/logs/a.log',
+      'newpkg/tmp/',
+    ]);
+    // 子目录按同样的规则折叠：整体匹配的 node_modules/、内容全被忽略的 logs/、空的 tmp/。
+    expect(await ignored(dir)).toEqual({
+      entries: [
+        'app/app.log',
+        'newpkg/debug.log',
+        'newpkg/logs/',
+        'newpkg/node_modules/',
+        'newpkg/tmp/',
+      ],
+      undecodable: [],
+    });
+  });
+
+  test('GIT-6 未跟踪目录里的文件全部被文件级规则忽略时列成一个目录条目，前缀相同的相邻路径照常列出', async () => {
+    const dir = repo({ '.gitignore': '*.log\n' });
+    place(dir, [
+      'onlylogs/a.log',
+      'onlylogs/sub/b.log',
+      'onlylogs/sub/deeper/c.log',
+      'onlylogs-x/x.log',
+      'onlylogs0/keep.txt',
+      'onlylogs0/z.log',
+    ]);
+    // Git 列出 onlylogs/ 之后仍列出其中每个条目；按字节序 - 在 / 之前、0 在 / 之后。
+    expect(await ignored(dir)).toEqual({
+      entries: ['onlylogs-x/', 'onlylogs/', 'onlylogs0/z.log'],
+      undecodable: [],
+    });
+  });
+
+  test('GIT-6 不进入嵌套仓库：其中被忽略的文件不列出，只含被忽略文件的嵌套仓库也不列', async () => {
+    const dir = repo({ '.gitignore': '*.log\n' });
+    const nested = { nested: ['n.txt', 'x.log', 'deep/y.log'], 'logs-repo': ['z.log'] };
+    for (const [name, files] of Object.entries(nested)) {
+      mkdirSync(join(dir, name));
+      git(join(dir, name), ['init', '-q', '-b', 'main']);
+      place(join(dir, name), files);
+    }
+    const repository = await open(dir);
+    expect(await repository.listFiles('ignored', call)).toEqual({ entries: [], undecodable: [] });
+    expect(await repository.listFiles('untracked', call)).toEqual({
+      entries: ['logs-repo/', 'nested/'],
       undecodable: [],
     });
   });

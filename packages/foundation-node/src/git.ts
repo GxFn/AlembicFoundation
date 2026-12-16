@@ -318,8 +318,8 @@ export async function openRepository(
       const list = empty<string>();
       let folded: Buffer | undefined;
       for (const path of fields(await run('ls-files', ['-z', ...args], call))) {
-        // 实测目录本身不匹配忽略规则、内容全被忽略时，--directory 列出目录后仍列出其中每个文件。
-        // 输出按字节排序，这些文件紧跟在目录条目之后。
+        // GIT-6：目录本身不匹配忽略规则、内容全被忽略时，--directory 列出目录后仍列出其中每个条目。
+        // 输出按字节排序，这些条目紧跟在目录条目之后，跳过以最近一个目录条目开头的路径。
         if (folded && path.subarray(0, folded.length).equals(folded)) {
           continue;
         }
