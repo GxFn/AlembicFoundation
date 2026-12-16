@@ -178,6 +178,9 @@ export function openSqlite(options: {
     let outcome: Outcome = 'FAILED';
     try {
       const result = call(work);
+      if (closed) {
+        outcome = 'CLOSED'; // 回调关闭了连接后正常返回：CLOSED 是本模块的判定
+      }
       if (!use().isTransaction) {
         outcome = 'OUTCOME_UNKNOWN';
         throw unknown();

@@ -390,6 +390,21 @@ describe('sqlite', () => {
     expect(values(open({ path }))).toEqual([]);
   });
 
+  test('SQL-10 回调关闭连接后正常返回，atomic 抛 CLOSED，事实也记 CLOSED OBS-1', async () => {
+    const facts: Fact[] = [];
+    const connection = table(open({ onFact: (f) => facts.push(f) }));
+    let closing: Promise<void> | undefined;
+    expect(() =>
+      connection.atomic(() => {
+        insert(connection, 'inside');
+        closing = connection.close();
+      })
+    ).toThrow(expect.toSatisfy((e) => isFault(e, 'CLOSED')));
+    await expect(closing).rejects.toThrow(/transaction/);
+    expect(facts.map((f) => [f.outcome, f.dispatched])).toEqual([['CLOSED', true]]);
+    expect(values(open())).toEqual([]);
+  });
+
   test('SQL-11 dataVersion 只在其他连接提交后变化', () => {
     const a = table(open());
     const b = open({ mode: 'read' });

@@ -214,7 +214,7 @@ type FactSink = (fact: Readonly<Fact>) => void;
 
 `cache.get` 的 `dispatched` 表示读取已被接纳，`waitMs` 是总耗时，`runMs` 为 0。加载耗时由 `cache.load` 上报。
 
-`sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。
+`sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。模块自己判定的 `CLOSED` 事实记 `CLOSED`，例如回调关闭了连接后正常返回。
 
 `process.run` 的 `dispatched` 表示进程已经创建，`waitMs` 为 0。返回结果时记 `OK`（无论 `end` 是什么），取消时记 `CANCELLED`，无法创建进程时记 `FAILED`。
 

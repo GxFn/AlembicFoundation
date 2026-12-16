@@ -163,3 +163,4 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | sqlite | 关闭前准备好的语句，关闭后调用 `run()` 得到 node 的 `ERR_INVALID_STATE` | 与其他调用一样得到 `CLOSED`：先检查连接，再设语句选项（`SQL-10`） |
 | 2026-12-15 | sqlite | 切换日志模式时 SQLite 不调用忙等待：两个进程同时首次打开新库、delete 切换到 WAL 时立即以原始错误码 5 失败 | `openSqlite()` 在 `busyTimeoutMs` 内每 5 ms 重试，超时关闭连接并得到 `BUSY`（`SQL-8` 改写）。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用（`SQL-2`） |
 | 2026-12-15 | sqlite | `backup()` 在来源连接处于写事务时以错误码 0 拒绝、留下 0 字节文件；并发写入时约四成失败；备份在途时 `close()` 先兑现而底层连接仍开 | 备份用自己的只读连接复制某一时刻已提交的完整内容，读锁超时得到 `BUSY`，先写临时文件再改名，失败时目标保持原状，`':memory:'` 以 `TypeError` 拒绝；`close()` 开始时释放本连接的锁，等进行中的备份结束才兑现（`SQL-12`、`SQL-10` 改写；导入增加 `node:fs/promises`） |
+| 2026-12-15 | sqlite | 回调关闭连接后正常返回，`atomic()` 抛 `CLOSED`，事实却记 `FAILED` | 模块自己判定的 `CLOSED` 事实记 `CLOSED`（5.5） |
