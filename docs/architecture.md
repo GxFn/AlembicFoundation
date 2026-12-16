@@ -405,8 +405,10 @@ function createReceipts(connection: SqliteConnection): {
 - `ONCE-5` 在外层 `atomic()` 中调用时，凭据随外层一起提交或回滚。
 - `ONCE-6` 多个连接或进程同时提交同一标识，恰好一个得到 `applied`。
 - `ONCE-7` 进程在提交前退出，再次提交得到 `applied`；在提交后、返回前退出，再次提交得到 `replayed`。
-- `ONCE-8` `prune()` 单次删除不超过 `limit` 条。凭据被清理后，同一标识会被当作首次提交再次执行。
+- `ONCE-8` `prune()` 删除 `committed_at` 早于 `committedBefore` 的凭据，从最早的开始，单次不超过 `limit` 条；两者都是 `Date.now()` 毫秒数。凭据被清理后，同一标识会被当作首次提交再次执行。
 - `ONCE-9` `scope`、`id`、`fingerprint` 不是良构的 UTF-16 字符串（`isWellFormed()` 为假）时抛 `TypeError`，不执行 `work`。
+
+凭据保存在同一数据库的 `foundation_operation_receipt` 表中，表名与结构属于 Foundation，宿主不直接读写。`createReceipts` 在表不存在时建表，需要取一次写锁，等待超时得到 `BUSY`。在 `work` 中用同一标识再次调用 `commitOnce` 属于调用方错误：外层写凭据时违反唯一约束，全部回滚。
 
 **保留期必须长于上层可能重新提交的最长时间。** 标识和指纹由 Core 定义，保留期由宿主决定。
 

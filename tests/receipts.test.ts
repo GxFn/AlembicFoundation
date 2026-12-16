@@ -2,8 +2,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createReceipts, type JsonValue } from '@alembic/foundation-node/receipts';
-import { openSqlite, type SqliteConnection } from '@alembic/foundation-node/sqlite';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import {
+  openSqlite,
+  type SqliteConnection,
+  sqliteErrorCode,
+} from '@alembic/foundation-node/sqlite';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { child } from './child.ts';
 
 let dir: string;
@@ -254,6 +258,59 @@ describe('receipts', () => {
     expect(() => receipts.prune({ scope: 's', committedBefore: before, limit: -1 })).toThrow(
       RangeError
     );
+  });
+
+  test('ONCE-8 只删除提交时间早于 committedBefore 的凭据，从最早的开始', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const connection = open();
+      const receipts = createReceipts(connection);
+      // 提交时间的先后与标识的字母序不同：b 最早，其次 c，a 最晚。
+      for (const [id, at] of [
+        ['a', 3000],
+        ['b', 1000],
+        ['c', 2000],
+      ] as const) {
+        vi.setSystemTime(at);
+        receipts.commitOnce(key(id), () => order(connection, 'old', id));
+      }
+      // 早于而不是不晚于：2000 提交的 c 保留。
+      expect(receipts.prune({ scope: 's', committedBefore: 2000, limit: 10 })).toBe(1);
+      // 从最早的开始：只删一条时删的是 c。
+      expect(receipts.prune({ scope: 's', committedBefore: 3001, limit: 1 })).toBe(1);
+      const status = (id: string) =>
+        receipts.commitOnce(key(id), () => order(connection, 'again', id)).status;
+      expect([status('a'), status('b'), status('c')]).toEqual(['replayed', 'applied', 'applied']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('ONCE-5 在 work 中用同一标识再次调用 commitOnce，外层写凭据违反唯一约束，全部回滚', () => {
+    const connection = open();
+    const receipts = createReceipts(connection);
+    let error: unknown;
+    try {
+      receipts.commitOnce(key(), () => {
+        receipts.commitOnce(key(), () => order(connection, 'inner'));
+        return order(connection, 'outer');
+      });
+    } catch (e) {
+      error = e;
+    }
+    expect(sqliteErrorCode(error)).toBe(1555);
+    expect(orders(connection)).toEqual([]);
+    expect(receiptCount(connection)).toBe(0);
+  });
+
+  test('SQL-8 createReceipts 建表要取一次写锁，等待超时得到 BUSY', () => {
+    const holder = open();
+    holder.exec('BEGIN IMMEDIATE');
+    const waiter = openSqlite({ path, mode: 'write', busyTimeoutMs: 0 });
+    opened.push(waiter);
+    expect(() => createReceipts(waiter)).toThrow(expect.objectContaining({ code: 'BUSY' }));
+    holder.exec('ROLLBACK');
+    expect(() => createReceipts(waiter)).not.toThrow();
   });
 
   test('ONCE-9 标识或指纹含孤立代理项时抛 TypeError，不执行 work，不会与别的标识混同', () => {
