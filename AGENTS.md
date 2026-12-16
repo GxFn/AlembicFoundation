@@ -59,7 +59,9 @@ npm run api:update             # 公开接口有意变化时更新快照，提�
 
 ## 停止条件（先问用户）
 
-- 架构变更：新增第三方运行依赖、新增 `docs/plan.md` 以外的包或子路径、修改契约含义、推翻设计文档的决定。
+- 架构变更：新增第三方运行依赖、新增 `docs/plan.md` 以外的包或子路径、推翻 `docs/architecture.md`
+  第 1 节的方向或设计文档第 1 节的决定。
+- 实现者发现契约需要改变含义时，停下交给裁定者，不要自行改写。
 - 修改同级仓库：Alembic、AlembicCore、AlembicAgent、AlembicPlugin、AlembicDashboard。
 - 发布包、改包名或 `private`、改远端。
 - `git commit`、`git push`。
