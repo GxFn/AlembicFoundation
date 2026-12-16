@@ -23,6 +23,8 @@ for (const [name, mod] of Object.entries(readJson('contract.json').modules)) {
     }
   }
 }
+// 测试标题里只有前缀已登记的才是契约编号：UTF-8、UTF-16 之类的写法不是。
+const prefixes = new Set(contractIds.map((id) => id.replace(/-\d+$/, '')));
 
 // 只认会真正执行的 test(...) / it(...)：直接调用、带回调、选项里没有 skip/todo/fails，
 // 外层 describe 也没有修饰。注释、普通字符串和 test.skip 等修饰调用里的编号都不算覆盖。
@@ -54,7 +56,9 @@ for (const file of walk(join(root, 'tests'), (p) => p.endsWith('.test.ts'))) {
         runs
       ) {
         for (const m of title.text.matchAll(pattern)) {
-          testIds.add(m[0]);
+          if (prefixes.has(m[0].replace(/-\d+$/, ''))) {
+            testIds.add(m[0]);
+          }
         }
       }
     }

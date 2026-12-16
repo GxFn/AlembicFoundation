@@ -170,6 +170,19 @@ describe('check scripts fail on injected violations', () => {
     );
   });
 
+  test('contracts ignores UTF-8 in titles but still rejects an unknown id with a registered prefix', () => {
+    proves(
+      'contracts.mjs',
+      (dir) =>
+        edit(dir, 'tests/cache.test.ts', (t) => t.replace("test('CACHE-4 ", "test('CACHE-40 ")),
+      /in test titles but not architecture\.md: CACHE-40/,
+      (dir) =>
+        edit(dir, 'tests/cache.test.ts', (t) =>
+          t.concat("test('CACHE-1 键按 UTF-8 编码，长度按 UTF-16 码元计', () => {});\n")
+        )
+    );
+  });
+
   test('contracts rejects an id absent from the architecture document', () => {
     proves(
       'contracts.mjs',
