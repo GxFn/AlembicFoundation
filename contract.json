@@ -236,14 +236,14 @@
     "search": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/search",
-      "maxLines": 465,
+      "maxLines": 467,
       "imports": ["node:crypto"],
       "faults": [],
       "contracts": {
         "IDX-1": "身份相同得到同一个索引，不同则内容互不可见，use 不写库，第一次 put 或 markReady 才建表登记",
         "IDX-2": "未 markReady 或只读连接上索引不存在时 search 得到 not-ready，其他连接标记后同一对象下次可用",
         "IDX-3": "put 整体替换同一 id 的旧内容，put、remove、markReady、drop 经过 atomic 随外层事务提交或回滚，内层回滚后（包括其中建出或重建索引）外层照常写入与提交",
-        "IDX-4": "among 在排序截断之前生效，满足条件的命中不少于 limit 时恰好返回 limit 条",
+        "IDX-4": "among 在排序截断之前生效，满足条件的命中不少于 limit 时恰好返回 limit 条；among 在读取索引之前只迭代一次，不调用 has，在其方法里修改同一索引等同于在搜索之前修改",
         "IDX-5": "score 越大越好且只在同一次查询内可比较，同分按 id 的码点次序升序，exhausted 表示已全部返回",
         "IDX-6": "search、list、verify 各自在一个读快照中读取：不在事务中时看到某一时刻已提交的完整索引，其他连接同时删除或重建不会让它们抛错；在事务中时看到本连接可见的内容，包括未提交的写入，回滚后不再看到已撤销的内容",
         "IDX-7": "verify 按 id 与 revision 给出缺失、过期和多余项，不修复，missing 与 stale 按 expected 的次序，orphan 按 id 升序",

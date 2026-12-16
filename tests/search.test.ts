@@ -96,6 +96,22 @@ const tables = (connection: SqliteConnection) =>
     .prepare<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
     .all()
     .map((row) => row.name);
+// 只能迭代的 among：迭代时先执行 effect，再给出 values；调用 has 即失败。
+function watched(values: string[], effect: () => void): ReadonlySet<string> {
+  const set = new Set(values);
+  Object.defineProperty(set, Symbol.iterator, {
+    *value() {
+      effect();
+      yield* values;
+    },
+  });
+  Object.defineProperty(set, 'has', {
+    value() {
+      throw new Error('among.has called');
+    },
+  });
+  return set;
+}
 const canonical = (identity: object) =>
   JSON.stringify(Object.fromEntries(Object.entries(identity).sort(([a], [b]) => (a < b ? -1 : 1))));
 
@@ -415,6 +431,45 @@ describe('search', () => {
       k.index.markReady();
       expect(ids(k.all(10, new Set(['x\uD83D']))), k.kind).toEqual([]);
       expect(ids(k.all(10, new Set(['x\uFFFD', 'y']))), k.kind).toEqual(['x\uFFFD']);
+    }
+  });
+
+  test('IDX-4 among 在读取索引之前只迭代一次，不调用 has，在它的方法里修改同一索引等同于在搜索之前修改', () => {
+    const connection = open();
+    for (const k of kinds(connection)) {
+      k.put('a', 'r1');
+      k.put('b', 'r1');
+      k.index.markReady();
+      // 迭代时写入 c、删除 b：搜索看到的是修改之后的索引。
+      let iterations = 0;
+      const among = watched(['a', 'b', 'c'], () => {
+        iterations++;
+        k.put('c', 'r1');
+        k.index.remove('b');
+      });
+      expect(seen(k.all(10, among)), k.kind).toEqual(['a:r1', 'c:r1']);
+      expect(iterations, k.kind).toBe(1);
+      // 只看迭代给出的 id：集合里另有 b 也不会被当作允许。
+      k.put('b', 'r2');
+      expect(
+        seen(
+          k.all(
+            10,
+            watched(['a'], () => undefined)
+          )
+        ),
+        k.kind
+      ).toEqual(['a:r1']);
+      // 迭代时删除整个索引：等同于在搜索之前删除。
+      expect(
+        k.all(
+          10,
+          watched(['a'], () => k.indexes.drop(k.index.id))
+        ),
+        k.kind
+      ).toEqual({
+        status: 'not-ready',
+      });
     }
   });
 

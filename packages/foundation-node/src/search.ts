@@ -319,6 +319,8 @@ export function openTextIndexes(
         observed(onFact, 'search.text', (dispatch) => {
           checkLimit(limit);
           checkTokens(terms);
+          // IDX-4：among 在读取索引之前只迭代一次，它的方法不会在读快照中被调用。
+          const allowed = among === undefined ? undefined : JSON.stringify([...among]);
           // IDX-6：就绪检查与查询在同一个读快照中。
           return connection.read((): SearchResult => {
             if (!shared.state(id)?.ready) {
@@ -331,11 +333,11 @@ export function openTextIndexes(
             // FTS-2：每个词元加双引号，内部双引号加倍，任何词元都不会被当作查询语法。
             const match = terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' OR ');
             const rows = connection
-              .prepare<Hit>(select(among !== undefined))
+              .prepare<Hit>(select(allowed !== undefined))
               .all(
                 ...fields.map((field) => weights?.[field] ?? 1),
                 match,
-                ...(among === undefined ? [] : [JSON.stringify([...among])]),
+                ...(allowed === undefined ? [] : [allowed]),
                 limit + 1
               );
             return {
@@ -453,6 +455,8 @@ export function openVectorIndexes(
         observed(onFact, 'search.vector', (dispatch) => {
           checkLimit(limit);
           const length = norm(vector, dimension);
+          // IDX-4：among 在读取索引之前只迭代一次，之后只查这份副本。
+          const allowed = among === undefined ? undefined : new Set([...among]);
           // IDX-6：调用前不在事务中，read() 开启的快照只含已提交内容，读到的矩阵可以留下。
           const keep = !connection.inTransaction;
           return connection.read((): SearchResult => {
@@ -468,7 +472,7 @@ export function openVectorIndexes(
             const scores: number[] = [];
             let matched = 0;
             for (let row = 0; row < ids.length; row++) {
-              if (among !== undefined && !among.has(ids[row]!)) {
+              if (allowed !== undefined && !allowed.has(ids[row]!)) {
                 continue; // IDX-4：过滤先于截断
               }
               matched++;
