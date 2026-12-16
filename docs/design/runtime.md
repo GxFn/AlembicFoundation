@@ -20,9 +20,12 @@
 ## 2 process 实现要点
 
 - 用 `spawn` 加 `detached: true` 让子进程自成进程组，信号发给 `-pid`。
-- 没有事件能告知“组内进程全部结束”，终止时每 10 ms 用 `kill(-pid, 0)` 查询一次：得到 `ESRCH` 表示组已空。macOS 上组内只剩僵尸时得到 `EPERM`，同样视为没有存活的进程（实测：首进程退出但尚未被 Node 回收时即如此）。
-- 首进程的结束状态取自 `exit` 事件，输出流全部关闭取自 `close` 事件。正常结束只等 `close`；本模块终止过进程组时，还要等组已空。
-- 无法创建进程时 Node 先发 `error` 再发 `close`，只结算一次。
+- 终止（`PROC-3`）：先向组发 SIGTERM，每 10 ms 用 `kill(-pid, 0)` 查询一次，得到 `ESRCH` 表示组已空。macOS 上组内只剩僵尸时得到 `EPERM`，同样视为没有存活的进程（实测：首进程退出、尚未被 Node 回收时，`kill(-pid, 0)` 与 SIGTERM 都得到 `EPERM`；测试阻塞事件循环直到首进程成为僵尸，再取消，稳定触发）。2 秒内组没有清空就发 SIGKILL，**之后不再查询**：Linux 上未被回收的僵尸组员会让 `kill(-pid, 0)` 一直成功（例如容器里不回收僵尸的 PID 1），继续查询会让调用挂住。
+- 首进程的结束状态取自 `exit` 事件，`exit` 到达即已回收。正常结束等 `close`（输出流全部关闭）。本模块终止过进程组时，只等组已结束（清空或已发 SIGKILL）与 `exit`，然后销毁本端的 stdin、stdout、stderr，不再等 `close`。原因：`setsid` 或 `set -m` 脱离进程组的后代收不到组信号，它们占着输出流时 `close` 永远不来，旧实现因此挂住，取消也无效（挑错 p1）。代价：终止时还在管道里、尚未读到的输出被丢弃。
+- `PROC-9` 的 2 秒定时器在 `exit` 时启动，到期后走同一个终止流程，所以最长约 4 秒。
+- `spawn` 有两种失败方式。ENOENT、EACCES、EAGAIN、EMFILE、ENFILE 在下一拍发出 `error`，其中 EMFILE、ENFILE 不创建 stdio（`child.stdout` 为 `null`）；其余错误（`cwd` 不是目录、参数含 NUL、参数过长）由 `spawn` 同步抛出。所以 `spawn` 包在 `try` 里，同步错误记 `FAILED` 后拒绝；之后先注册 `error`，再给存在的流挂监听。旧实现先挂 data 监听，描述符耗尽时抛 TypeError，随后没有监听的 `error` 让宿主崩溃（挑错 p2）。`error` 之后仍有 `close`，只结算一次。
+- 参数不合法（`maxOutputBytes` 不是非负安全整数）同样以拒绝报告并记 `FAILED`：返回 Promise 的函数不同步抛错（`development.md` 第 2 节），被拒绝的调用也要恰好一条事实（`OBS-1`）。
+- 超限后丢弃之后的全部数据块。旧实现继续推入零长 `subarray`，每个都引用整块读取缓冲，写出方忽略 SIGTERM 时宽限期内的输出全部留在内存里（挑错 p4，约 200 MB）。结果复制进恰好大小的 `Uint8Array`：`Buffer.concat` 的小结果来自共享池，结构化克隆会带出同一进程里其他 Buffer 的内容（挑错 p9）。
 - 宿主进程自身被杀死时，已脱离的进程组不会被清理（测试中 Vitest 结束工作进程时实际出现过），属于已知限制。
 
 ## 3 git 实现要点

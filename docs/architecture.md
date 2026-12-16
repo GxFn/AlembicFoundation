@@ -216,7 +216,7 @@ type FactSink = (fact: Readonly<Fact>) => void;
 
 `sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。内层的故障从外层回调抛出时，外层按回调抛错处理：事务仍在则回滚、原样抛出，事实记 `FAILED`；事务已不在则按 `SQL-9` 得到 `OUTCOME_UNKNOWN`，事实也记 `OUTCOME_UNKNOWN`。内层的 `OUTCOME_UNKNOWN` 经外层原样抛出时，即使外层已经回滚成功，调用方拿到的仍是 `OUTCOME_UNKNOWN`：这是保守的结果，不做转换。模块自己判定的 `CLOSED` 事实记 `CLOSED`，例如回调关闭了连接后正常返回。
 
-`process.run` 的 `dispatched` 表示进程已经创建，`waitMs` 为 0。返回结果时记 `OK`（无论 `end` 是什么），取消时记 `CANCELLED`，无法创建进程时记 `FAILED`。
+`process.run` 的 `dispatched` 表示进程已经创建，`waitMs` 为 0。返回结果时记 `OK`（无论 `end` 是什么），取消时记 `CANCELLED`，参数不合法或无法创建进程时记 `FAILED`。
 
 `createObservationChannel` 沿用原型 v0.3 的设计，作为宿主侧的有界接收端：单次运行一个实例，限定允许的操作名，重建白名单对象，容量满时丢弃并计数。它的结果类型改用上面的 `Outcome`。
 
@@ -426,31 +426,32 @@ type ProcessEnd =
   | { kind: 'signal'; signal: string }                      // 不是本模块发出的信号
   | { kind: 'output-limit'; stream: 'stdout' | 'stderr' };  // 超限后由本模块终止
 interface ProcessResult { end: ProcessEnd; stdout: Uint8Array; stderr: Uint8Array }
-function runProcess(options: {
+interface ProcessOptions {
   file: string;                             // 不经过 shell
   args: readonly string[];
   cwd: string;
   env: Readonly<Record<string, string>>;    // 完整环境，不继承 process.env
   input?: Uint8Array;
-  maxOutputBytes: number;                   // stdout、stderr 各自的上限
+  maxOutputBytes: number;                   // stdout、stderr 各自的上限，非负安全整数
   signal: AbortSignal;                      // 必填
   onFact?: FactSink;                        // op: 'process.run'
-}): Promise<ProcessResult>;
+}
+function runProcess(options: ProcessOptions): Promise<ProcessResult>;
 ```
 
 - `PROC-1` 不经过 shell，只使用传入的 `env`。没有 `input` 时，stdin 为空设备。
 - `PROC-2` `signal` 已取消时不创建进程，直接以 `signal.reason` 拒绝。
-- `PROC-3` 取消或超限时，向整个进程组发 SIGTERM，2 秒后仍未结束则发 SIGKILL。返回前首进程已被回收，组内没有存活的进程。
-- `PROC-4` 运行中取消时，清理完成后以 `signal.reason` 拒绝，此时命令可能已产生效果。取消到达时首进程已经退出的，返回真实结果。
+- `PROC-3` 取消或超限时，向整个进程组发 SIGTERM，组在 2 秒内没有结束就发 SIGKILL。返回前首进程已被回收；组内其余进程或已退出，或已收到 SIGKILL。终止之后不再等待输出流关闭，本端的管道随即关闭：脱离进程组的后代（`setsid`、shell 的 `set -m` 后台作业）继续占用输出流，也不会让调用挂住或让取消失效。
+- `PROC-4` 运行中取消时，清理完成后以 `signal.reason` 拒绝，此时命令可能已产生效果。取消到达时首进程已经退出的，按 `PROC-3` 终止组内剩余进程，然后返回真实结果。
 - `PROC-5` `end` 只反映观察到的事实。本模块发出的终止不会报成普通退出，忽略 SIGTERM 的进程不会在取消后被报为成功。
-- `PROC-6` 输出超过上限时保留前 `maxOutputBytes` 字节并终止进程组，得到 `output-limit`。
-- `PROC-7` 进程无法创建时，原样抛出 Node 的错误。
+- `PROC-6` 输出超过上限时保留前 `maxOutputBytes` 字节并终止进程组，得到 `output-limit`。超限之后不再保留任何输出块；返回的 `stdout`、`stderr` 各自独占缓冲区。
+- `PROC-7` 进程无法创建时（包括 `spawn` 同步抛错，例如 `cwd` 不是目录、参数含 NUL 或过长，以及文件描述符耗尽），原样以 Node 的错误拒绝，事实记 `FAILED`，宿主进程不受影响。
 - `PROC-8` 子进程没有读取 stdin 不会让调用失败。
-- `PROC-9` 首进程退出而组内其他进程仍占用输出流时，最多再等 2 秒，然后终止它们并返回首进程的结果。调用结束后不留监听器和定时器。
+- `PROC-9` 首进程退出而组内其他进程仍占用输出流时，最多再等 2 秒，然后按 `PROC-3` 终止整组，返回首进程的结果，最长约 4 秒。调用结束后不留监听器和定时器。
 
-退出码、外部信号和输出超限都是返回值，不是错误，由调用方解释。超时由调用方组合 `AbortSignal.timeout()`，需要区分超时与取消时看自己传入的 `signal.reason`。本模块不实现沙箱、重试和并发限制。
+`runProcess` 不同步抛错：`maxOutputBytes` 不是非负安全整数时以 `RangeError` 拒绝，事实记 `FAILED`。退出码、外部信号和输出超限都是返回值，不是错误，由调用方解释。超时由调用方组合 `AbortSignal.timeout()`，需要区分超时与取消时看自己传入的 `signal.reason`。本模块不实现沙箱、重试和并发限制。
 
-已知限制：主动脱离进程组的后代（例如调用了 `setsid`）不在保证范围内；宿主进程自身被杀死时，已创建的进程组不会被清理。Windows 没有进程组，首版只支持 macOS 与 Linux。
+已知限制：脱离进程组的后代不会被清理，但不会让调用挂住；首进程正常退出后，不占用输出流的后台组员不会被清理；宿主进程自身被杀死时，已创建的进程组不会被清理。Windows 没有进程组，首版只支持 macOS 与 Linux。
 
 ### 5.13 git
 

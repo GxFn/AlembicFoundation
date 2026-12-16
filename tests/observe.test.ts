@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createCache } from '@alembic/foundation/cache';
 import { createObservationChannel, type Fact, type Point } from '@alembic/foundation/observe';
 import { createGate } from '@alembic/foundation-node/gate';
+import { type ProcessOptions, runProcess } from '@alembic/foundation-node/process';
 import { openSqlite } from '@alembic/foundation-node/sqlite';
 import { createWorker } from '@alembic/foundation-node/worker';
 import { describe, expect, test } from 'vitest';
@@ -12,7 +13,7 @@ import { defer, flush } from './helpers.ts';
 const entry = new URL('./fixtures/worker.mjs', import.meta.url);
 const allowed = new Set(['op', 'outcome', 'dispatched', 'waitMs', 'runMs', 'via']);
 
-// 在四个资源模块上各执行一组成功、拒绝、取消和关闭的操作，返回操作数与各操作的结果。
+// 在资源模块上各执行一组成功、拒绝、取消和关闭的操作，返回操作数与各操作的结果。
 async function exercise(onFact?: (fact: Readonly<Fact>) => void) {
   const results: string[] = [];
   const note = (p: Promise<unknown>) =>
@@ -122,6 +123,29 @@ async function exercise(onFact?: (fact: Readonly<Fact>) => void) {
   attempt(() => sqlite.atomic(() => 0)); // CLOSED
   await other.close();
   rmSync(dir, { recursive: true, force: true });
+
+  const proc = (extra: Partial<ProcessOptions>) =>
+    runProcess({
+      file: '/bin/sh',
+      args: ['-c', 'printf hi'],
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      maxOutputBytes: 1024,
+      signal: new AbortController().signal,
+      ...(onFact ? { onFact } : {}),
+      ...extra,
+    });
+  await track(proc({}));
+  await track(proc({ signal: AbortSignal.abort(new Error('cancelled')) }));
+  const stop = new AbortController();
+  const running = track(proc({ args: ['-c', 'sleep 300'], signal: stop.signal }));
+  stop.abort(new Error('cancelled'));
+  await running;
+  await track(proc({ file: '/nonexistent-dir/no-such-binary' }));
+  // 参数不合法也以拒绝报告，不同步抛错。
+  const invalid = proc({ maxOutputBytes: 1.5 });
+  await track(invalid);
+  results.push(`range:${await invalid.catch((e) => e instanceof RangeError)}`);
   await flush();
   return { operations, results };
 }
@@ -140,7 +164,8 @@ const traceId = 'f'.repeat(32);
 describe('observe', () => {
   test('OBS-1 每次操作结束恰好上报一条事实，包括被拒绝和被取消的操作', async () => {
     const facts: Fact[] = [];
-    const { operations } = await exercise((f) => facts.push({ ...f }));
+    const { operations, results } = await exercise((f) => facts.push({ ...f }));
+    expect(results).toContain('range:true');
     expect(facts).toHaveLength(operations);
     const summary = facts.map(
       (f) => `${f.op}:${f.outcome}:${f.dispatched}${f.via ? `:${f.via}` : ''}`
@@ -169,6 +194,15 @@ describe('observe', () => {
       'sqlite.atomic:OUTCOME_UNKNOWN:true',
       'sqlite.atomic:FAILED:false',
       'sqlite.atomic:CLOSED:false',
+      'process.run:OK:true',
+      'process.run:CANCELLED:false',
+      'process.run:CANCELLED:true',
+      'process.run:FAILED:false',
+      'process.run:FAILED:false',
+    ]);
+    // process.run 没有排队，waitMs 恒为 0。
+    expect(facts.filter((f) => f.op === 'process.run').map((f) => f.waitMs)).toEqual([
+      0, 0, 0, 0, 0,
     ]);
   });
 

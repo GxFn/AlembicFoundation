@@ -149,8 +149,13 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | receipts | `prune` 的 `limit` 非正整数 | 抛 `RangeError`。SQLite 把负数 LIMIT 当作不限，会违反 `ONCE-8` |
 | 2026-12-15 | sqlite | Drizzle 对照测试的类型检查 | drizzle-orm 0.45.2 自带声明在 TS 5.9 下有 70 处错误，只对两份对照文件用 `tsconfig.drizzle.json` 跳过库声明检查。适配用到运行时导出、类型标为 internal 的 `mapResultRow`；Drizzle 的 `behavior` 选项被忽略，事务一律经 `atomic()` |
 | 2026-12-15 | process | `process.run` 的事实记什么 | 返回结果一律 `OK`（不论 `end`），取消 `CANCELLED`，无法创建 `FAILED`；`dispatched` 表示进程已创建，`waitMs` 为 0。已写入架构 5.5 |
-| 2026-12-15 | process | 如何确认“组内没有存活的进程” | 终止后每 10 ms 查询 `kill(-pid, 0)`，`ESRCH` 视为结束。实测 macOS 上组内只剩僵尸时返回 `EPERM`，同样视为结束 |
+| 2026-12-15 | process | 如何确认“组内没有存活的进程” | 终止后每 10 ms 查询 `kill(-pid, 0)`，`ESRCH` 视为结束。实测 macOS 上组内只剩僵尸时返回 `EPERM`，同样视为结束（裁定修改：发出 SIGKILL 后不再查询，见下方 `PROC-3` 改写） |
 | 2026-12-15 | process | 正常退出后不占输出流的后台组员 | 不清理。`PROC-3` 只约束取消与超限，`PROC-9` 只约束占用输出流的组员 |
+| 2026-12-15 | process | `runProcess` 参数不合法时同步抛错 | 改为以 `RangeError` 拒绝，事实记 `FAILED`（被拒绝的调用同样上报，`OBS-1`）；签名写出 `ProcessOptions` |
+| 2026-12-15 | process | 脱离进程组的后代占用输出流时调用挂住、取消无效（挑错 p1）；Linux 僵尸组员让查询一直成功 | 改写 `PROC-3`、`PROC-4`、`PROC-9`：终止之后不等输出流关闭，本端管道随即关闭；组在 2 秒内没有结束就发 SIGKILL，之后只等首进程被回收 |
+| 2026-12-15 | process | 描述符耗尽时宿主崩溃；`spawn` 同步抛错时没有事实（挑错 p2、p3） | 改写 `PROC-7`：先注册 `error`，没有 stdio 时不挂监听；同步抛错记 `FAILED` 后原样拒绝 |
+| 2026-12-15 | process | 超限后仍保留数据块；结果引用共享池（挑错 p4、p9） | `PROC-6` 补充：超限后不再保留输出块，`stdout`、`stderr` 复制进恰好大小的 `Uint8Array` |
+| 2026-12-15 | process | macOS 上首进程成为僵尸时的 `EPERM` 分支能否稳定触发 | 能：阻塞事件循环直到首进程成为僵尸再取消，SIGTERM 与 `kill(-pid, 0)` 都得到 `EPERM`。保留并补测试 |
 | 2026-12-15 | git | 设计列出的 `-c` 覆盖挡不住过滤器 | 实测 `status`、`diff-index -p` 会运行 `filter.<名>.clean`/`process`，违反 `GIT-3`。先列出 filter 驱动再逐个清空。代价：LFS 过滤器不运行，见 `design/runtime.md` 第 3 节 |
 | 2026-12-15 | git | 调用方给出的路径与修订 | 全部命令加 `--literal-pathspecs`，修订前加 `--end-of-options` |
 | 2026-12-15 | git | `.git` 目录内或裸仓库算不算“不在工作树内” | 算，`openRepository` 得到 `null` |

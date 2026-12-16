@@ -1,12 +1,21 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { getEventListeners } from 'node:events';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isFault } from '@alembic/foundation/fault';
 import type { Fact } from '@alembic/foundation/observe';
-import { runProcess } from '@alembic/foundation-node/process';
+import { type ProcessOptions, runProcess } from '@alembic/foundation-node/process';
 import { afterAll, describe, expect, test } from 'vitest';
 
 const dir = mkdtempSync(join(tmpdir(), 'alembic-process-'));
@@ -38,7 +47,26 @@ function table() {
 const inGroup = (pgid: number) => table().filter(([, group]) => group === pgid);
 const living = (list: number[]) => table().filter(([pid]) => list.includes(pid));
 
-function sh(script: string, extra: Partial<Parameters<typeof runProcess>[0]> = {}) {
+// PROC-3 只保证返回时组员已退出或已收到 SIGKILL；收到 SIGKILL 的进程由系统随后回收，
+// 没有事件可等，只能查询进程表。等到组为空或 2 秒，返回仍在的组员。
+async function vanished(pgid: number) {
+  const deadline = performance.now() + 2000;
+  let rest = inGroup(pgid);
+  while (rest.length > 0 && performance.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    rest = inGroup(pgid);
+  }
+  return rest;
+}
+
+// 脱离进程组的后代：setsid 后继承 stdout、stderr，写出 "父进程 自己" 两个 pid 后睡眠。
+// waitParent 为真时，先等父进程（首进程）被回收再写出。
+const escapee = (sync: string, waitParent = false) =>
+  `perl -MPOSIX -e 'POSIX::setsid(); my $p = getppid(); ${
+    waitParent ? 'select(undef, undef, undef, 0.01) while kill 0, $p; ' : ''
+  }open(my $f, ">", $ARGV[0]) or die; print $f "$p $$\\n"; close $f; sleep 300' ${sync} &`;
+
+function sh(script: string, extra: Partial<ProcessOptions> = {}) {
   return runProcess({
     file: '/bin/sh',
     args: ['-c', script],
@@ -51,6 +79,32 @@ function sh(script: string, extra: Partial<Parameters<typeof runProcess>[0]> = {
 }
 
 const text = (bytes: Uint8Array) => Buffer.from(bytes).toString('utf8');
+
+// 在独立的 Node 进程里运行 fixtures/process-child.mjs 的一个场景，返回它输出的 JSON 与退出状态。
+const fixture = fileURLToPath(new URL('./fixtures/process-child.mjs', import.meta.url));
+async function child(mode: string, options: { nodeFlags?: string[]; fdLimit?: number } = {}) {
+  const node = [...(options.nodeFlags ?? []), fixture, mode, dir];
+  // stderr 写进文件而不是管道：stderr 是管道时，Node 销毁任何 socket 都会顺带创建 process.stderr
+  // 的句柄，干扰资源检查。环境只传 PATH，不带测试进程自己的设置。
+  const errors = join(dir, `${mode}.stderr`);
+  const fd = openSync(errors, 'w');
+  const stdio: ['ignore', 'pipe', number] = ['ignore', 'pipe', fd];
+  const proc = options.fdLimit
+    ? spawn(
+        '/bin/sh',
+        ['-c', `ulimit -n ${options.fdLimit}; exec "$0" "$@"`, process.execPath, ...node],
+        { env, stdio }
+      )
+    : spawn(process.execPath, node, { env, stdio });
+  started.push(proc.pid!);
+  closeSync(fd);
+  let stdout = '';
+  proc.stdout!.on('data', (chunk) => {
+    stdout += chunk;
+  });
+  const code = await new Promise<number | null>((resolve) => proc.on('close', resolve));
+  return { code, stderr: readFileSync(errors, 'utf8'), value: stdout ? JSON.parse(stdout) : null };
+}
 
 afterAll(() => {
   // 只在断言失败时才会有残留，结束测试自己启动的进程。
@@ -133,8 +187,59 @@ describe('process', () => {
     await expect(run).rejects.toBe(reason);
     // 全部忽略 SIGTERM，只能靠 2 秒后的 SIGKILL 结束。
     expect(performance.now() - t0).toBeGreaterThanOrEqual(1900);
-    expect(inGroup(leader)).toEqual([]);
-    expect(living([leader, holder, quiet])).toEqual([]);
+    expect(await vanished(leader)).toEqual([]);
+  });
+
+  test('PROC-3 先向整组发 SIGTERM；首进程响应后，忽略 SIGTERM、不占输出流的组员仍被终止', async () => {
+    const sync = fifo();
+    const ready = fifo();
+    const marker = join(dir, 'term-marker');
+    const c = new AbortController();
+    // 组员确认已忽略 SIGTERM 后才通知首进程；首进程停在 wait 内建命令里，收到 SIGTERM 立即运行 trap。
+    const run = sh(
+      `trap 'echo term > ${marker}; exit 0' TERM
+       (trap '' TERM; exec sh -c 'echo $$ > "$0"; exec sleep 300' ${ready}) >/dev/null 2>&1 &
+       read quiet < ${ready}
+       echo "$$ $quiet" > ${sync}
+       wait`,
+      { signal: c.signal }
+    );
+    const [leader, quiet] = (await pids(sync)) as [number, number];
+    const t0 = performance.now();
+    c.abort(new Error('stop'));
+    await expect(run).rejects.toThrow('stop');
+    // trap 运行过：首进程先收到的是 SIGTERM，不是 2 秒后的 SIGKILL。
+    expect(readFileSync(marker, 'utf8')).toBe('term\n');
+    // 首进程立刻结束、输出流立刻关闭；这个组员忽略 SIGTERM，要等到 2 秒后的 SIGKILL，调用才能返回。
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(1900);
+    expect(await vanished(leader)).toEqual([]);
+    expect(living([quiet])).toEqual([]);
+  });
+
+  test('PROC-3 脱离进程组的后代占用输出流时，取消仍立即生效，调用不挂住', async () => {
+    const sync = fifo();
+    const c = new AbortController();
+    const run = sh(`${escapee(sync)} sleep 300`, { signal: c.signal });
+    const [leader, escaped] = (await pids(sync)) as [number, number];
+    const reason = new Error('stop');
+    c.abort(reason);
+    await expect(run).rejects.toBe(reason);
+    expect(await vanished(leader)).toEqual([]);
+    // 已知限制：脱离进程组的后代不被清理，测试自己结束它。
+    expect(living([escaped])).toHaveLength(1);
+    process.kill(escaped, 'SIGKILL');
+  });
+
+  test('PROC-3 首进程已退出、尚未被回收时取消（macOS 上组信号得到 EPERM），调用照常结束', async () => {
+    const { code, stderr, value } = await child('zombie');
+    expect(stderr).toBe('');
+    expect(code).toBe(0);
+    // 事件循环阻塞期间首进程停在僵尸状态；取消时本模块还没看到它退出，按运行中取消处理。
+    expect(value).toEqual({
+      stat: expect.stringMatching(/^Z/),
+      rejected: true,
+      facts: ['CANCELLED:true'],
+    });
   });
 
   test('PROC-4 运行中取消以 reason 拒绝；取消到达时首进程已退出则返回真实结果', async () => {
@@ -148,7 +253,7 @@ describe('process', () => {
     const [leader] = (await pids(sync)) as [number];
     c.abort('cancelled');
     await expect(running).rejects.toBe('cancelled');
-    expect(inGroup(leader)).toEqual([]);
+    expect(await vanished(leader)).toEqual([]);
     expect(facts).toMatchObject([{ op: 'process.run', outcome: 'CANCELLED', dispatched: true }]);
 
     // 孙进程占住 stdout，首进程退出后调用还没结束。观察者等首进程被回收（不再是僵尸）
@@ -169,8 +274,21 @@ describe('process', () => {
     const value = await result;
     expect(value.end).toEqual({ kind: 'exit', code: 3 });
     expect(text(value.stdout)).toBe('out\n');
-    expect(inGroup(first)).toEqual([]);
+    expect(await vanished(first)).toEqual([]);
     expect(living([holder])).toEqual([]);
+
+    // 占住 stdout 的是脱离进程组的后代：取消照样立即返回首进程的真实结果。
+    const escapedLate = new AbortController();
+    const reaped = fifo();
+    const escapedResult = sh(`${escapee(reaped, true)} echo out; exit 4`, {
+      signal: escapedLate.signal,
+    });
+    const [, escaped] = (await pids(reaped)) as [number, number];
+    escapedLate.abort(new Error('too late'));
+    const escapedValue = await escapedResult;
+    expect(escapedValue.end).toEqual({ kind: 'exit', code: 4 });
+    expect(text(escapedValue.stdout)).toBe('out\n');
+    process.kill(escaped, 'SIGKILL');
   });
 
   test('PROC-5 end 只反映观察到的事实', async () => {
@@ -186,7 +304,7 @@ describe('process', () => {
     const [leader] = (await pids(sync)) as [number];
     c.abort('stop');
     await expect(run).rejects.toBe('stop');
-    expect(inGroup(leader)).toEqual([]);
+    expect(await vanished(leader)).toEqual([]);
   });
 
   test('PROC-6 输出超限时保留前 maxOutputBytes 字节并终止进程组', async () => {
@@ -207,7 +325,34 @@ describe('process', () => {
     const result = await stubborn;
     expect(result.end).toEqual({ kind: 'output-limit', stream: 'stdout' });
     expect(result.stdout).toEqual(new Uint8Array(100));
-    expect(inGroup(leader)).toEqual([]);
+    expect(await vanished(leader)).toEqual([]);
+  });
+
+  test('PROC-6 输出恰好等于上限不算超限，多一个字节才算', async () => {
+    const exact = await sh('head -c 1000 /dev/zero', { maxOutputBytes: 1000 });
+    expect([exact.end, exact.stdout.length]).toEqual([{ kind: 'exit', code: 0 }, 1000]);
+    const over = await sh('head -c 1001 /dev/zero', { maxOutputBytes: 1000 });
+    expect([over.end, over.stdout.length]).toEqual([
+      { kind: 'output-limit', stream: 'stdout' },
+      1000,
+    ]);
+    const none = await sh('printf x >&2', { maxOutputBytes: 0 });
+    expect([none.end, none.stderr.length]).toEqual([{ kind: 'output-limit', stream: 'stderr' }, 0]);
+  });
+
+  test('PROC-6 stdout、stderr 各自独占缓冲区', async () => {
+    const small = await sh('printf abc; printf de >&2');
+    expect([text(small.stdout), text(small.stderr)]).toEqual(['abc', 'de']);
+    expect([small.stdout.buffer.byteLength, small.stderr.buffer.byteLength]).toEqual([3, 2]);
+    const limited = await sh('head -c 100000 /dev/zero', { maxOutputBytes: 1000 });
+    expect(limited.stdout.buffer.byteLength).toBe(1000);
+  });
+
+  test('PROC-6 超限之后不再保留输出块：写出方忽略 SIGTERM 继续写 64 MB 也不占内存', async () => {
+    const { code, stderr, value } = await child('retain', { nodeFlags: ['--expose-gc'] });
+    expect([code, stderr]).toEqual([0, '']);
+    expect(value).toMatchObject({ end: { kind: 'output-limit', stream: 'stdout' }, size: 1000 });
+    expect(value.retained).toBeLessThan(16 << 20);
   });
 
   test('PROC-7 进程无法创建时原样抛出 Node 的错误', async () => {
@@ -248,6 +393,38 @@ describe('process', () => {
     }
   });
 
+  test('PROC-7 spawn 同步抛出的错误同样以拒绝报告并记 FAILED', async () => {
+    const plain = join(dir, 'plain-file');
+    writeFileSync(plain, 'x');
+    const base = {
+      file: '/bin/echo',
+      env,
+      maxOutputBytes: 1,
+      signal: new AbortController().signal,
+    };
+    const cases = [
+      { options: { ...base, args: [], cwd: plain }, code: 'ENOTDIR' },
+      { options: { ...base, args: ['a\0b'], cwd: dir }, code: 'ERR_INVALID_ARG_VALUE' },
+      { options: { ...base, args: ['x'.repeat(4 << 20)], cwd: dir }, code: 'E2BIG' },
+    ];
+    for (const { options, code } of cases) {
+      const facts: Fact[] = [];
+      let pending: Promise<unknown> | undefined;
+      expect(() => {
+        pending = runProcess({ ...options, onFact: (f) => facts.push(f) });
+      }).not.toThrow();
+      await expect(pending).rejects.toMatchObject({ code });
+      expect(facts).toMatchObject([{ op: 'process.run', outcome: 'FAILED', dispatched: false }]);
+    }
+  });
+
+  test('PROC-7 文件描述符耗尽时以 EMFILE 拒绝并记 FAILED，宿主进程不受影响', async () => {
+    const { code, stderr, value } = await child('emfile', { fdLimit: 64 });
+    expect(stderr).toBe('');
+    expect(code).toBe(0);
+    expect(value).toEqual({ code: 'EMFILE', facts: ['FAILED:false'] });
+  });
+
   test('PROC-8 子进程没有读取 stdin 不会让调用失败', async () => {
     const big = new Uint8Array(4 << 20);
     expect((await sh('exit 0', { input: big })).end).toEqual({ kind: 'exit', code: 0 });
@@ -255,27 +432,43 @@ describe('process', () => {
   });
 
   test('PROC-9 首进程退出而组员占用输出流时，2 秒后终止它们并返回首进程结果，不留监听器和定时器', async () => {
+    // 在独立进程里运行，结束后进程里不应再有任何资源；Vitest 自己的定时器不再干扰判断。
+    const { code, stderr, value } = await child('idle');
+    expect([code, stderr]).toEqual([0, '']);
+    for (const entry of value) {
+      expect(entry).toMatchObject({ listeners: 0, resources: [] });
+    }
+    const outcome = Object.fromEntries(
+      value.map((e: { label: string; end: unknown; error: unknown }) => [e.label, e.end ?? e.error])
+    );
+    expect(outcome).toEqual({
+      exit: { kind: 'exit', code: 0 },
+      holder: { kind: 'exit', code: 5 },
+      escaped: { kind: 'exit', code: 6 },
+      cancel: 'stop',
+      limit: { kind: 'output-limit', stream: 'stdout' },
+      missing: 'ENOENT',
+      'not-dir': 'ENOTDIR',
+    });
+    const holder = value.find((e: { label: string }) => e.label === 'holder');
+    expect(holder.ms).toBeGreaterThanOrEqual(1900);
+    expect(await vanished(Number(holder.stdout))).toEqual([]);
+  });
+
+  test('PROC-9 占用输出流的是脱离进程组的后代时，同样最多约 4 秒返回首进程结果', async () => {
     const signal = new AbortController().signal;
-    // Vitest 自己也有定时器，只能断言本模块没有让定时器变多。
-    const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
-    const before = timers();
     const sync = fifo();
     const t0 = performance.now();
-    const run = sh(`sleep 300 & echo "$$ $!" > ${sync}; echo done; exit 5`, { signal });
-    const [leader, holder] = (await pids(sync)) as [number, number];
+    const run = sh(`${escapee(sync)} echo done; exit 5`, { signal });
+    const [, escaped] = (await pids(sync)) as [number, number];
     const result = await run;
-    expect(performance.now() - t0).toBeGreaterThanOrEqual(1900);
+    const ms = performance.now() - t0;
+    expect([ms >= 1900, ms < 4000]).toEqual([true, true]);
     expect(result.end).toEqual({ kind: 'exit', code: 5 });
     expect(text(result.stdout)).toBe('done\n');
-    expect(inGroup(leader)).toEqual([]);
-    expect(living([holder])).toEqual([]);
     expect(getEventListeners(signal, 'abort')).toEqual([]);
-    expect(timers()).toBeLessThanOrEqual(before);
-
-    // 普通结束同样不留监听器。
-    const quick = new AbortController().signal;
-    await sh('exit 0', { signal: quick });
-    expect(getEventListeners(quick, 'abort')).toEqual([]);
-    expect(timers()).toBeLessThanOrEqual(before);
+    // 已知限制：脱离进程组的后代不被清理，测试自己结束它。
+    expect(living([escaped])).toHaveLength(1);
+    process.kill(escaped, 'SIGKILL');
   });
 });
