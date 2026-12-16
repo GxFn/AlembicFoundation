@@ -10,10 +10,10 @@ const contract = readJson('contract.json');
 const version = readJson('package.json').version;
 const problems = [];
 const names = Object.keys(contract.packages);
-const ids = new Set(Object.values(contract.modules).flatMap((m) => Object.keys(m.contracts)));
 
 // 架构 6.1：catch 子句、.catch() 和带第二个参数的 .then() 必须在所在语句前后或内部的注释里写明契约编号。
-function catchesWithoutContract(file, source) {
+// 编号须属于本模块，或属于 OBS：上报失败隔离是跨模块契约。
+function catchesWithoutContract(file, source, own) {
   const text = source.getFullText();
   const missing = [];
   const commentsOf = (node) => {
@@ -50,9 +50,11 @@ function catchesWithoutContract(file, source) {
           .map(commentsOf)
           .join('\n')
           .match(/\b[A-Z]+-\d+\b/g) ?? [];
-      if (!found.some((id) => ids.has(id))) {
+      if (!found.some((id) => id in own || id in contract.modules.observe.contracts)) {
         const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-        missing.push(`${file}:${line}: error handling without a contract id in its comments`);
+        missing.push(
+          `${file}:${line}: error handling without a contract id of this module in its comments`
+        );
       }
     }
     ts.forEachChild(node, visit);
@@ -85,8 +87,8 @@ function scan(file) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const out = { runtime: [], types: [], faults: [] };
   if (file.endsWith('.ts') && !file.endsWith('.d.ts')) {
-    problems.push(...catchesWithoutContract(file, source));
-    const { maxLines } = contract.modules[file.split('/').pop().replace('.ts', '')];
+    const { maxLines, contracts } = contract.modules[file.split('/').pop().replace('.ts', '')];
+    problems.push(...catchesWithoutContract(file, source, contracts));
     const lines = codeLines(text);
     if (!(lines <= maxLines)) {
       problems.push(`${file}: ${lines} code lines exceed budget ${maxLines}; trim first (6.1)`);

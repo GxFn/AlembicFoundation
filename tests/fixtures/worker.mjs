@@ -22,11 +22,17 @@ serveWorker((init = {}) => {
         }
         case 'throw':
           throw Object.assign(new RangeError('bad input'), { code: 'E_BAD' });
+        case 'throwObjectCode':
+          throw Object.assign(new Error('object code'), { code: { f() {} } });
+        case 'throwNumericCode':
+          throw Object.assign(new Error('numeric code'), { code: 7 });
         case 'exit':
           process.exit(3);
           break;
         case 'promise':
           return Promise.resolve(1);
+        case 'function':
+          return { id: request.id, run() {} };
         default:
           return seen.length;
       }

@@ -8,7 +8,7 @@
 
 | 阶段 | 内容 | 契约定义 | 依赖 | 状态 |
 |---|---|---|---|---|
-| M1 | 九个基础模块 | `architecture.md` 第 5 节 | 无 | 已实现，独立评审中 |
+| M1 | 九个基础模块 | `architecture.md` 第 5 节 | 无 | 已完成 |
 | M2 | `foundation-node/sqlite`、`/receipts` | `design/storage.md` | M1 | 待开始 |
 | M3 | `foundation-node/journal` | `design/journal.md` | M2 | 待开始 |
 | M4 | `foundation-node/process`、`/git`、`/input` | `design/runtime.md` | M1 | 待开始 |
@@ -39,7 +39,7 @@ Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第
 - **输入**：现有实现、独立评审报告。
 - **产出**：评审中已复现的缺陷全部修复，每个缺陷有一条回归测试。
 - **验收**：`npm run check` 通过；CI 在 macOS 与 Linux 上都实际跑通（需要用户同意首次推送）。
-- **已知待修**：`gate` 在登记名额之前就同步执行 `work`。`work` 内同步再次提交会突破 `concurrency`（违反 `GATE-1`），在 `work` 内同步调用 `close()` 会提前返回（违反 `GATE-6`）。
+- 评审缺陷已修复。
 
 ### M2 sqlite 与 receipts
 
@@ -137,3 +137,8 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | search | 历史决策曾要求向量统一使用 USearch | 首版改为零依赖精确计算，依据见 `design/search.md` 第 4 节 |
 | 2026-12-15 | input | 录制与重放是否迁入 Foundation | 留在 Core，只迁入安全读取 |
 | 2026-12-15 | language | 是否设集中的工具链探测模块 | 不设，由各适配器包导出 `probe()` |
+| 2026-12-15 | observe | 未知字段是拒绝还是丢弃 | 丢弃。类型已阻止误传，白名单保证不会写出，`OBS-4` 已改写 |
+| 2026-12-15 | context | 是否冻结传入值 | 不冻结、不复制。展开再冻结会丢掉类实例的方法，只读由类型表达，`CTX-1` 已改写 |
+| 2026-12-15 | worker | 回复无法复制时怎么办 | 与返回 Promise 合并为 `WORKER-9`，删除专门的 Promise 检查，由复制失败自然触发 |
+| 2026-12-15 | map | 回调 `throw undefined` 时首个原因变成 AbortError | 不处理。没有实际调用方会这样做 |
+| 2026-12-15 | worker | 错误对象的 getter 会抛错 | 不处理，线程终止即可。代码字段为对象的情形真实存在，按 `WORKER-4` 省略 |

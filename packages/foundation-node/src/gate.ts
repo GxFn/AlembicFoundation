@@ -35,7 +35,7 @@ export function createGate(options: GateOptions): Gate {
     throw new RangeError('invalid gate capacity');
   }
   const queue = new Set<Waiting>(); // Set 保持插入顺序，删除为 O(1)
-  const active = new Set<Promise<unknown>>();
+  const active = new Set<Promise<void>>(); // 每个运行中的工作一项，工作结束时兑现
   let closing: Promise<void> | undefined;
 
   const report = (fact: Fact) => {
@@ -80,24 +80,24 @@ export function createGate(options: GateOptions): Gate {
     const item: Waiting = {
       start() {
         signal?.removeEventListener('abort', onAbort);
+        // GATE-1、GATE-6：先占名额再调用工作，工作同步再次提交或调用 close() 时都能看到它。
+        const ended = Promise.withResolvers<void>();
+        active.add(ended.promise);
         const began = performance.now();
-        const job = (async () => restore(() => work(signal)))();
-        // 名额在工作真正结束时才归还；已开始的工作不因调用方取消提前结束。
-        active.add(job);
         const end = (outcome: Outcome) => {
-          active.delete(job);
-          const done = performance.now();
+          active.delete(ended.promise);
+          ended.resolve();
           report({
             op: 'gate.run',
             outcome,
             dispatched: true,
             waitMs: began - submitted,
-            runMs: done - began,
+            runMs: performance.now() - began,
           });
           pump();
         };
-        // GATE-1：成功或失败都在工作真正结束时归还名额，错误原样交给调用方。
-        job.then(
+        // GATE-1：名额在工作真正结束时才归还，已开始的工作不因调用方取消提前结束，错误原样交给调用方。
+        (async () => restore(() => work(signal)))().then(
           (value) => {
             end('OK');
             resolve(value);
@@ -144,11 +144,13 @@ export function createGate(options: GateOptions): Gate {
     },
     close() {
       if (!closing) {
-        for (const item of queue) {
+        // OBS-1、GATE-6：先标记关闭并取空队列再逐个通知，通知期间重入的 close() 与 run() 都看到已关闭。
+        closing = Promise.all(active).then(() => {});
+        const waiting = [...queue];
+        queue.clear();
+        for (const item of waiting) {
           item.fail(new Fault('CLOSED', 'gate closed'), 'CLOSED');
         }
-        queue.clear();
-        closing = Promise.allSettled([...active]).then(() => {});
       }
       return closing;
     },

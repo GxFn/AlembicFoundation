@@ -98,6 +98,17 @@ describe('worker', () => {
     await worker.close();
   });
 
+  test('WORKER-4 代码不是字符串或数字时 cause 省略代码，线程继续服务', async () => {
+    const worker = open();
+    const error = await worker.run({ kind: 'throwObjectCode' }).catch((e) => e);
+    expect(isFault(error, 'HANDLER_FAILED')).toBe(true);
+    expect(error.cause).toStrictEqual({ name: 'Error', message: 'object code' });
+    const numeric = await worker.run({ kind: 'throwNumericCode' }).catch((e) => e);
+    expect(numeric.cause).toStrictEqual({ name: 'Error', message: 'numeric code', code: 7 });
+    expect((await worker.run({ id: 3, kind: 'echo' })).seen).toEqual([undefined, undefined, 3]);
+    await worker.close();
+  });
+
   test('WORKER-5 派发后线程退出，该请求 OUTCOME_UNKNOWN，排队的 CLOSED', async () => {
     const worker = open();
     const held = hold(worker);
@@ -106,7 +117,10 @@ describe('worker', () => {
     const queued = worker.run({ kind: 'echo' });
     held.release();
     await held.result;
-    await expect(exit).rejects.toSatisfy((e) => isFault(e, 'OUTCOME_UNKNOWN'));
+    const error = await exit.catch((e) => e);
+    expect(isFault(error, 'OUTCOME_UNKNOWN')).toBe(true);
+    expect(error.cause).toBeInstanceOf(Error);
+    expect(error.cause.message).toMatch(/code 3/);
     await expect(queued).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
     await expect(worker.run({ kind: 'echo' })).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
   });
@@ -161,12 +175,14 @@ describe('worker', () => {
     await worker.close();
   });
 
-  test('WORKER-9 handle 返回 Promise 时线程终止，该请求 OUTCOME_UNKNOWN', async () => {
-    const worker = open();
-    await expect(worker.run({ kind: 'promise' })).rejects.toSatisfy((e) =>
-      isFault(e, 'OUTCOME_UNKNOWN')
-    );
-    await expect(worker.run({ kind: 'echo' })).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
-    await expect(worker.close()).rejects.toThrow();
+  test('WORKER-9 handle 返回无法复制的值时线程终止，该请求 OUTCOME_UNKNOWN', async () => {
+    for (const kind of ['promise', 'function']) {
+      const worker = open();
+      const error = await worker.run({ kind }).catch((e) => e);
+      expect(isFault(error, 'OUTCOME_UNKNOWN'), kind).toBe(true);
+      expect(error.cause, kind).toBeInstanceOf(Error);
+      await expect(worker.run({ kind: 'echo' })).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
+      await expect(worker.close()).rejects.toThrow();
+    }
   });
 });

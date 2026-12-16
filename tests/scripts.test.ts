@@ -128,6 +128,17 @@ describe('check scripts fail on injected violations', () => {
     );
   });
 
+  test('boundaries rejects a contract id that belongs to another module', () => {
+    proves(
+      'boundaries.mjs',
+      (dir) =>
+        edit(dir, 'packages/foundation-node/src/gate.ts', (t) =>
+          t.replace('// OBS-3：观测失败不能影响操作结果。', '// CACHE-1')
+        ),
+      /gate\.ts:\d+: error handling without a contract id of this module/
+    );
+  });
+
   test('boundaries rejects a module over its line budget', () => {
     proves(
       'boundaries.mjs',
@@ -141,6 +152,21 @@ describe('check scripts fail on injected violations', () => {
       'contracts.mjs',
       (dir) => edit(dir, 'tests/cache.test.ts', (t) => t.replace("test('CACHE-4 ", "test('")),
       /no test title: CACHE-4/
+    );
+  });
+
+  test('contracts does not count skipped, todo or failing-expected tests', () => {
+    proves(
+      'contracts.mjs',
+      (dir) =>
+        edit(dir, 'tests/cache.test.ts', (t) =>
+          t
+            .replace("test('CACHE-4 ", "test.skip('CACHE-4 ")
+            .replace("test('CACHE-1 ", "test.fails('CACHE-1 ")
+            .concat("test.todo('CACHE-9 todo');\n")
+            .replace(/test\('CACHE-9 [^']*'/, "test('")
+        ),
+      /no test title: CACHE-1, CACHE-4, CACHE-9/
     );
   });
 

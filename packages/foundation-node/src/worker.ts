@@ -99,7 +99,10 @@ export function createWorker<Req, Res>(options: WorkerOptions): SerialWorker<Req
     accepting = false;
     ending = true;
     failure ??= new Error(`worker exited with code ${code}`);
-    active?.settle('OUTCOME_UNKNOWN', new Fault('OUTCOME_UNKNOWN', 'worker exited after dispatch'));
+    active?.settle(
+      'OUTCOME_UNKNOWN',
+      new Fault('OUTCOME_UNKNOWN', 'worker exited after dispatch', { cause: failure })
+    );
     active = undefined;
     for (const item of queue.splice(0)) {
       item.settle('CLOSED', closed());
@@ -198,15 +201,13 @@ export function serveWorker<Init, Req, Res>(
     try {
       value = handler.handle(message.body);
     } catch (error) {
-      // WORKER-4：handle 抛错转为 HANDLER_FAILED，只带名称、消息和代码，线程继续服务。
+      // WORKER-4：handle 抛错转为 HANDLER_FAILED，只带名称、消息和字符串或数字代码，线程继续服务。
       const { name, message: text, code } = Object(error);
-      port.postMessage({ error: { name, message: text ?? String(error), code } });
+      const kept = typeof code === 'string' || typeof code === 'number' ? { code } : {};
+      port.postMessage({ error: { name, message: text ?? String(error), ...kept } });
       return;
     }
-    if (typeof (value as { then?: unknown })?.then === 'function') {
-      throw new TypeError('worker handle must be synchronous'); // WORKER-9：终止线程
-    }
-    port.postMessage({ value });
+    port.postMessage({ value }); // WORKER-9：Promise 等无法复制的值在这里抛错，线程终止
   });
   port.postMessage({ ready: true });
 }

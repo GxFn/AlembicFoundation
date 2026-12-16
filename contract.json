@@ -74,7 +74,7 @@
         "OBS-1": "每次操作结束恰好上报一条事实，包括被拒绝和被取消的操作",
         "OBS-2": "事实只含规定字段，不含键、请求内容、返回值或错误文本",
         "OBS-3": "onFact 抛错不影响操作结果，不传 onFact 时行为相同",
-        "OBS-4": "通道只转发白名单字段，未知字段和非法标识被拒绝并计数",
+        "OBS-4": "通道只转发白名单字段，未知字段被丢弃，非法标识或时间被拒绝并计数",
         "OBS-5": "接收端阻塞时待投递数不超过 maxPending，超出计入 dropped",
         "OBS-6": "close 停止接纳，等待已接纳记录投递结束，返回最终计数"
       }
@@ -82,11 +82,11 @@
     "context": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/context",
-      "maxLines": 17,
+      "maxLines": 15,
       "imports": ["node:async_hooks"],
       "faults": [],
       "contracts": {
-        "CTX-1": "并发异步调用各自读到自己的值，值被浅冻结",
+        "CTX-1": "并发异步调用各自读到自己传入的值，值原样传递，不复制、不冻结",
         "CTX-2": "两个实例互不影响"
       }
     },
@@ -131,12 +131,12 @@
         "WORKER-1": "请求按提交顺序逐个执行，容量含运行与排队，超出得到 BUSY",
         "WORKER-2": "线程就绪后才派发，初始化失败时所有请求得到带原因的 CLOSED",
         "WORKER-3": "取消排队请求立即生效，已派发请求得到真实结果",
-        "WORKER-4": "handle 抛错得到带名称、消息和代码的 HANDLER_FAILED，线程继续服务",
-        "WORKER-5": "派发后线程退出，该请求得到 OUTCOME_UNKNOWN，排队的得到 CLOSED",
+        "WORKER-4": "handle 抛错得到 HANDLER_FAILED，cause 只含名称、消息和字符串或数字代码，线程继续服务",
+        "WORKER-5": "派发后线程退出，该请求得到以退出原因为 cause 的 OUTCOME_UNKNOWN，排队的得到 CLOSED",
         "WORKER-6": "close 处理完已接纳请求再执行 handle 方 close，异常退出时 close 拒绝",
         "WORKER-7": "terminate 立即终止线程并等待退出，不视为异常",
         "WORKER-8": "请求在提交时复制",
-        "WORKER-9": "handle 返回 Promise 时线程终止，该请求得到 OUTCOME_UNKNOWN"
+        "WORKER-9": "handle 返回 Promise 或其他无法复制的值时线程终止，该请求得到 OUTCOME_UNKNOWN"
       }
     }
   }

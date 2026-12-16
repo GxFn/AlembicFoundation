@@ -172,16 +172,17 @@ export function createCache<T>(options: CacheOptions<T>): Cache<T> {
     },
     close() {
       if (!closing) {
+        // CACHE-8：先标记关闭，通知等待者和取消加载时同步发起的读取也得到 CLOSED。
+        const pending = [...loads];
+        closing = Promise.allSettled(pending.map((entry) => entry.promise)).then(() => {});
         entries.clear();
         current.clear();
-        const pending = [...loads];
         for (const entry of pending) {
           for (const onClose of [...entry.waiters]) {
             onClose();
           }
           entry.controller.abort(new Fault('CLOSED', 'cache closed'));
         }
-        closing = Promise.allSettled(pending.map((entry) => entry.promise)).then(() => {});
       }
       return closing;
     },

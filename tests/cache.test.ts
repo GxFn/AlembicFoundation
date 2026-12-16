@@ -241,6 +241,34 @@ describe('cache', () => {
     await cache.close();
   });
 
+  test('CACHE-8 close 通知等待者和取消加载期间发起的读取也得到 CLOSED', async () => {
+    const late: Promise<unknown>[] = [];
+    const reread = () => late.push(cache.get('b'));
+    const cache = createCache({
+      max: 10,
+      ttlMs: 1000,
+      // 宿主在加载被取消时再读一次，然后结束加载。
+      load: (key: string, signal: AbortSignal) =>
+        new Promise<string>((_, reject) =>
+          signal.addEventListener('abort', () => {
+            reread();
+            reject(signal.reason);
+          })
+        ),
+      onFact: (f) => f.outcome === 'CLOSED' && f.dispatched && reread(),
+    });
+    const waiting = cache.get('a');
+    await flush();
+    const closing = cache.close();
+    await expect(waiting).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
+    expect(late).toHaveLength(2);
+    for (const read of late) {
+      await expect(read).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
+    }
+    await closing;
+    expect(cache.size).toBe(0);
+  });
+
   test('CACHE-9 条目从加载完成时起计 ttlMs，过期后不返回旧值', async () => {
     let clock = 0;
     const { calls, load } = controlled<string>();

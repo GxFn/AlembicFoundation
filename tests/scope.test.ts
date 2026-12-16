@@ -7,11 +7,18 @@ import { defer, flush, settledState } from './helpers.ts';
 const closed = (e: unknown) => isFault(e, 'CLOSED');
 
 describe('context', () => {
-  test('CTX-1 并发异步调用各自读到自己的值，值被浅冻结', async () => {
-    const ctx = createContext<{ id: string; tags: string[] }>();
+  test('CTX-1 并发异步调用各自读到自己传入的值，值原样传递', async () => {
+    class Request {
+      constructor(readonly id: string) {}
+      describe() {
+        return `req:${this.id}`;
+      }
+    }
+    const ctx = createContext<Request>();
     const gates = [defer(), defer()];
+    const values = [new Request('r0'), new Request('r1')];
     const read = (i: number) =>
-      ctx.run({ id: `r${i}`, tags: [] }, async () => {
+      ctx.run(values[i]!, async () => {
         await gates[i]!.promise;
         return ctx.current();
       });
@@ -20,15 +27,10 @@ describe('context', () => {
     gates[1]!.resolve();
     gates[0]!.resolve();
     const [ra, rb] = await Promise.all([a, b]);
-    expect(ra?.id).toBe('r0');
-    expect(rb?.id).toBe('r1');
-    expect(Object.isFrozen(ra)).toBe(true);
-    expect(Object.isFrozen(ra?.tags)).toBe(false);
-    const values = { id: 'x', tags: [] };
-    ctx.run(values, () => {
-      values.id = 'changed';
-      expect(ctx.current()?.id).toBe('x');
-    });
+    expect(ra).toBe(values[0]);
+    expect(rb).toBe(values[1]);
+    expect(ra?.describe()).toBe('req:r0');
+    expect(Object.isFrozen(ra)).toBe(false);
     expect(ctx.current()).toBeUndefined();
   });
 

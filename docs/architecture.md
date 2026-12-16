@@ -201,13 +201,13 @@ type FactSink = (fact: Readonly<Fact>) => void;
 - `OBS-2` 事实只含上述字段，不含键、请求内容、返回值或错误文本。
 - `OBS-3` `onFact` 抛错不影响操作结果。不传 `onFact` 时行为完全相同。
 
-结果取值规则：模块自身作出的决定用对应错误码；调用方已取消时用 `CANCELLED`；其余由工作或加载抛出的错误一律用 `FAILED`，即使它本身是 Fault，否则嵌套使用时内层的 `BUSY` 会被外层重复计数。`worker.run` 的 `HANDLER_FAILED` 属于模块自身的决定。
+结果取值规则：模块自身作出的决定用对应错误码；调用方已取消时用 `CANCELLED`；其余由工作或加载抛出的错误一律用 `FAILED`，即使它本身是 Fault，否则嵌套使用时内层的 `BUSY` 会被外层重复计数。`worker.run` 的 `HANDLER_FAILED` 属于模块自身的决定。`cache.load` 只要是被取消的就记 `CANCELLED`，不区分由最后一个等待者离开还是由 `close()` 引起。
 
 `cache.get` 的 `dispatched` 表示读取已被接纳，`waitMs` 是总耗时，`runMs` 为 0。加载耗时由 `cache.load` 上报。
 
 `createObservationChannel` 沿用原型 v0.3 的设计，作为宿主侧的有界接收端：单次运行一个实例，限定允许的操作名，重建白名单对象，容量满时丢弃并计数。它的结果类型改用上面的 `Outcome`。
 
-- `OBS-4` 通道只转发白名单字段，未知字段和非法标识被拒绝并计数。
+- `OBS-4` 通道只转发白名单字段，未知字段被丢弃、不会写出。标识或时间不合法的记录被拒绝并计入 `rejected`。
 - `OBS-5` 接收端阻塞时，待投递数不超过 `maxPending`，超出的记录计入 `dropped`。
 - `OBS-6` `close()` 停止接纳，等待已接纳记录投递结束，返回最终计数。
 
@@ -222,7 +222,7 @@ function createContext<C extends object>(): {
 };
 ```
 
-- `CTX-1` 并发的异步调用各自读到自己的值，值被浅冻结。
+- `CTX-1` 并发的异步调用各自读到自己传入的值。值原样传递，不复制、不冻结。
 - `CTX-2` 两个实例互不影响。
 
 上下文只用于关联和诊断，不能当作授权凭据。
@@ -245,7 +245,7 @@ function createScope(): Scope;
 ```
 
 - `SCOPE-1` `close()` 同步地让自身和所有后代停止接纳，之后的调用得到 `CLOSED`。
-- `SCOPE-2` 释放顺序固定：后代先关闭，在途工作结束，再按取得顺序的逆序释放资源。
+- `SCOPE-2` 释放顺序固定：后代先关闭，在途工作结束，再按取得顺序的逆序释放资源。同级的子作用域同时关闭，先后不作保证；有先后要求时使用嵌套。
 - `SCOPE-3` 单项释放失败不影响其余释放。错误由 `close()` 报告，多个错误合并为 AggregateError。
 - `SCOPE-4` 重复或并发调用 `close()` 得到同一个结果，释放只执行一次。
 - `SCOPE-5` `acquire()` 打开资源途中若开始关闭，资源仍会被释放，调用方得到 `CLOSED`。
@@ -269,14 +269,14 @@ function createGate(options: {
 }): Gate;
 ```
 
-- `GATE-1` 同时执行的工作不超过 `concurrency`。名额在工作真正结束时才归还，调用方取消不会提前归还。
+- `GATE-1` 同时执行的工作不超过 `concurrency`，工作在同步阶段再次提交时也不例外。名额在工作真正结束时才归还，调用方取消不会提前归还。
 - `GATE-2` 等待数已达 `maxPending` 时立即返回 `BUSY`，工作不被调用。
 - `GATE-3` 取消排队项时立即以取消原因拒绝并让出位置，工作不被调用。工作开始后再取消，调用方仍等到工作的真实结果。
 - `GATE-4` 排队项按提交顺序开始。
 - `GATE-5` 工作在提交者的异步上下文中运行。
 - `GATE-6` `close()` 后新提交和排队项得到 `CLOSED`，并等待运行中的工作结束。可重复调用。
 
-同一个受限资源共用一个 Gate，划分依据是实际的服务端、部署和配额主体。持有名额的工作不得再等待同一个 Gate，否则会死锁。
+同一个受限资源共用一个 Gate，划分依据是实际的服务端、部署和配额主体。持有名额的工作不得再等待同一个 Gate，否则会死锁。内层也需要限流时，使用另一个 Gate。
 
 ### 5.9 worker
 
@@ -299,12 +299,12 @@ function serveWorker<Init, Req, Res>(
 - `WORKER-1` 请求按提交顺序逐个执行。容量包含运行中和排队中的请求，超出得到 `BUSY`。
 - `WORKER-2` 线程初始化完成后才派发。初始化失败时，所有请求得到带原因的 `CLOSED`。
 - `WORKER-3` 取消排队中的请求立即生效。已派发的请求不因取消提前结束，调用方得到真实结果。
-- `WORKER-4` `handle` 抛错得到 `HANDLER_FAILED`，`cause` 含错误的名称、消息和代码，线程继续服务后续请求。
-- `WORKER-5` 线程在请求派发后退出，该请求得到 `OUTCOME_UNKNOWN`，仍在排队的得到 `CLOSED`。
-- `WORKER-6` `close()` 停止接纳，处理完已接纳的请求，再执行 `handle` 方的 `close`。线程异常退出时 `close()` 以普通 Error 拒绝，`cause` 为退出原因。
+- `WORKER-4` `handle` 抛错得到 `HANDLER_FAILED`，线程继续服务后续请求。`cause` 只含名称、消息和代码，代码不是字符串或数字时省略。
+- `WORKER-5` 线程在请求派发后退出，该请求得到 `OUTCOME_UNKNOWN`，`cause` 为退出原因，仍在排队的得到 `CLOSED`。
+- `WORKER-6` `close()` 停止接纳，处理完已接纳的请求，再执行 `handle` 方的 `close`。它不设期限，线程里遗留的句柄会让它一直等待，到期由宿主调用 `terminate()`。线程异常退出时 `close()` 以普通 Error 拒绝，`cause` 为退出原因。
 - `WORKER-7` `terminate()` 立即终止线程并等待其退出，不视为异常。
 - `WORKER-8` 请求在提交时复制，提交后修改原对象不影响执行。
-- `WORKER-9` `handle` 返回 Promise 属于编程错误，线程终止，该请求得到 `OUTCOME_UNKNOWN`。
+- `WORKER-9` `handle` 必须同步返回可复制的值。返回 Promise 或其他无法复制的值属于编程错误，线程终止，该请求得到 `OUTCOME_UNKNOWN`。
 
 线程不继承父进程的环境变量，需要的变量由 `env` 显式传入。线程隔离状态和阻塞，不构成权限隔离。入口必须是宿主选定的本地文件。
 

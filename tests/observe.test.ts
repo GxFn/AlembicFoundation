@@ -117,6 +117,79 @@ describe('observe', () => {
     ]);
   });
 
+  test('OBS-1 取消、加载取消和线程退出各恰好上报一条事实', async () => {
+    const facts: string[] = [];
+    const onFact = (f: Readonly<Fact>) =>
+      facts.push(`${f.op}:${f.outcome}:${f.dispatched}${f.via ? `:${f.via}` : ''}`);
+
+    // Gate：工作开始后调用方取消，工作随之以取消原因结束。
+    const gate = createGate({ concurrency: 1, maxPending: 0, onFact });
+    const started = new AbortController();
+    const running = gate.run(
+      (signal) =>
+        new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason))),
+      { signal: started.signal }
+    );
+    started.abort(new Error('cancel'));
+    await running.catch(() => {});
+    expect(facts.splice(0)).toEqual(['gate.run:CANCELLED:true']);
+
+    // Cache：唯一的等待者取消，加载随之被取消。
+    const cache = createCache({
+      max: 1,
+      ttlMs: 1000,
+      load: (_key: string, signal: AbortSignal) =>
+        new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+      onFact,
+    });
+    const leaving = new AbortController();
+    const reading = cache.get('a', { signal: leaving.signal });
+    await flush();
+    leaving.abort(new Error('cancel'));
+    await reading.catch(() => {});
+    await flush();
+    expect(facts.splice(0)).toEqual([
+      'cache.get:CANCELLED:true:loaded',
+      'cache.load:CANCELLED:true',
+    ]);
+
+    // Worker：排队请求被取消；派发后线程退出，排队的请求得到 CLOSED。
+    const worker = createWorker<{ kind: string }, unknown>({ entry, capacity: 3, onFact });
+    const exiting = worker.run({ kind: 'exit' });
+    const queued = new AbortController();
+    const cancelled = worker.run({ kind: 'echo' }, { signal: queued.signal });
+    const stranded = worker.run({ kind: 'echo' });
+    queued.abort(new Error('cancel'));
+    await Promise.allSettled([exiting, cancelled, stranded]);
+    await worker.close().catch(() => {});
+    expect(facts).toEqual([
+      'worker.run:CANCELLED:false',
+      'worker.run:OUTCOME_UNKNOWN:true',
+      'worker.run:CLOSED:false',
+    ]);
+  });
+
+  test('OBS-1 gate.close 期间 onFact 再次 close 不重复上报', async () => {
+    const outcomes: string[] = [];
+    const gate = createGate({
+      concurrency: 1,
+      maxPending: 2,
+      onFact: (f) => {
+        outcomes.push(f.outcome);
+        if (f.outcome === 'CLOSED') {
+          void gate.close();
+        }
+      },
+    });
+    const hold = defer();
+    const running = gate.run(() => hold.promise);
+    const queued = [gate.run(() => 1), gate.run(() => 2)];
+    const closing = gate.close();
+    hold.resolve();
+    await Promise.allSettled([running, ...queued, closing]);
+    expect(outcomes).toEqual(['CLOSED', 'CLOSED', 'OK']);
+  });
+
   test('OBS-2 事实只含规定字段，不含键、请求内容、返回值或错误文本', async () => {
     const facts: Readonly<Fact>[] = [];
     await exercise((f) => facts.push(f));
@@ -141,7 +214,7 @@ describe('observe', () => {
     expect(throwing.results).toEqual(plain.results);
   });
 
-  test('OBS-4 通道只转发白名单字段，未知字段和非法标识被拒绝并计数', async () => {
+  test('OBS-4 通道只转发白名单字段，未知字段被丢弃，非法标识被拒绝并计数', async () => {
     const written: unknown[] = [];
     const channel = createObservationChannel<string>({
       traceId,

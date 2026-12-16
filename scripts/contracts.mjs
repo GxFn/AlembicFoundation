@@ -24,20 +24,35 @@ for (const [name, mod] of Object.entries(readJson('contract.json').modules)) {
   }
 }
 
-// 只认 test(...) / it(...) 的标题，注释或普通字符串里的编号不算覆盖。
+// 只认会真正执行的 test(...) / it(...)：直接调用、带回调、选项里没有 skip/todo/fails，
+// 外层 describe 也没有修饰。注释、普通字符串和 test.skip 等修饰调用里的编号都不算覆盖。
+const skipped = new Set(['skip', 'todo', 'fails']);
 const testIds = new Set();
 for (const file of walk(join(root, 'tests'), (p) => p.endsWith('.test.ts'))) {
   const source = ts.createSourceFile(file, read(rel(file)), ts.ScriptTarget.Latest, true);
   const visit = (node) => {
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
-      const name = ts.isIdentifier(callee)
-        ? callee.text
-        : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
-          ? callee.expression.text
-          : '';
-      const title = node.arguments[0];
-      if ((name === 'test' || name === 'it') && title && ts.isStringLiteralLike(title)) {
+      if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+        if (['describe', 'test', 'it'].includes(callee.expression.text)) {
+          return; // 修饰调用：不计入，也不看其中嵌套的测试
+        }
+      }
+      const [title, ...rest] = node.arguments;
+      const runs =
+        rest.some((a) => ts.isFunctionLike(a)) &&
+        !rest.some(
+          (a) =>
+            ts.isObjectLiteralExpression(a) &&
+            a.properties.some((p) => p.name && skipped.has(p.name.getText(source)))
+        );
+      if (
+        ts.isIdentifier(callee) &&
+        (callee.text === 'test' || callee.text === 'it') &&
+        title &&
+        ts.isStringLiteralLike(title) &&
+        runs
+      ) {
         for (const m of title.text.matchAll(pattern)) {
           testIds.add(m[0]);
         }

@@ -43,6 +43,17 @@ describe('gate', () => {
     expect([gate.running, gate.pending]).toEqual([0, 0]);
   });
 
+  test('GATE-1 工作在同步阶段再次提交时也不超过 concurrency', async () => {
+    const gate = createGate({ concurrency: 1, maxPending: 0 });
+    let inner: Promise<unknown> | undefined;
+    const outer = gate.run(() => {
+      inner = gate.run(() => 'inner');
+      return 'outer';
+    });
+    await expect(inner).rejects.toSatisfy((e) => isFault(e, 'BUSY'));
+    expect(await outer).toBe('outer');
+  });
+
   test('GATE-2 等待数已达 maxPending 时立即 BUSY，工作不被调用', async () => {
     const { started, work } = works();
     const gate = createGate({ concurrency: 1, maxPending: 1 });
@@ -122,6 +133,22 @@ describe('gate', () => {
     expect(closing.done).toBe(true);
     expect(started).toEqual([1]);
     await gate.close();
+  });
+
+  test('GATE-6 在工作内调用 close 仍等待该工作结束', async () => {
+    const { finish, work } = works();
+    const gate = createGate({ concurrency: 1, maxPending: 0 });
+    let closing: ReturnType<typeof settledState> | undefined;
+    const running = gate.run(() => {
+      closing = settledState(gate.close());
+      return work(1)();
+    });
+    await flush();
+    expect(closing?.done).toBe(false);
+    finish.get(1)!();
+    expect(await running).toBe(1);
+    await flush();
+    expect(closing?.done).toBe(true);
   });
 
   test('GATE-1 GATE-2 GATE-3 GATE-4 随机操作与队列模型对照（固定种子）', async () => {
