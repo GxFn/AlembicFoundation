@@ -1031,6 +1031,59 @@ describe('search', () => {
       'a',
     ]);
     expect(ids(index.search({ terms: ['cache'], limit: 1, weights: { body: 10 } }))).toEqual(['b']);
+
+    // 只取自有属性：继承来的值不算，取到的值须为有限的非负数。
+    const inherited = Object.create({ title: 10 }) as { title: number };
+    expect(index.search({ terms: ['cache'], limit: 20, weights: inherited })).toEqual(
+      index.search({ terms: ['cache'], limit: 20 })
+    );
+    for (const value of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      -1e-9,
+    ]) {
+      expect(
+        () => index.search({ terms: ['cache'], limit: 5, weights: { body: value } }),
+        String(value)
+      ).toThrow(RangeError);
+    }
+    for (const value of [undefined, '2', null]) {
+      const weights = { title: value } as unknown as { title: number };
+      expect(() => index.search({ terms: ['cache'], limit: 5, weights }), String(value)).toThrow(
+        RangeError
+      );
+    }
+  });
+
+  test('FTS-3 字段名与 Object.prototype 的成员同名时，weights 缺省或只给出其他字段都按 1 计算', () => {
+    const connection = open();
+    const fields = ['constructor', 'toString', '__proto__', 'body'] as const;
+    const index = openTextIndexes(connection, { name: 'kb' }).use({
+      fields,
+      tokenizerVersion: 't',
+    });
+    const terms = (values: string[]) =>
+      Object.fromEntries(fields.map((field, i) => [field, [values[i]!]])) as Record<
+        (typeof fields)[number],
+        string[]
+      >;
+    index.put({ id: 'a', revision: 'r1', terms: terms(['x', 'y', 'z', 'w']) });
+    index.put({ id: 'b', revision: 'r1', terms: terms(['y', 'x', 'w', 'z']) });
+    index.markReady();
+    // TypeScript 会拿 Object.prototype 的成员检查这些可选属性，只能断言类型。
+    const weights = (value: object) => value as Partial<Record<(typeof fields)[number], number>>;
+    const plain = index.search({ terms: ['x', 'z'], limit: 5 });
+    expect(ids(plain)).toEqual(['a', 'b']);
+    expect(index.search({ terms: ['x', 'z'], limit: 5, weights: {} })).toEqual(plain);
+    expect(index.search({ terms: ['x', 'z'], limit: 5, weights: weights({ body: 1 }) })).toEqual(
+      plain
+    );
+    // 给出的同名字段照常生效。
+    expect(
+      ids(index.search({ terms: ['x'], limit: 5, weights: weights({ toString: 5 }) }))
+    ).toEqual(['b', 'a']);
   });
 
   test('VEC-1 向量长度等于 dimension、分量有限且范数大于 0，否则抛 TypeError 且不写入', () => {

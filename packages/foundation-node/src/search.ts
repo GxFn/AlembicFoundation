@@ -334,6 +334,14 @@ export function openTextIndexes(
         observed(onFact, 'search.text', (dispatch) => {
           checkLimit(limit);
           checkTokens(terms);
+          // FTS-3：只取自有属性，字段名与 Object.prototype 的成员同名时不会读到继承的函数；
+          // 非有限的权重让 score 成为 Infinity 或 null，负数让命中越多分数越低。
+          const scale = fields.map((field) =>
+            weights !== undefined && Object.hasOwn(weights, field) ? weights[field] : 1
+          );
+          if (!scale.every((value) => Number.isFinite(value) && value! >= 0)) {
+            throw new RangeError('search weights must be finite and non-negative');
+          }
           // IDX-4：among 在读取索引之前只迭代一次，它的方法不会在读快照中被调用。
           const allowed = among === undefined ? undefined : JSON.stringify([...among]);
           // IDX-6：就绪检查与查询在同一个读快照中。
@@ -350,7 +358,7 @@ export function openTextIndexes(
             const rows = connection
               .prepare<Hit>(select(allowed !== undefined))
               .all(
-                ...fields.map((field) => weights?.[field] ?? 1),
+                ...(scale as number[]),
                 match,
                 ...(allowed === undefined ? [] : [allowed]),
                 limit + 1
