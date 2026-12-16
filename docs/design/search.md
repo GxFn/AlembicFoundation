@@ -1,8 +1,8 @@
 # 检索模块设计：search
 
-2026-12-15 · 已定稿，待 M2 通过后实现 · 依据见 `docs/research/search.md` 与本文第 4 节实测
+2026-12-15 · 已实现（M5）· 依据见 `docs/research/search.md` 与本文第 3 节实测
 
-实现时第一步是把第 2、3 节移入 `docs/architecture.md` 第 5 节，之后以架构文档为准。本文与研究报告不一致时，以本文为准。
+接口与编号契约已移入 `docs/architecture.md` 第 5.15 节，以架构文档为准。本文只保留决定、理由和实现要点。本文与研究报告不一致时，以本文为准。
 
 ## 1 决定
 
@@ -16,109 +16,26 @@
 | X6 | 原向量与倒排都在调用方的业务库里，写入经过 `atomic()` | 业务写入与索引同时提交或同时回滚，不需要预写日志、代际目录和清单文件 |
 | X7 | 内容变化后整体重读向量，不做增量刷新 | 11,568 条重读约 32 ms。增量刷新要处理删除与回滚，目前没有收益 |
 
-## 2 接口
+## 2 实现要点
 
-运行时只导入 `node:crypto` 与 `/fault`。`SqliteConnection` 只导入类型。
+- 表名只由调用方给出的 `name` 和自算的十六进制 id 组成。登记表 `<name>_text`、`<name>_vector` 每行一个身份：`serial`（自增，删除后不复用）、`id`、`identity`（规范化 JSON）、`ready`、`version`。全文每个索引两张表：文档表 `<name>_text_<id>` 存 `doc`（整数主键，即 FTS 的 rowid）、`id`、`revision`；FTS5 表 `<name>_text_<id>_fts` 的列按字段次序命名为 `c0`、`c1`……。向量每个索引一张表 `<name>_vector_<id>`，存 `id`、`revision`、`vector`（float32 原始字节）、`norm`。`drop` 只处理已登记的 id，未登记的字符串不会拼进 SQL。
+- 身份的规范化 JSON：只取接口列出的字段，键按字母序，`fields` 保持调用方给出的次序。字段次序决定列与权重的对应，次序不同即为不同身份。
+- FTS5 表使用 `content=''`、`contentless_delete=1`、`tokenize="unicode61 remove_diacritics 0 categories 'L* M* N* P* S* Z* C*' separators ' '"`。设计稿原为 `categories 'L* M* N* P* S* Co'`，实测会把零宽连接符组成的表情、软连字符、零宽空格、词连接符、U+180E 切开，违反 `FTS-1`。现在只有 U+0020 是分隔符，而含空白的词元在写入前已被拒绝。
+- 查询词元按 `FTS-1` 的规则校验，用双引号包裹，内部双引号加倍，以 `OR` 连接。含空格的词元加引号后会变成短语查询，所以也抛 `TypeError`。`bm25()` 按字段次序传入权重，取负值作为 `score`。
+- 全文的 `among` 以 JSON 数组传给 `json_each`，用 `d.id IN (SELECT value FROM json_each(?))` 联表过滤。多取一条，据此判断 `exhausted`。
+- 向量原样保存 float32 分量与双精度范数。设计稿原为“存归一化后的 float32”：实测近似重复的向量（余弦相差约 1e-8）预先归一化后，300 次查询中有 151 次前 10 名与双精度暴力计算不一致，违反 `VEC-2`；改为查询向量在双精度下归一化、点积按双精度累加再乘范数倒数后，300 次全部一致。
+- 索引对象在内存里保留一份矩阵，以登记行的 `serial` 与 `version` 为键，每次写入 `version` 加 1。只看 `version` 不够：`drop` 后用同一身份重建，`version` 从 0 重新计数，写入次数相同时旧矩阵会被误认为最新（`IDX-8` 的测试覆盖）。
+- **连接处于事务中时，重读的矩阵用完即弃。** 否则回滚后 `version` 会退回并被下一次写入重新使用，旧矩阵会被误认为最新。`IDX-6` 的测试覆盖这一情形。
+- 前 `limit` 条用有界插入：按 `id` 升序扫描，分数严格大于当前第 `limit` 名才插入，同分时先到的 `id` 较小者在前（`IDX-5`）。全文的同分次序由 `ORDER BY score DESC, d.id` 给出。两者都是 SQLite 的 BINARY 次序，即 `IDX-5` 写明的码点次序。
+- `node:sqlite` 把孤立代理项换成 U+FFFD，只差这一处的值会变成同一个；U+0000 会切开 FTS5 的词元并截断查询。按 `development.md` 第 2 节在入口拒绝（`IDX-9`、`FTS-1`）。`among` 与 `verify` 不用检查：`json_each` 把孤立代理项解成与任何良构 `id` 都不相等的字节，库中也不会有不良构的 `id`。
+- 参数先于就绪检查：`limit` 不是正的安全整数时抛 `RangeError`（SQLite 把负数 `LIMIT` 当作不限，会违反 `IDX-4`），向量与词元按 `VEC-1`、`FTS-1` 抛 `TypeError`；之后才看是否 `not-ready`；就绪后空词元列表直接返回空结果（`FTS-2`）。
+- 运行时只导入 `node:crypto`。设计稿列出的 `/fault` 实际没有用到：所有拒绝都是 `TypeError` 或 `RangeError`，SQLite 的错误由 `sqlite` 模块按它的契约报告。
 
-```ts
-interface Hit { id: string; revision: string; score: number }
-type SearchResult =
-  | { status: 'ok'; hits: Hit[]; exhausted: boolean }
-  | { status: 'not-ready' };
-interface Expected { id: string; revision: string }
-interface IndexInfo<I> { id: string; identity: I; ready: boolean; items: number }
+### 已知限制
 
-interface Index {
-  readonly id: string;                        // 身份规范化 JSON 的 sha256，取前 16 个十六进制字符
-  remove(id: string): void;
-  markReady(): void;
-  verify(expected: Iterable<Expected>): { missing: string[]; stale: string[]; orphan: string[] };
-}
+- 大小写折叠用的是 FTS5 内置的 Unicode 6.1 数据：之后新增的大小写对（如格鲁吉亚文 Mtavruli 与 Mkhedruli、切罗基文大小写）不折叠，与 JavaScript 的 `toLowerCase()` 不同。研究报告第 2 节记载 Core 分词器已转小写，影响限于不经 Core 分词的调用方。
 
-// 全文
-interface TextIdentity<F extends string> { fields: readonly F[]; tokenizerVersion: string }
-interface TextIndex<F extends string> extends Index {
-  put(doc: { id: string; revision: string; terms: Record<F, readonly string[]> }): void;
-  search(query: {
-    terms: readonly string[];                 // 任一词元命中即为候选
-    limit: number;
-    weights?: Partial<Record<F, number>>;     // 缺省 1
-    among?: ReadonlySet<string>;              // 允许返回的 id，缺省不限制
-  }): SearchResult;
-}
-interface TextIndexes {
-  use<F extends string>(identity: TextIdentity<F>): TextIndex<F>;
-  list(): IndexInfo<TextIdentity<string>>[];
-  drop(id: string): void;
-}
-function openTextIndexes(connection: SqliteConnection,
-  options: { name: string; onFact?: FactSink }): TextIndexes;
-
-// 向量
-interface VectorIdentity {
-  provider: string; model: string;
-  modelRevision: string;                      // 模型摘要或版本，宿主给出
-  dimension: number;
-  inputProfile: string;                       // 指令前缀与文档模板的版本串
-  projectionVersion: string;                  // Core 的投影版本
-}
-interface VectorIndex extends Index {
-  put(item: { id: string; revision: string; vector: Float32Array }): void;
-  search(query: { vector: Float32Array; limit: number; among?: ReadonlySet<string> }): SearchResult;
-}
-interface VectorIndexes {
-  use(identity: VectorIdentity): VectorIndex;
-  list(): IndexInfo<VectorIdentity>[];
-  drop(id: string): void;
-}
-function openVectorIndexes(connection: SqliteConnection,
-  options: { name: string; onFact?: FactSink }): VectorIndexes;
-```
-
-`name` 是表名前缀，只允许 `[a-z][a-z0-9_]*`。每次 `search` 上报一条事实，`op` 为 `search.text` 或 `search.vector`，由宿主据此观察耗时。
-
-## 3 契约
-
-共同部分：
-
-- `IDX-1` 身份相同得到同一个索引，身份不同则内容互不可见。`use()` 不写库，第一次 `put` 或 `markReady` 时才建表和登记。
-- `IDX-2` 没有 `markReady` 的索引，`search` 返回 `not-ready`。只读连接上索引尚不存在时也是如此；其他连接建好并标记后，同一个对象的下一次搜索即可使用。
-- `IDX-3` `put` 整体替换同一 `id` 的旧内容。`put`、`remove`、`markReady`、`drop` 都经过 `atomic()`，随调用方的外层事务一起提交或回滚。
-- `IDX-4` `among` 在排序截断之前生效。满足条件的命中不少于 `limit` 时，恰好返回 `limit` 条。
-- `IDX-5` `score` 越大越好，只在同一次查询内可比较，同分按 `id` 升序。`exhausted` 为真表示满足条件的命中已全部返回。
-- `IDX-6` 搜索反映调用时本连接可见的内容，包括当前事务中尚未提交的写入。事务回滚后，再次搜索不会看到已撤销的内容。
-- `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。
-- `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
-
-全文：
-
-- `FTS-1` 每个词元原样成为一个索引词，不再切分，大小写按 Unicode 折叠，重音保留。`my_func`、`c++`、中文二元词都能按原样命中。词元为空或含空白时抛 `TypeError`，不写入。
-- `FTS-2` 查询词元不会被当作查询语法。词元列表为空时返回空结果，`exhausted` 为真。
-- `FTS-3` 排序使用按字段加权的 BM25。
-
-向量：
-
-- `VEC-1` 写入与查询的向量长度必须等于 `dimension`，分量全部有限，范数大于 0，否则抛 `TypeError`，不写入。
-- `VEC-2` `score` 为余弦相似度，前 `limit` 条与双精度暴力计算一致。
-
-### 实现要点
-
-- FTS5 表使用 `content=''`、`contentless_delete=1`、`tokenize="unicode61 remove_diacritics 0 categories 'L* M* N* P* S* Co'"`。另设文档表保存 `rowid`、`id`、`revision`。查询词元用双引号包裹，内部双引号加倍，以 `OR` 连接。
-- 全文的 `among` 以 JSON 数组传给 `json_each`，用 `d.id IN (SELECT value FROM json_each(?))` 联表过滤。
-- 向量存归一化后的 float32。索引对象在内存里保留一份矩阵，登记表的 `version` 每次写入加 1。搜索先读 `version` 与 `ready`，有变化才重读整表。
-- **连接处于事务中时，重读的矩阵用完即弃。** 否则回滚后 `version` 会退回并被下一次写入重新使用，旧矩阵会被误认为最新。`IDX-6` 的测试必须覆盖这一情形。
-- 搜索是同步计算。条目很多时，由宿主把连接和索引放进 `/worker`。
-
-### 标准用法
-
-1. Core 按当前分词版本与嵌入配置调用 `use()`。
-2. 日常写入：在同一个 `atomic()` 里写主表与 `put`。向量在事务外先算好，事务内核对 `revision` 未变再 `put`。
-3. 得到 `not-ready`：Core 决定降级并给出原因。宿主调度重建：分批在 `atomic()` 里读主表并 `put`，然后 `verify`，无差异后 `markReady`。
-4. 不再使用的身份由宿主用 `list()` 找出并 `drop()`。
-
-Core 保留分词、投影文本、字段权重、可见性、RRF 融合和降级原因。Foundation 不自行降级，也不自行重建。
-
-## 4 实测依据（macOS arm64，Node 26.13.1）
+## 3 实测依据（macOS arm64，Node 26.13.1）
 
 | 向量条数 × 1,024 维 | 查询 p50 / p95 | 从 SQLite 载入 | 内存 |
 |---|---|---|---|
@@ -135,9 +52,19 @@ Core 保留分词、投影文本、字段权重、可见性、RRF 融合和降�
 
 **何时重新考虑近似索引**：真实语料上 `search.vector` 的 p95 超出宿主预算。届时新增独立包 `@alembic/foundation-vector`，实现同一个 `VectorIndex` 接口，并先解决研究报告第 3 节列出的 USearch 问题。这是架构变更，需要用户同意。
 
-## 5 验收重点
+M5 验收实测（Apple M1，16 GB，macOS 27.0.1，Node 26.13.1，SQLite 3.54.1；`npm run bench:search`，每次 200 个查询，`limit` 为 10，共运行 5 次）：
 
-- 两个连接并发：一个写入并标记就绪，另一个只读连接的同一对象随后可搜索。
-- 事务中写入、搜索、回滚、再次写入不同内容，搜索结果始终正确（`IDX-6`）。
-- 用 `among` 排除高分项后，仍能取满 `limit`。
-- 把 `docs/research/search-probes/fts-probe.mjs` 中仍适用的断言转成正式测试，然后删除 `search-probes/`。USearch 的两个脚本直接删除，结论保留在研究报告中。
+| 向量条数 × 1,024 维 | 查询 p50 | 查询 p95 | 第一次搜索（含载入） | `among` 10% 的 p50 |
+|---|---|---|---|---|
+| 10,000 | 10.1–12.5 ms | 10.5–41 ms | 57–123 ms | 1.3–1.9 ms |
+
+p95 与第一次搜索的波动与机器负载一致：最后 3 次运行前测得系统负载均值（1、5、15 分钟）为 20、34、25，来自其他进程。
+
+同一台机器上的取舍实测：一万条结果全排序约 2.5 ms，有界插入约 0.03 ms；点积手工展开四路可从 11.3 ms 降到 8.5 ms，没有采用，预算内不需要。
+
+## 4 验收方式
+
+- 契约测试见 `tests/search.test.ts`。`IDX-*` 对全文与向量各跑一遍；`IDX-2` 用同一文件上的写连接与只读连接；`IDX-6` 在事务中写入、搜索、回滚后，不搜索就写入同样次数的不同内容；`IDX-8` 在删除后用同一身份重建；`VEC-2` 用近似重复的向量与双精度暴力计算逐条比较；`FTS-3` 按 FTS5 的 BM25 公式手算分数比较。`IDX-9`、`FTS-1` 断言不良构的 `id`、`revision` 与含 U+0000 或孤立代理项的词元被拒绝且没有写入；`IDX-5` 的同分条目含辅助平面字符与 U+E000 以上的字符，全文与向量两条路径都测。
+- 事实纳入 `tests/observe.test.ts` 的 `exercise()`。
+- 原 `docs/research/search-probes/fts-probe.mjs` 中仍适用的断言（分词与大小写、查询转义、无内容表的替换、过滤先于截断、同事务回滚、过期发现）已转成上述测试；外部内容表的断言只说明不选它的理由，没有保留。USearch 的两个脚本按决定 X2 直接删除，结论保留在研究报告中。
+- 性能验收脚本为 `scripts/bench-search.mjs`（`npm run bench:search`，需先 `npm run build`），不属于 `npm run check`。它在临时目录里建库，用固定种子生成 10,000 条 1,024 维向量，输出 p50、p95 与机器说明，不输出路径；p50 不低于 20 ms 时退出码为 1。

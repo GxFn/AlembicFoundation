@@ -1,0 +1,788 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  type Expected,
+  openTextIndexes,
+  openVectorIndexes,
+  type SearchResult,
+  type VectorIdentity,
+} from '@alembic/foundation-node/search';
+import { openSqlite, type SqliteConnection } from '@alembic/foundation-node/sqlite';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { seeded } from './helpers.ts';
+
+let dir: string;
+const opened: SqliteConnection[] = [];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'alembic-search-'));
+});
+afterEach(async () => {
+  await Promise.allSettled(opened.splice(0).map((c) => c.close()));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function open(options: Partial<Parameters<typeof openSqlite>[0]> = {}) {
+  const connection = openSqlite({
+    path: join(dir, 'db.sqlite'),
+    mode: 'write',
+    create: true,
+    busyTimeoutMs: 0,
+    ...options,
+  });
+  opened.push(connection);
+  return connection;
+}
+
+const D = 4;
+const vectorIdentity: VectorIdentity = {
+  provider: 'local',
+  model: 'embed',
+  modelRevision: 'sha256:1',
+  dimension: D,
+  inputProfile: 'doc-v1',
+  projectionVersion: 'proj-1',
+};
+// 内容 n 的向量：第 n 维为 1，彼此正交。
+const unit = (n: number) => Float32Array.from({ length: D }, (_, i) => (i === n ? 1 : 0));
+
+// IDX 断言对两种索引各跑一遍。内容 n 在全文里是词元 tn，在向量里是 unit(n)；
+// all() 取回全部可见条目（全文的公共词元 all，向量对每条都给出分数），matching(n) 取回内容为 n 的条目。
+function kinds(connection: SqliteConnection, version = 1) {
+  const texts = openTextIndexes(connection, { name: 'kb' });
+  const text = texts.use({ fields: ['title', 'body'], tokenizerVersion: `tok-${version}` });
+  const vectors = openVectorIndexes(connection, { name: 'kb' });
+  const vector = vectors.use({ ...vectorIdentity, modelRevision: `sha256:${version}` });
+  return [
+    {
+      kind: 'text',
+      indexes: texts,
+      index: text,
+      put: (id: string, revision: string, n = 0) =>
+        text.put({ id, revision, terms: { title: [`t${n}`], body: ['all'] } }),
+      all: (limit = 100, among?: ReadonlySet<string>) =>
+        text.search({ terms: ['all'], limit, ...(among ? { among } : {}) }),
+      matching: (n: number) => ids(text.search({ terms: [`t${n}`], limit: 100 })),
+    },
+    {
+      kind: 'vector',
+      indexes: vectors,
+      index: vector,
+      put: (id: string, revision: string, n = 0) => vector.put({ id, revision, vector: unit(n) }),
+      all: (limit = 100, among?: ReadonlySet<string>) =>
+        vector.search({ vector: unit(0), limit, ...(among ? { among } : {}) }),
+      matching(n: number) {
+        const result = vector.search({ vector: unit(n), limit: 100 });
+        return result.status === 'ok'
+          ? result.hits.filter((hit) => hit.score > 0.5).map((hit) => hit.id)
+          : result.status;
+      },
+    },
+  ];
+}
+const ids = (result: SearchResult) =>
+  result.status === 'ok' ? result.hits.map((hit) => hit.id) : result.status;
+// 可见内容：id:revision，按字典序排列，便于比较集合。
+const seen = (result: SearchResult) =>
+  result.status === 'ok'
+    ? result.hits.map((hit) => `${hit.id}:${hit.revision}`).sort()
+    : result.status;
+const tables = (connection: SqliteConnection) =>
+  connection
+    .prepare<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+    .all()
+    .map((row) => row.name);
+const canonical = (identity: object) =>
+  JSON.stringify(Object.fromEntries(Object.entries(identity).sort(([a], [b]) => (a < b ? -1 : 1))));
+
+describe('search', () => {
+  test('IDX-1 身份相同得到同一个索引，不同则内容互不可见，use 不写库，第一次 put 或 markReady 才建表登记', () => {
+    const connection = open();
+    const [text, vector] = kinds(connection);
+    const same = kinds(connection);
+    const other = kinds(connection, 2);
+    expect(tables(connection)).toEqual([]);
+
+    // 身份按规范化 JSON 计算：属性顺序不影响 id。
+    expect(text!.index.id).toBe(
+      createHash('sha256')
+        .update(canonical({ tokenizerVersion: 'tok-1', fields: ['title', 'body'] }))
+        .digest('hex')
+        .slice(0, 16)
+    );
+    const shuffled = Object.fromEntries(Object.entries(vectorIdentity).reverse()) as VectorIdentity;
+    expect(openVectorIndexes(connection, { name: 'kb' }).use(shuffled).id).toBe(vector!.index.id);
+    expect(vector!.index.id).toBe(
+      createHash('sha256').update(canonical(vectorIdentity)).digest('hex').slice(0, 16)
+    );
+
+    [text, vector].forEach((k, i) => {
+      expect(same[i]!.index.id, k!.kind).toBe(k!.index.id);
+      expect(other[i]!.index.id, k!.kind).not.toBe(k!.index.id);
+      expect(k!.index.id).toMatch(/^[0-9a-f]{16}$/);
+      k!.put('a', 'r1');
+      expect(tables(connection).some((t) => t.includes(k!.index.id))).toBe(true);
+      same[i]!.index.markReady();
+      expect(seen(same[i]!.all()), k!.kind).toEqual(['a:r1']);
+      expect(seen(k!.all()), k!.kind).toEqual(['a:r1']);
+      // 另一个身份：markReady 也会建表登记，但看不到前一个身份的内容。
+      expect(tables(connection).some((t) => t.includes(other[i]!.index.id))).toBe(false);
+      other[i]!.index.markReady();
+      expect(tables(connection).some((t) => t.includes(other[i]!.index.id))).toBe(true);
+      expect(seen(other[i]!.all()), k!.kind).toEqual([]);
+      expect(k!.indexes.list().map((info) => info.id)).toEqual(
+        [k!.index.id, other[i]!.index.id].sort()
+      );
+    });
+    expect(text!.indexes.list().find((info) => info.id === text!.index.id)).toEqual({
+      id: text!.index.id,
+      identity: { fields: ['title', 'body'], tokenizerVersion: 'tok-1' },
+      ready: true,
+      items: 1,
+    });
+    expect(vector!.indexes.list().find((info) => info.id === vector!.index.id)?.identity).toEqual(
+      vectorIdentity
+    );
+    // name 拼进表名，只允许小写字母开头的 [a-z0-9_]。
+    for (const name of ['', 'Kb', '1kb', 'kb-x', 'kb; DROP TABLE t']) {
+      expect(() => openTextIndexes(connection, { name }), name).toThrow(TypeError);
+      expect(() => openVectorIndexes(connection, { name }), name).toThrow(TypeError);
+    }
+  });
+
+  test('IDX-2 未 markReady 或只读连接上索引不存在时得到 not-ready，其他连接标记后同一对象下次可用', () => {
+    const writer = open();
+    const reader = open({ mode: 'read' });
+    const written = kinds(writer);
+    const read = kinds(reader);
+    written.forEach((w, i) => {
+      const r = read[i]!;
+      expect(r.all(), w.kind).toEqual({ status: 'not-ready' });
+      w.put('a', 'r1');
+      expect(w.all(), w.kind).toEqual({ status: 'not-ready' });
+      expect(r.all(), w.kind).toEqual({ status: 'not-ready' });
+      w.index.markReady();
+      expect(seen(r.all()), w.kind).toEqual(['a:r1']);
+      // 就绪后其他连接继续写入，同一对象的下一次搜索看到新内容。
+      w.put('b', 'r1');
+      w.put('a', 'r2');
+      expect(seen(r.all()), w.kind).toEqual(['a:r2', 'b:r1']);
+    });
+  });
+
+  test('IDX-3 put 整体替换同一 id 的旧内容，写操作经过 atomic 随外层事务提交或回滚', () => {
+    const connection = open();
+    for (const k of kinds(connection)) {
+      k.put('a', 'r1', 1);
+      k.index.markReady();
+      k.put('a', 'r2', 2);
+      expect(seen(k.all()), k.kind).toEqual(['a:r2']);
+      expect(k.matching(1), k.kind).toEqual([]);
+      expect(k.matching(2), k.kind).toEqual(['a']);
+
+      // 外层回滚撤销 put、remove、drop。
+      expect(() =>
+        connection.atomic(() => {
+          k.put('b', 'r1');
+          k.index.remove('a');
+          k.indexes.drop(k.index.id);
+          throw new Error('rollback');
+        })
+      ).toThrow('rollback');
+      expect(seen(k.all()), k.kind).toEqual(['a:r2']);
+      // 内层失败只撤销内层，外层提交后其余写入生效。
+      connection.atomic(() => {
+        expect(() =>
+          connection.atomic(() => {
+            k.put('c', 'r1');
+            throw new Error('inner');
+          })
+        ).toThrow('inner');
+        k.put('b', 'r1');
+        k.index.remove('a');
+        k.index.remove('missing');
+      });
+      expect(seen(k.all()), k.kind).toEqual(['b:r1']);
+    }
+    // markReady 也随外层回滚：新身份既没有登记，也没有就绪。
+    const fresh = kinds(connection, 2);
+    for (const k of fresh) {
+      expect(() =>
+        connection.atomic(() => {
+          k.index.markReady();
+          throw new Error('rollback');
+        })
+      ).toThrow('rollback');
+      expect(k.all(), k.kind).toEqual({ status: 'not-ready' });
+      expect(k.indexes.list().some((info) => info.id === k.index.id)).toBe(false);
+    }
+  });
+
+  test('IDX-4 among 在排序截断之前生效，满足条件的命中不少于 limit 时恰好返回 limit 条', () => {
+    const connection = open();
+    const texts = openTextIndexes(connection, { name: 'kb' }).use({
+      fields: ['body'],
+      tokenizerVersion: 't',
+    });
+    const vectors = openVectorIndexes(connection, { name: 'kb' }).use(vectorIdentity);
+    // 每 100 条中只有 1 条在允许范围内，而且它们的分数都低于范围外的条目。
+    const allowed = new Set<string>();
+    connection.atomic(() => {
+      for (let i = 0; i < 2000; i++) {
+        const id = `d${String(i).padStart(4, '0')}`;
+        const target = i % 100 === 0;
+        if (target) {
+          allowed.add(id);
+        }
+        texts.put({
+          id,
+          revision: 'r1',
+          terms: { body: target ? ['cache', 'x', 'y'] : ['cache', 'cache', 'cache'] },
+        });
+        vectors.put({
+          id,
+          revision: 'r1',
+          vector: Float32Array.from([target ? 0.2 : 0.9, 1, (i % 7) / 10, 0]),
+        });
+      }
+    });
+    texts.markReady();
+    vectors.markReady();
+    const query = {
+      text: (limit: number, among?: ReadonlySet<string>) =>
+        texts.search({ terms: ['cache'], limit, ...(among ? { among } : {}) }),
+      vector: (limit: number, among?: ReadonlySet<string>) =>
+        vectors.search({ vector: unit(0), limit, ...(among ? { among } : {}) }),
+    };
+    for (const [kind, search] of Object.entries(query)) {
+      const top = search(10);
+      expect(ids(top), kind).toHaveLength(10);
+      expect(
+        (ids(top) as string[]).some((id) => allowed.has(id)),
+        kind
+      ).toBe(false);
+      const scoped = search(10, allowed);
+      expect(ids(scoped), kind).toHaveLength(10);
+      expect(
+        (ids(scoped) as string[]).every((id) => allowed.has(id)),
+        kind
+      ).toBe(true);
+      expect(scoped, kind).toMatchObject({ exhausted: false });
+      expect(search(50, allowed), kind).toMatchObject({ exhausted: true });
+      expect(ids(search(50, allowed)), kind).toHaveLength(20);
+      expect(search(5, new Set()), kind).toEqual({ status: 'ok', hits: [], exhausted: true });
+      for (const limit of [0, -1, 1.5, Number.NaN, 2 ** 53]) {
+        expect(() => search(limit), `${kind} ${limit}`).toThrow(RangeError);
+      }
+    }
+    // among 中不良构的 id 不会被当成库里含 U+FFFD 的 id。
+    for (const k of kinds(connection, 2)) {
+      k.put('x\uFFFD', 'r1');
+      k.put('x', 'r1');
+      k.index.markReady();
+      expect(ids(k.all(10, new Set(['x\uD83D']))), k.kind).toEqual([]);
+      expect(ids(k.all(10, new Set(['x\uFFFD', 'y']))), k.kind).toEqual(['x\uFFFD']);
+    }
+  });
+
+  test('IDX-5 score 越大越好，同分按 id 的码点次序升序，exhausted 表示满足条件的命中已全部返回', () => {
+    const connection = open();
+    // 按码点比较：U+D7FF、U+E000、U+FF01、U+1F600 依次排列。
+    // JavaScript 的默认比较按 UTF-16 码元，会把 U+1F600 排在 U+E000 之前。
+    const tied = ['d', '\u{1F600}', 'B', 'a', '\uFF01', 'c', '\uE000', 'a\u0000', '\uD7FF'];
+    const ordered = ['B', 'a', 'a\u0000', 'c', 'd', '\uD7FF', '\uE000', '\uFF01', '\u{1F600}'];
+    const texts = openTextIndexes(connection, { name: 'kb' }).use({
+      fields: ['body'],
+      tokenizerVersion: 't',
+    });
+    const vectors = openVectorIndexes(connection, { name: 'kb' }).use(vectorIdentity);
+    texts.put({ id: 'top', revision: 'r1', terms: { body: ['cache', 'cache', 'cache'] } });
+    vectors.put({ id: 'top', revision: 'r1', vector: Float32Array.from([1, 0.1, 0, 0]) });
+    for (const id of tied) {
+      texts.put({ id, revision: 'r1', terms: { body: ['cache', 'other'] } });
+      vectors.put({ id, revision: 'r1', vector: Float32Array.from([1, 1, 0, 0]) });
+    }
+    // 不相关的文档不计入命中；向量的每一条都有分数。
+    texts.put({ id: 'unrelated', revision: 'r1', terms: { body: ['other'] } });
+    vectors.put({ id: 'unrelated', revision: 'r1', vector: Float32Array.from([-1, 0, 0, 0]) });
+    texts.markReady();
+    vectors.markReady();
+    const query = {
+      text: (limit: number) => texts.search({ terms: ['cache'], limit }),
+      vector: (limit: number) => vectors.search({ vector: unit(0), limit }),
+    };
+    for (const [kind, search] of Object.entries(query)) {
+      const all = search(20);
+      if (all.status !== 'ok') {
+        throw new Error(kind);
+      }
+      const matched = tied.length + (kind === 'text' ? 1 : 2);
+      expect(all.hits.map((hit) => hit.id).slice(0, tied.length + 1), kind).toEqual([
+        'top',
+        ...ordered,
+      ]);
+      for (let i = 1; i < all.hits.length; i++) {
+        expect(all.hits[i]!.score, kind).toBeLessThanOrEqual(all.hits[i - 1]!.score);
+      }
+      expect(all.hits[0]!.score, kind).toBeGreaterThan(all.hits[1]!.score);
+      expect(new Set(all.hits.slice(1, tied.length + 1).map((hit) => hit.score)).size, kind).toBe(
+        1
+      );
+      expect(all, kind).toMatchObject({ exhausted: true });
+      expect(all.hits, kind).toHaveLength(matched);
+      expect(search(matched), kind).toMatchObject({ exhausted: true });
+      expect(search(matched - 1), kind).toMatchObject({ exhausted: false });
+      // 截断落在同分条目中间时，同样按 id 升序取。
+      expect(ids(search(3)), kind).toEqual(['top', 'B', 'a']);
+    }
+  });
+
+  test('IDX-6 搜索反映本连接可见的内容，包括未提交的写入，回滚后不再看到已撤销的内容', () => {
+    const connection = open();
+    for (const k of kinds(connection)) {
+      k.put('a', 'r1', 1);
+      k.index.markReady();
+      expect(seen(k.all()), k.kind).toEqual(['a:r1']);
+      expect(() =>
+        connection.atomic(() => {
+          k.put('b', 'r1', 2);
+          expect(seen(k.all()), k.kind).toEqual(['a:r1', 'b:r1']);
+          throw new Error('rollback');
+        })
+      ).toThrow('rollback');
+      expect(seen(k.all()), k.kind).toEqual(['a:r1']);
+
+      // 回滚后不搜索，直接写入同样多次的不同内容：向量的 version 退回后又前进到事务中的值，
+      // 事务中读到的矩阵若被留下，此时就会被当作最新的内容。
+      expect(() =>
+        connection.atomic(() => {
+          k.put('b', 'r1', 2);
+          expect(k.matching(2), k.kind).toEqual(['b']);
+          throw new Error('rollback');
+        })
+      ).toThrow('rollback');
+      k.put('c', 'r1', 3);
+      expect(seen(k.all()), k.kind).toEqual(['a:r1', 'c:r1']);
+      expect(k.matching(2), k.kind).toEqual([]);
+
+      // 已提交的内容在事务中被替换、删除，同样只在回滚前可见。
+      expect(() =>
+        connection.atomic(() => {
+          k.put('a', 'r2', 2);
+          k.index.remove('c');
+          expect(seen(k.all()), k.kind).toEqual(['a:r2']);
+          throw new Error('rollback');
+        })
+      ).toThrow('rollback');
+      k.put('d', 'r1');
+      k.put('e', 'r1');
+      expect(seen(k.all()), k.kind).toEqual(['a:r1', 'c:r1', 'd:r1', 'e:r1']);
+      expect(k.matching(2), k.kind).toEqual([]);
+      connection.atomic(() => k.put('b', 'r9', 2));
+      expect(k.matching(2), k.kind).toEqual(['b']);
+    }
+  });
+
+  test('IDX-7 verify 按 id 与 revision 给出缺失、过期和多余项，不修复', () => {
+    const connection = open();
+    for (const k of kinds(connection)) {
+      // 索引尚不存在：期望的条目全部缺失。
+      expect(k.index.verify([{ id: 'a', revision: 'r1' }]), k.kind).toEqual({
+        missing: ['a'],
+        stale: [],
+        orphan: [],
+      });
+      expect(tables(connection).some((t) => t.includes(k.index.id))).toBe(false);
+      k.put('a', 'r1');
+      k.put('b', 'r1');
+      k.put('c', 'r2');
+      function* expected(): Generator<Expected> {
+        yield { id: 'a', revision: 'r1' };
+        yield { id: 'c', revision: 'r3' };
+        yield { id: 'd', revision: 'r1' };
+      }
+      const report = { missing: ['d'], stale: ['c'], orphan: ['b'] };
+      expect(k.index.verify(expected()), k.kind).toEqual(report);
+      expect(k.index.verify(expected()), k.kind).toEqual(report);
+      k.index.markReady();
+      expect(seen(k.all()), k.kind).toEqual(['a:r1', 'b:r1', 'c:r2']);
+    }
+  });
+
+  test('IDX-8 drop 删除该索引的全部数据与登记，不影响其他索引，之后同一身份搜索得到 not-ready', () => {
+    const connection = open();
+    const kept = kinds(connection, 2);
+    kinds(connection).forEach((k, i) => {
+      const other = kept[i]!;
+      k.put('x', 'r1');
+      k.index.markReady();
+      other.put('y', 'r1');
+      other.index.markReady();
+      expect(seen(k.all()), k.kind).toEqual(['x:r1']);
+
+      k.indexes.drop(k.index.id);
+      expect(k.all(), k.kind).toEqual({ status: 'not-ready' });
+      expect(seen(other.all()), k.kind).toEqual(['y:r1']);
+      expect(k.indexes.list().map((info) => info.id)).toEqual([other.index.id]);
+      expect(tables(connection).some((t) => t.includes(k.index.id))).toBe(false);
+      expect(k.index.verify([]), k.kind).toEqual({ missing: [], stale: [], orphan: [] });
+      // 已删除或从未登记的 id 不做任何事，也不会被拼进 SQL。
+      k.indexes.drop(k.index.id);
+      k.indexes.drop(`${other.index.id}; DROP TABLE kb_text`);
+      expect(seen(other.all()), k.kind).toEqual(['y:r1']);
+
+      // 用同一身份重建，写入次数与删除前相同：同一对象看到的是重建后的内容。
+      k.put('z', 'r1');
+      expect(k.all(), k.kind).toEqual({ status: 'not-ready' });
+      k.index.markReady();
+      expect(seen(k.all()), k.kind).toEqual(['z:r1']);
+    });
+  });
+
+  test('IDX-9 id 与 revision 不良构时，put 与 remove 抛 TypeError 且不写入', () => {
+    const connection = open();
+    const bad = ['x\uD83D', '\uDE00x', 'a\uDBFF\uDBFF'];
+    for (const k of kinds(connection)) {
+      // 第一次写入就被拒绝：没有登记，也没有建表。
+      for (const value of bad) {
+        expect(() => k.put(value, 'r1'), k.kind).toThrow(TypeError);
+        expect(() => k.put('a', value), k.kind).toThrow(TypeError);
+        expect(() => k.index.remove(value), k.kind).toThrow(TypeError);
+      }
+      expect(k.indexes.list(), k.kind).toEqual([]);
+      expect(
+        tables(connection).some((t) => t.includes(k.index.id)),
+        k.kind
+      ).toBe(false);
+
+      // 库里已有含 U+FFFD 的 id：不良构的 id 不会覆盖或删除它。
+      k.put('x\uFFFD', 'r1');
+      k.index.markReady();
+      for (const value of bad) {
+        expect(() => k.put(value, 'r2'), k.kind).toThrow(TypeError);
+        expect(() => k.put('x\uFFFD', value), k.kind).toThrow(TypeError);
+        expect(() => k.index.remove(value), k.kind).toThrow(TypeError);
+      }
+      expect(seen(k.all()), k.kind).toEqual(['x\uFFFD:r1']);
+      expect(k.index.verify([{ id: 'x\uFFFD', revision: 'r1' }]), k.kind).toEqual({
+        missing: [],
+        stale: [],
+        orphan: [],
+      });
+      // 良构的 id 可以含 U+0000。
+      k.put('a\u0000b', 'r1');
+      expect(seen(k.all()), k.kind).toEqual(['a\u0000b:r1', 'x\uFFFD:r1']);
+    }
+  });
+
+  test('FTS-1 词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构时抛 TypeError 且不写入', () => {
+    const connection = open();
+    const index = openTextIndexes(connection, { name: 'kb' }).use({
+      fields: ['body'],
+      tokenizerVersion: 't',
+    });
+    const tokens = [
+      'my_func',
+      'c++',
+      '网络',
+      '络请',
+      'Café',
+      'ΣΑΣ',
+      '👩\u200D💻', // 零宽连接符组成的表情
+      'soft\u00ADhyphen', // 软连字符
+      'a\u2060b', // 词连接符
+      'x\u180Ey', // 蒙古文元音分隔符
+      'v1.2.3',
+      'x\uFFFD',
+    ];
+    tokens.forEach((token, i) => {
+      index.put({ id: `d${i}`, revision: 'r1', terms: { body: [token] } });
+    });
+    index.markReady();
+    const find = (term: string) => ids(index.search({ terms: [term], limit: 50 }));
+    tokens.forEach((token, i) => {
+      expect(find(token), token).toEqual([`d${i}`]);
+    });
+    expect(find('MY_FUNC')).toEqual(['d0']);
+    expect(find('C++')).toEqual(['d1']);
+    expect(find('CAFÉ')).toEqual(['d4']);
+    expect(find('σασ')).toEqual(['d5']);
+    for (const part of [
+      'my',
+      'func',
+      'c',
+      '网',
+      '络',
+      'cafe',
+      '👩',
+      '💻',
+      'soft',
+      'a',
+      'x',
+      'v1',
+    ]) {
+      expect(find(part), part).toEqual([]);
+    }
+
+    // U+0000 与孤立代理项：FTS5 会在 U+0000 处切开词元、截断查询，node:sqlite 会把孤立代理项换成 U+FFFD。
+    const rejected = ['', ' ', 'a b', 'a\tb', 'a\nb', 'a\u00A0b', 'a\u3000b', 'a\u2028b'];
+    rejected.push('\u0000', 'a\u0000b', 'x\uD83D', '\uDE00');
+    for (const bad of rejected) {
+      expect(
+        () => index.put({ id: 'bad', revision: 'r1', terms: { body: ['ok', bad] } }),
+        JSON.stringify(bad)
+      ).toThrow(TypeError);
+      expect(() => index.search({ terms: ['ok', bad], limit: 1 }), JSON.stringify(bad)).toThrow(
+        TypeError
+      );
+    }
+    expect(index.verify([{ id: 'bad', revision: 'r1' }]).missing).toEqual(['bad']);
+    // 第一次写入就被拒绝时，连表都不建。
+    const fresh = openTextIndexes(connection, { name: 'kb' }).use({
+      fields: ['body'],
+      tokenizerVersion: 'fresh',
+    });
+    for (const bad of ['a b', 'a\u0000b', 'x\uD83D']) {
+      expect(() => fresh.put({ id: 'a', revision: 'r1', terms: { body: [bad] } })).toThrow(
+        TypeError
+      );
+    }
+    expect(tables(connection).some((t) => t.includes(fresh.id))).toBe(false);
+  });
+
+  test('FTS-2 查询词元不会被当作查询语法，词元列表为空时返回空结果且 exhausted 为真', () => {
+    const connection = open();
+    const index = openTextIndexes(connection, { name: 'kb' }).use({
+      fields: ['title', 'body'],
+      tokenizerVersion: 't',
+    });
+    const syntax = [
+      'NEAR',
+      'AND',
+      'OR',
+      'NOT',
+      'a-b',
+      'net*',
+      '*',
+      'body:网络',
+      'c0:x',
+      '{c0}:x',
+      'say"hi',
+      '"',
+      '(x',
+      'x)',
+      '^x',
+      '+x',
+      'NEAR/2',
+    ];
+    syntax.forEach((token, i) => {
+      index.put({ id: `d${i}`, revision: 'r1', terms: { title: [token], body: ['filler'] } });
+    });
+    index.put({ id: 'plain', revision: 'r1', terms: { title: ['net', 'x', 'b', 'hi'], body: [] } });
+    index.markReady();
+    syntax.forEach((token, i) => {
+      expect(ids(index.search({ terms: [token], limit: 50 })), token).toEqual([`d${i}`]);
+    });
+    expect(ids(index.search({ terms: syntax, limit: 50 }))).toHaveLength(syntax.length);
+    expect(index.search({ terms: [], limit: 5 })).toEqual({
+      status: 'ok',
+      hits: [],
+      exhausted: true,
+    });
+  });
+
+  test('FTS-3 排序使用按字段加权的 BM25', () => {
+    const connection = open();
+    const index = openTextIndexes(connection, { name: 'kb' }).use({
+      fields: ['title', 'body'],
+      tokenizerVersion: 't',
+    });
+    const docs: Record<string, { title: string[]; body: string[] }> = {
+      a: { title: ['cache'], body: ['x', 'y', 'z', 'w'] },
+      b: { title: ['x'], body: ['cache', 'cache', 'y'] },
+      c: { title: ['y', 'y'], body: ['z'] },
+      d: { title: ['w'], body: ['cache', 'q'] },
+    };
+    for (let i = 0; i < 8; i++) {
+      docs[`f${i}`] = { title: [`n${i}`], body: ['q', 'r', 's'].slice(0, (i % 3) + 1) };
+    }
+    for (const [id, terms] of Object.entries(docs)) {
+      index.put({ id, revision: 'r1', terms });
+    }
+    index.markReady();
+
+    // FTS5 的 bm25：k1 = 1.2，b = 0.75，idf 不大于 0 时取 1e-6；
+    // 词频按字段权重加权，文档长度是全部字段的词元数。
+    const expected = (terms: string[], weights: { title: number; body: number }) => {
+      const rows = Object.values(docs);
+      const avgdl = rows.reduce((n, d) => n + d.title.length + d.body.length, 0) / rows.length;
+      const scores = Object.entries(docs).map(([id, d]) => {
+        let score = 0;
+        for (const term of terms) {
+          const hits = rows.filter((r) => r.title.includes(term) || r.body.includes(term)).length;
+          const idf = Math.log((rows.length - hits + 0.5) / (hits + 0.5));
+          const freq =
+            weights.title * d.title.filter((t) => t === term).length +
+            weights.body * d.body.filter((t) => t === term).length;
+          const length = d.title.length + d.body.length;
+          score +=
+            ((idf > 0 ? idf : 1e-6) * (freq * 2.2)) /
+            (freq + 1.2 * (0.25 + (0.75 * length) / avgdl));
+        }
+        const matched = terms.some((t) => d.title.includes(t) || d.body.includes(t));
+        return { id, score, matched };
+      });
+      return scores
+        .filter((s) => s.matched)
+        .sort((x, y) => y.score - x.score || (x.id < y.id ? -1 : 1));
+    };
+    for (const [terms, weights] of [
+      [['cache'], { title: 1, body: 1 }],
+      [['cache'], { title: 10, body: 1 }],
+      [['cache'], { title: 1, body: 10 }],
+      [['cache', 'y'], { title: 2.5, body: 0.5 }],
+    ] as const) {
+      const result = index.search({ terms, limit: 20, weights });
+      if (result.status !== 'ok') {
+        throw new Error('not ready');
+      }
+      const want = expected([...terms], weights);
+      expect(result.hits.map((hit) => hit.id)).toEqual(want.map((w) => w.id));
+      result.hits.forEach((hit, i) => {
+        expect(hit.score).toBeCloseTo(want[i]!.score, 10);
+      });
+    }
+    // 缺省权重为 1，可以只给一部分字段。
+    expect(index.search({ terms: ['cache'], limit: 20 })).toEqual(
+      index.search({ terms: ['cache'], limit: 20, weights: { title: 1 } })
+    );
+    expect(ids(index.search({ terms: ['cache'], limit: 1, weights: { title: 10 } }))).toEqual([
+      'a',
+    ]);
+    expect(ids(index.search({ terms: ['cache'], limit: 1, weights: { body: 10 } }))).toEqual(['b']);
+  });
+
+  test('VEC-1 向量长度等于 dimension、分量有限且范数大于 0，否则抛 TypeError 且不写入', () => {
+    const connection = open();
+    const indexes = openVectorIndexes(connection, { name: 'kb' });
+    const index = indexes.use(vectorIdentity);
+    const bad = [
+      new Float32Array(D - 1).fill(1),
+      new Float32Array(D + 1).fill(1),
+      new Float32Array(D * 2).fill(1),
+      Float32Array.from([1, Number.NaN, 0, 0]),
+      Float32Array.from([1, Number.POSITIVE_INFINITY, 0, 0]),
+      Float32Array.from([Number.NEGATIVE_INFINITY, 0, 0, 0]),
+      new Float32Array(D),
+    ];
+    for (const vector of bad) {
+      expect(() => index.put({ id: 'bad', revision: 'r1', vector }), String(vector)).toThrow(
+        TypeError
+      );
+      expect(() => index.search({ vector, limit: 1 }), String(vector)).toThrow(TypeError);
+    }
+    // 第一次写入就被拒绝：没有登记，也没有建表。
+    expect(indexes.list()).toEqual([]);
+    expect(tables(connection)).toEqual([]);
+
+    // 范数大于 0 的最小值、float32 的最大值都可以写入。
+    index.put({ id: 'tiny', revision: 'r1', vector: Float32Array.from([1e-45, 0, 0, 0]) });
+    index.put({ id: 'huge', revision: 'r1', vector: Float32Array.from([3.4e38, 3.4e38, 0, 0]) });
+    index.put({ id: 'kept', revision: 'r1', vector: unit(1) });
+    for (const vector of bad) {
+      expect(() => index.put({ id: 'kept', revision: 'r2', vector })).toThrow(TypeError);
+    }
+    index.markReady();
+    for (const vector of bad) {
+      expect(() => index.search({ vector, limit: 1 })).toThrow(TypeError);
+    }
+    expect(index.verify([{ id: 'kept', revision: 'r1' }])).toMatchObject({ stale: [] });
+    const result = index.search({ vector: unit(0), limit: 3 });
+    if (result.status !== 'ok') {
+      throw new Error('not ready');
+    }
+    expect(result.hits.map((hit) => hit.id)).toEqual(['tiny', 'huge', 'kept']);
+    expect(result.hits.map((hit) => hit.score)).toEqual([
+      expect.closeTo(1, 12),
+      expect.closeTo(Math.SQRT1_2, 12),
+      0,
+    ]);
+  });
+
+  test('VEC-2 score 为余弦相似度，前 limit 条与双精度暴力计算一致', () => {
+    const connection = open();
+    const dimension = 32;
+    const identity = { ...vectorIdentity, dimension };
+    const index = openVectorIndexes(connection, { name: 'kb' }).use(identity);
+    const random = seeded(42);
+    // 近似重复：每 50 条共用一个中心，只差 1e-4 量级的扰动，余弦彼此只差约 1e-8。
+    const centers = Array.from({ length: 8 }, () =>
+      Float32Array.from({ length: dimension }, () => random() - 0.5)
+    );
+    const stored = new Map<string, Float32Array>();
+    connection.atomic(() => {
+      for (let i = 0; i < 400; i++) {
+        const center = centers[i % centers.length]!;
+        const scale = 0.5 + random() * 4;
+        const vector = Float32Array.from(center, (v) => (v + (random() - 0.5) * 2e-4) * scale);
+        const id = `v${i}`;
+        stored.set(id, vector);
+        index.put({ id, revision: 'r1', vector });
+      }
+    });
+    index.markReady();
+
+    const cosine = (a: Float32Array, b: Float32Array) => {
+      let dot = 0;
+      let na = 0;
+      let nb = 0;
+      for (let j = 0; j < a.length; j++) {
+        dot += a[j]! * b[j]!;
+        na += a[j]! * a[j]!;
+        nb += b[j]! * b[j]!;
+      }
+      return dot / (Math.sqrt(na) * Math.sqrt(nb));
+    };
+    const brute = (query: Float32Array, limit: number, among?: ReadonlySet<string>) =>
+      [...stored]
+        .filter(([id]) => !among || among.has(id))
+        .map(([id, vector]) => ({ id, score: cosine(vector, query) }))
+        .sort((x, y) => y.score - x.score || (x.id < y.id ? -1 : 1))
+        .slice(0, limit);
+
+    const subset = new Set([...stored.keys()].filter((_, i) => i % 3 === 0));
+    for (let q = 0; q < 40; q++) {
+      const center = centers[q % centers.length]!;
+      const query = Float32Array.from(center, (v) => v + (random() - 0.5) * 1e-3);
+      for (const among of [undefined, subset]) {
+        const result = index.search({ vector: query, limit: 10, ...(among ? { among } : {}) });
+        if (result.status !== 'ok') {
+          throw new Error('not ready');
+        }
+        const want = brute(query, 10, among);
+        expect(result.hits.map((hit) => hit.id)).toEqual(want.map((w) => w.id));
+        result.hits.forEach((hit, i) => {
+          expect(Math.abs(hit.score - want[i]!.score)).toBeLessThan(1e-12);
+        });
+      }
+    }
+    // 余弦只看方向：同向为 1，反向为 -1，正交为 0，与长度无关。
+    const basis = openVectorIndexes(connection, { name: 'basis' }).use(vectorIdentity);
+    basis.put({ id: 'same', revision: 'r1', vector: Float32Array.from([3, 4, 0, 0]) });
+    basis.put({ id: 'opposite', revision: 'r1', vector: Float32Array.from([-0.3, -0.4, 0, 0]) });
+    basis.put({ id: 'orthogonal', revision: 'r1', vector: Float32Array.from([4, -3, 0, 0]) });
+    basis.markReady();
+    const result = basis.search({ vector: Float32Array.from([0.6, 0.8, 0, 0]), limit: 5 });
+    expect(result.status === 'ok' && result.hits.map((hit) => hit.id)).toEqual([
+      'same',
+      'orthogonal',
+      'opposite',
+    ]);
+    const scores = result.status === 'ok' ? result.hits.map((hit) => hit.score) : [];
+    expect(scores[0]).toBeCloseTo(1, 12);
+    expect(scores[1]).toBeCloseTo(0, 7);
+    expect(scores[2]).toBeCloseTo(-1, 12);
+  });
+});

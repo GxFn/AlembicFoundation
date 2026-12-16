@@ -1,7 +1,7 @@
 import type { FaultCode } from './fault.js';
 export type Outcome = 'OK' | 'FAILED' | 'CANCELLED' | FaultCode;
 export interface Fact {
-    op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic' | 'process.run';
+    op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic' | 'process.run' | 'search.text' | 'search.vector';
     outcome: Outcome;
     dispatched: boolean;
     waitMs: number;

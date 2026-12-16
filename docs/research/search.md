@@ -118,7 +118,7 @@ VEC 契约：
 
 ## 3 实测差异
 
-**FTS5**（`fts-probe.mjs`）【实测】
+**FTS5**（当时的 `fts-probe.mjs`，已删除，见第 7 节）【实测】
 
 | 项 | 结果 | 结论 |
 |---|---|---|
@@ -130,7 +130,7 @@ VEC 契约：
 | 同事务 | 主表、文档表、FTS 同一事务回滚后三者皆空 | `FTS-3` |
 | 过期发现 | 一条联表查询同时给出 stale、missing、orphan | `FTS-8` |
 
-**USearch 2.26.5**（`vec-probe.mjs`、`load-probe.mjs`）【实测】
+**USearch 2.26.5**（当时的 `vec-probe.mjs`、`load-probe.mjs`，已删除）【实测】
 
 | 项 | 结果 |
 |---|---|
@@ -202,8 +202,4 @@ Foundation 返回 `status`、`strategy`、`stale`、`exhausted`，不自行降�
 - Core 分词器输出是否全部满足 `FTS-2` 的字符要求。
 - 无内容表读不到原文，`snippet` 与高亮须由 Core 自己从主表生成。
 
-`docs/research/search-probes/` 下的 3 个脚本都把文件写在 `PROBE_DIR`（缺省为新建的系统临时目录）：
-- `node fts-probe.mjs`：FTS5 分词器、转义、表形态、过滤先于截断、同事务与过期发现。
-- `node vec-probe.mjs <目录>` 与 `node load-probe.mjs <目录>`：其中 `<目录>` 先执行 `npm install usearch@2.26.5 --prefix <目录>`。前者测 USearch 精确搜索、HNSW、键、维度、零向量与非有限值、保存加载、损坏文件、`view`、性能与 Worker；后者测从 SQLite 读出向量再搜索的成本。
-
-将来转为正式测试时，`fts-probe` 对应 `FTS-2` 至 `FTS-8`，`vec-probe` 对应 `VEC-2`、`VEC-6` 至 `VEC-8` 的底层前提。
+原 `search-probes/` 下的三个脚本已在 M5 中处理并删除：`fts-probe.mjs` 中仍适用的断言（分词与大小写、查询转义、无内容表的替换、过滤先于截断、同事务回滚、过期发现）转成了 `tests/search.test.ts`，外部内容表的断言只说明不选它的理由，没有保留；`vec-probe.mjs` 与 `load-probe.mjs` 测的是 USearch，按设计决定 X2 不再使用，结论保留在第 3 节。

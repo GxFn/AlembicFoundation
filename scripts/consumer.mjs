@@ -46,9 +46,16 @@ import { createReceipts } from '@alembic/foundation-node/receipts';
 import { type ProcessEnd, runProcess } from '@alembic/foundation-node/process';
 import { gitFailure, openRepository } from '@alembic/foundation-node/git';
 import { openInputRoot, type ReadOutcome } from '@alembic/foundation-node/input';
+import { openTextIndexes, openVectorIndexes, type SearchResult } from '@alembic/foundation-node/search';
 const scope: Scope = createScope();
 const db = openSqlite({ path: ':memory:', mode: 'write', busyTimeoutMs: 0 });
 const once = createReceipts(db).commitOnce({ scope: 's', id: 'i', fingerprint: 'f' }, () => 1);
+const text = openTextIndexes(db, { name: 'kb' }).use({ fields: ['title'], tokenizerVersion: 't' });
+text.put({ id: 'a', revision: 'r', terms: { title: ['x'] } });
+text.markReady();
+const found: SearchResult = text.search({ terms: ['x'], limit: 1, weights: { title: 2 } });
+const vectors = openVectorIndexes(db, { name: 'kb' }).use({ provider: 'p', model: 'm', modelRevision: 'r', dimension: 2, inputProfile: 'i', projectionVersion: 'v' });
+const near: SearchResult = vectors.search({ vector: new Float32Array([1, 0]), limit: 1 });
 await db.close();
 const gate = createGate({ concurrency: 1, maxPending: 0 });
 const ctx = createContext<{ id: string }>();
@@ -58,7 +65,7 @@ const run = await runProcess({ file: process.execPath, args: ['-e', ''], cwd: '.
 const end: ProcessEnd = run.end;
 const repo = await openRepository('.', { git: 'git', env: {}, maxOutputBytes: 1, signal: AbortSignal.timeout(5000) }).catch(gitFailure);
 const read: ReadOutcome = await (await openInputRoot('.')).readFile('package.json', { maxBytes: 1 << 20 });
-export { v, once, end, repo, read, createWorker, serveWorker };
+export { v, once, end, repo, read, found, near, createWorker, serveWorker };
 `,
 };
 

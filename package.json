@@ -26,7 +26,8 @@
     "check:consumer": "node scripts/consumer.mjs",
     "test": "vitest run",
     "check": "npm run build && npm run lint && npm run check:boundaries && npm run check:contracts && npm run check:api && npm run check:privacy && npm run test && npm run check:consumer",
-    "check:privacy": "node scripts/privacy.mjs"
+    "check:privacy": "node scripts/privacy.mjs",
+    "bench:search": "node scripts/bench-search.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.4.6",

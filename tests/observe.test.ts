@@ -5,6 +5,7 @@ import { createCache } from '@alembic/foundation/cache';
 import { createObservationChannel, type Fact, type Point } from '@alembic/foundation/observe';
 import { createGate } from '@alembic/foundation-node/gate';
 import { type ProcessOptions, runProcess } from '@alembic/foundation-node/process';
+import { openTextIndexes, openVectorIndexes } from '@alembic/foundation-node/search';
 import { openSqlite } from '@alembic/foundation-node/sqlite';
 import { createWorker } from '@alembic/foundation-node/worker';
 import { describe, expect, test } from 'vitest';
@@ -146,6 +147,40 @@ async function exercise(onFact?: (fact: Readonly<Fact>) => void) {
   const invalid = proc({ maxOutputBytes: 1.5 });
   await track(invalid);
   results.push(`range:${await invalid.catch((e) => e instanceof RangeError)}`);
+  // 搜索是同步的：未就绪、命中、参数不合法各一次。
+  const db = openSqlite({ path: ':memory:', mode: 'write', busyTimeoutMs: 0 });
+  const sink = onFact ? { onFact } : {};
+  const text = openTextIndexes(db, { name: 'obs', ...sink }).use({
+    fields: ['body'],
+    tokenizerVersion: 't',
+  });
+  const vector = openVectorIndexes(db, { name: 'obs', ...sink }).use({
+    provider: 'p',
+    model: 'm',
+    modelRevision: 'r',
+    dimension: 2,
+    inputProfile: 'i',
+    projectionVersion: 'v',
+  });
+  const search = (run: () => unknown) => {
+    operations++;
+    try {
+      results.push(`ok:${JSON.stringify(run())}`);
+    } catch (e) {
+      results.push(`err:${(e as Error).message}`);
+    }
+  };
+  search(() => text.search({ terms: ['secret'], limit: 1 })); // not-ready
+  text.put({ id: 'secret-id', revision: 'r1', terms: { body: ['secret'] } });
+  text.markReady();
+  search(() => text.search({ terms: ['secret'], limit: 1 }));
+  search(() => text.search({ terms: ['bad input'], limit: 1 }));
+  search(() => vector.search({ vector: new Float32Array([1, 0]), limit: 1 })); // not-ready
+  vector.put({ id: 'secret-id', revision: 'r1', vector: new Float32Array([1, 0]) });
+  vector.markReady();
+  search(() => vector.search({ vector: new Float32Array([1, 0]), limit: 1 }));
+  search(() => vector.search({ vector: new Float32Array([1]), limit: 1 }));
+  await db.close();
   await flush();
   return { operations, results };
 }
@@ -199,6 +234,12 @@ describe('observe', () => {
       'process.run:CANCELLED:true',
       'process.run:FAILED:false',
       'process.run:FAILED:false',
+      'search.text:OK:false',
+      'search.text:OK:true',
+      'search.text:FAILED:false',
+      'search.vector:OK:false',
+      'search.vector:OK:true',
+      'search.vector:FAILED:false',
     ]);
     // process.run 没有排队，waitMs 恒为 0。
     expect(facts.filter((f) => f.op === 'process.run').map((f) => f.waitMs)).toEqual([

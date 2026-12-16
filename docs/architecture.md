@@ -55,6 +55,7 @@
   /process    受控子进程
   /git        Git 只读查询
   /input      一次安全读取
+  /search     全文与向量检索
 ```
 
 两个包都没有根入口。包内部只允许以下运行时导入：
@@ -66,6 +67,7 @@
 - `process → node:child_process`
 - `git → process`
 - `input → node:fs/promises、node:crypto`
+- `search → node:crypto`；只引用 `sqlite` 的类型
 
 其余模块互不导入。`import type` 不受限制。
 
@@ -196,7 +198,8 @@ function createCache<T>(options: {
 ```ts
 type Outcome = 'OK' | 'FAILED' | 'CANCELLED' | FaultCode;
 interface Fact {
-  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic' | 'process.run';
+  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic' | 'process.run'
+    | 'search.text' | 'search.vector';
   outcome: Outcome;
   dispatched: boolean;                    // 调用方提供的工作是否已经开始
   waitMs: number;
@@ -217,6 +220,8 @@ type FactSink = (fact: Readonly<Fact>) => void;
 `sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。内层的故障从外层回调抛出时，外层按回调抛错处理：事务仍在则回滚、原样抛出，事实记 `FAILED`；事务已不在则按 `SQL-9` 得到 `OUTCOME_UNKNOWN`，事实也记 `OUTCOME_UNKNOWN`。内层的 `OUTCOME_UNKNOWN` 经外层原样抛出时，即使外层已经回滚成功，调用方拿到的仍是 `OUTCOME_UNKNOWN`：这是保守的结果，不做转换。模块自己判定的 `CLOSED` 事实记 `CLOSED`，例如回调关闭了连接后正常返回。
 
 `process.run` 的 `dispatched` 表示进程已经创建，`waitMs` 为 0。返回结果时记 `OK`（无论 `end` 是什么），取消时记 `CANCELLED`，参数不合法或无法创建进程时记 `FAILED`。
+
+`search.text` 与 `search.vector` 每次搜索上报一条。返回结果时记 `OK`（包括 `not-ready`），抛错时记 `FAILED`。`dispatched` 表示参数有效且索引已就绪，`waitMs` 为 0，`runMs` 是整个调用的耗时，包括重读向量矩阵的时间。
 
 `createObservationChannel` 沿用原型 v0.3 的设计，作为宿主侧的有界接收端：单次运行一个实例，限定允许的操作名，重建白名单对象，容量满时丢弃并计数。它的结果类型改用上面的 `Outcome`。
 
@@ -545,6 +550,106 @@ function openInputRoot(path: string): Promise<InputRoot>;
 
 已知限制：Linux 内核的文件时间粒度较粗（约数毫秒），同一时间刻内的等长原地改写可能检测不到；并发替换时，`stat` 与 `listDirectory` 可能原样抛出 `EINVAL`（macOS 的 `realpath`，见 `design/runtime.md` 第 4 节）；请求路径是字符串，无法读取名字不是 UTF-8 的文件；另一个进程在检查与打开之间反复把中间目录换成指向根外的链接时，可能读到根外的内容（挑错 i2，6400 次中 5 次），防住它需要逐段 `openat`，Node 不提供。
 
+### 5.15 search
+
+运行时只导入 `node:crypto`。`SqliteConnection` 只导入类型。
+
+```ts
+interface Hit { id: string; revision: string; score: number }
+type SearchResult =
+  | { status: 'ok'; hits: Hit[]; exhausted: boolean }
+  | { status: 'not-ready' };
+interface Expected { id: string; revision: string }
+interface IndexInfo<I> { id: string; identity: I; ready: boolean; items: number }
+
+interface Index {
+  readonly id: string;                        // 身份规范化 JSON 的 sha256，取前 16 个十六进制字符
+  remove(id: string): void;
+  markReady(): void;
+  verify(expected: Iterable<Expected>): { missing: string[]; stale: string[]; orphan: string[] };
+}
+
+// 全文
+interface TextIdentity<F extends string> { fields: readonly F[]; tokenizerVersion: string }
+interface TextIndex<F extends string> extends Index {
+  put(doc: { id: string; revision: string; terms: Record<F, readonly string[]> }): void;
+  search(query: {
+    terms: readonly string[];                 // 任一词元命中即为候选
+    limit: number;
+    weights?: Partial<Record<F, number>>;     // 缺省 1
+    among?: ReadonlySet<string>;              // 允许返回的 id，缺省不限制
+  }): SearchResult;
+}
+interface TextIndexes {
+  use<F extends string>(identity: TextIdentity<F>): TextIndex<F>;
+  list(): IndexInfo<TextIdentity<string>>[];
+  drop(id: string): void;
+}
+function openTextIndexes(connection: SqliteConnection,
+  options: { name: string; onFact?: FactSink }): TextIndexes;
+
+// 向量
+interface VectorIdentity {
+  provider: string; model: string;
+  modelRevision: string;                      // 模型摘要或版本，宿主给出
+  dimension: number;
+  inputProfile: string;                       // 指令前缀与文档模板的版本串
+  projectionVersion: string;                  // Core 的投影版本
+}
+interface VectorIndex extends Index {
+  put(item: { id: string; revision: string; vector: Float32Array }): void;
+  search(query: { vector: Float32Array; limit: number; among?: ReadonlySet<string> }): SearchResult;
+}
+interface VectorIndexes {
+  use(identity: VectorIdentity): VectorIndex;
+  list(): IndexInfo<VectorIdentity>[];
+  drop(id: string): void;
+}
+function openVectorIndexes(connection: SqliteConnection,
+  options: { name: string; onFact?: FactSink }): VectorIndexes;
+```
+
+`name` 是表名前缀，只允许 `[a-z][a-z0-9_]*`。每次 `search` 上报一条事实，`op` 为 `search.text` 或 `search.vector`，由宿主据此观察耗时。
+
+共同部分：
+
+- `IDX-1` 身份相同得到同一个索引，身份不同则内容互不可见。`use()` 不写库，第一次 `put` 或 `markReady` 时才建表和登记。
+- `IDX-2` 没有 `markReady` 的索引，`search` 返回 `not-ready`。只读连接上索引尚不存在时也是如此；其他连接建好并标记后，同一个对象的下一次搜索即可使用。
+- `IDX-3` `put` 整体替换同一 `id` 的旧内容。`put`、`remove`、`markReady`、`drop` 都经过 `atomic()`，随调用方的外层事务一起提交或回滚。
+- `IDX-4` `among` 在排序截断之前生效。满足条件的命中不少于 `limit` 时，恰好返回 `limit` 条。
+- `IDX-5` `score` 越大越好，只在同一次查询内可比较，同分按 `id` 的码点次序升序，与 JavaScript 默认比较在辅助平面字符上不同。`exhausted` 为真表示满足条件的命中已全部返回。
+- `IDX-6` 搜索反映调用时本连接可见的内容，包括当前事务中尚未提交的写入。事务回滚后，再次搜索不会看到已撤销的内容。
+- `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。
+- `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
+- `IDX-9` `id` 与 `revision` 不是良构的 UTF-16（`isWellFormed()` 为假）时，`put` 与 `remove` 抛 `TypeError`，不写入。
+
+全文：
+
+- `FTS-1` 每个词元原样成为一个索引词，不再切分，大小写按 Unicode 折叠，重音保留。`my_func`、`c++`、中文二元词都能按原样命中。词元为空、含空白、含 U+0000 或不是良构的 UTF-16 时抛 `TypeError`，不写入。查询词元按同一规则校验。
+- `FTS-2` 查询词元不会被当作查询语法。词元列表为空时返回空结果，`exhausted` 为真。
+- `FTS-3` 排序使用按字段加权的 BM25。
+
+向量：
+
+- `VEC-1` 写入与查询的向量长度必须等于 `dimension`，分量全部有限，范数大于 0，否则抛 `TypeError`，不写入。
+- `VEC-2` `score` 为余弦相似度，前 `limit` 条与双精度暴力计算一致。
+
+搜索是同步计算。条目很多时，由宿主把连接和索引放进 `/worker`。
+
+标准用法：
+
+1. Core 按当前分词版本与嵌入配置调用 `use()`。
+2. 日常写入：在同一个 `atomic()` 里写主表与 `put`。向量在事务外先算好，事务内核对 `revision` 未变再 `put`。
+3. 得到 `not-ready`：Core 决定降级并给出原因。宿主调度重建：分批在 `atomic()` 里读主表并 `put`，然后 `verify`，无差异后 `markReady`。
+4. 不再使用的身份由宿主用 `list()` 找出并 `drop()`。
+
+Core 保留分词、投影文本、字段权重、可见性、RRF 融合和降级原因。Foundation 不自行降级，也不自行重建。
+
+已知限制：
+
+- 另一个连接在搜索途中 `drop` 该索引时，搜索可能抛出 SQLite 的错误，例如 `no such table`。
+- 重读向量矩阵时，逐行读出的数据与新矩阵同时存在，额外占用约为矩阵的两倍。旧矩阵在重读完成前仍被引用，已有旧矩阵时峰值约为矩阵的三倍。
+
 ## 6 工程约定
 
 - npm workspaces、TypeScript 5.9 strict、ESM、Biome 2.4.6、Vitest 4。公开接口的约定见 [development.md](development.md) 第 2 节，内部写法不要求模仿现有代码。代码注释用中文，只解释原因和约束。
@@ -594,7 +699,6 @@ function openInputRoot(path: string): Promise<InputRoot>;
 | 阶段 | 入口 | 职责 | 允许的运行时导入 | 定稿文档 |
 |---|---|---|---|---|
 | M3 | `foundation-node/journal` | 带持有者的任务记录与可续读事件 | `node:sqlite`、`node:crypto`、`node:path`、`node:fs`、`/fault` | `design/journal.md` |
-| M5 | `foundation-node/search` | 全文与向量检索 | `node:crypto`、`/fault` | `design/search.md` |
 | M6 | `foundation/language` | 语言适配器的共用类型 | 无 | `design/language.md` |
 | M6 | `@alembic/lang-typescript`、`@alembic/lang-apple` | 每个依赖族一个适配器包 | 各包自定 | `design/language.md` |
 

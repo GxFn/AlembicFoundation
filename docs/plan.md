@@ -12,7 +12,7 @@
 | M2 | `foundation-node/sqlite`、`/receipts` | `architecture.md` 5.10、5.11 | M1 | 已实现，待评审 |
 | M3 | `foundation-node/journal` | `design/journal.md` | M2 | 待开始 |
 | M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已实现，待评审 |
-| M5 | `foundation-node/search` | `design/search.md` | M2 | 待开始 |
+| M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已实现，待评审 |
 | M6a | `foundation/language`、`@alembic/lang-typescript` | `design/language.md` | M4 | 待开始 |
 | M6b | `@alembic/lang-apple` | `design/language.md` | M6a，且用户指定真实 Xcode 工程 | 待开始 |
 | M7 | 五仓一次性改接，删除旧实现 | `tasks/` | 见第 4 节 | 待开始，需用户授权修改各仓 |
@@ -64,7 +64,7 @@ Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第
 
 ### M5 search
 
-- **输入**：`design/search.md`、`research/search.md`、`research/search-probes/`。
+- **输入**：`design/search.md`、`research/search.md`。原 `research/search-probes/` 已转成测试并删除。
 - **产出**：一个子路径。
 - **验收**：`IDX-*`、`FTS-*`、`VEC-*` 全部有测试；10,000 条 1,024 维向量的查询 p50 在开发机上低于 20 ms（用单独脚本测量，不放进 `check`）。
 - **停止**：需要引入任何第三方或原生依赖。
@@ -222,3 +222,16 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | input | 定位之后中间某段被换成文件时 `listDirectory` 得到 `not-directory` | 路径中间某一段存在但不是目录时三个方法都得到 `missing`（`readFile` 在定位之后遇到的按 `INPUT-6` 得到 `changed`）；`not-directory` 只用于最后一段存在且不是目录，`readdir` 报 `ENOTDIR` 时再 `lstat` 一次区分 |
 | 2026-12-15 | input | `undecodable` 的顺序；并发替换时 `stat`、`listDirectory` 的 `EINVAL` | 写进 `INPUT-8`：按字节序排列。`EINVAL` 写进 5.14 的已知限制 |
 | 2026-12-15 | input | Linux CI（ext4）上 FIFO 复用刚释放的 inode 号：打开后只比 `dev`、`ino` 通过，FIFO 被当成空文件返回（`INPUT-6`） | 打开后的 fstat 不是普通文件、或与打开前 lstat 的 ctime 不同，都得到 `changed`。inode 号被复用且新文件建在同一时间刻内时仍可能发现不了，写进已知限制。macOS 上改写打开所得 FileHandle 的 `stat` 确定地复现 |
+| 2026-12-15 | search | 设计稿的分词类别 `L* M* N* P* S* Co` | 实测会切开零宽连接符组成的表情、软连字符、零宽空格、词连接符和 U+180E，违反 `FTS-1`。改为 `L* M* N* P* S* Z* C*`，只以 U+0020 分隔 |
+| 2026-12-15 | search | 设计稿的“向量存归一化后的 float32” | 近似重复的向量上，300 次查询有 151 次前 10 名与双精度暴力计算不一致，违反 `VEC-2`。改存原始 float32 与双精度范数，300 次全部一致 |
+| 2026-12-15 | search | 矩阵缓存只看 `version` | `drop` 后用同一身份重建，`version` 重新计数，旧矩阵会被误用。登记行加自增的 `serial`，缓存以 `serial` 与 `version` 为键 |
+| 2026-12-15 | search | `limit` 不是正整数 | 抛 `RangeError`，与 `prune` 相同。SQLite 把负数 LIMIT 当作不限，会违反 `IDX-4` |
+| 2026-12-15 | search | 查询词元是否校验 | 与写入相同，按 `FTS-1` 的规则抛 `TypeError`。含空格的词元加引号后成为短语查询，会违反 `FTS-2`。已写入 `FTS-1` |
+| 2026-12-15 | search | 参数校验、就绪检查与空词元的先后 | 先校验参数，再检查就绪；就绪后空词元列表才直接返回空结果 |
+| 2026-12-15 | search | `search.text`、`search.vector` 事实的字段含义 | 返回结果记 `OK`（包括 `not-ready`），抛错记 `FAILED`；`dispatched` 为参数有效且已就绪，`waitMs` 为 0，`runMs` 为整个调用。已写入架构 5.5 |
+| 2026-12-15 | search | 架构第 7 节列出的 `/fault` | 没有用到，只登记 `node:crypto` |
+| 2026-12-15 | search | “同分按 `id` 升序”用哪种次序 | SQLite 的 BINARY 次序，即 Unicode 码点次序，全文与向量一致。已写入 `IDX-5` |
+| 2026-12-15 | search | 含孤立代理项或 U+0000 的 `id`、`revision`、词元 | 不转义，在入口拒绝。`id`、`revision` 不是良构的 UTF-16 时 `put`、`remove` 抛 `TypeError`（新增 `IDX-9`）；词元另拒绝 U+0000（`FTS-1`），查询词元同一规则。与 receipts 的 `ONCE-9` 同一机制，规则见 `development.md` 第 2 节 |
+| 2026-12-15 | search | 身份的规范化 JSON | 只取接口列出的字段，键按字母序，`fields` 保持调用方次序 |
+| 2026-12-15 | search | `verify` 的次序；未登记的索引上 `remove` 与 `verify` | `missing`、`stale` 按 `expected` 的次序，`orphan` 按 `id` 升序；未登记时 `remove` 不做任何事，`verify` 报全部缺失 |
+| 2026-12-15 | search | `drop` 收到未登记的 id | 不做任何事，也不拼进 SQL |

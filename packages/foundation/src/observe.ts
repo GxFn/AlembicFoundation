@@ -4,7 +4,15 @@ export type Outcome = 'OK' | 'FAILED' | 'CANCELLED' | FaultCode;
 
 // 模块上报的操作事实。只含技术字段，不含键、请求内容、返回值或错误文本。
 export interface Fact {
-  op: 'gate.run' | 'cache.get' | 'cache.load' | 'worker.run' | 'sqlite.atomic' | 'process.run';
+  op:
+    | 'gate.run'
+    | 'cache.get'
+    | 'cache.load'
+    | 'worker.run'
+    | 'sqlite.atomic'
+    | 'process.run'
+    | 'search.text'
+    | 'search.vector';
   outcome: Outcome;
   dispatched: boolean;
   waitMs: number;
