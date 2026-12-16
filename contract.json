@@ -246,7 +246,7 @@
         "IDX-4": "among 在排序截断之前生效，满足条件的命中不少于 limit 时恰好返回 limit 条",
         "IDX-5": "score 越大越好且只在同一次查询内可比较，同分按 id 的码点次序升序，exhausted 表示已全部返回",
         "IDX-6": "搜索反映本连接可见的内容，包括未提交的写入，回滚后不再看到已撤销的内容",
-        "IDX-7": "verify 按 id 与 revision 给出缺失、过期和多余项，不修复",
+        "IDX-7": "verify 按 id 与 revision 给出缺失、过期和多余项，不修复，missing 与 stale 按 expected 的次序，orphan 按 id 升序",
         "IDX-8": "drop 删除该索引的全部数据与登记，不影响其他索引，之后同一身份搜索得到 not-ready",
         "IDX-9": "id 与 revision 不是良构的 UTF-16 时，put 与 remove 抛 TypeError 且不写入",
         "FTS-1": "词元原样成为索引词，大小写折叠、重音保留，空词元、含空白或 U+0000、不良构时抛 TypeError 且不写入，查询词元同此",

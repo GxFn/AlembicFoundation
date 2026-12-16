@@ -619,7 +619,7 @@ function openVectorIndexes(connection: SqliteConnection,
 - `IDX-4` `among` 在排序截断之前生效。满足条件的命中不少于 `limit` 时，恰好返回 `limit` 条。
 - `IDX-5` `score` 越大越好，只在同一次查询内可比较，同分按 `id` 的码点次序升序，与 JavaScript 默认比较在辅助平面字符上不同。`exhausted` 为真表示满足条件的命中已全部返回。
 - `IDX-6` 搜索反映调用时本连接可见的内容，包括当前事务中尚未提交的写入。事务回滚后，再次搜索不会看到已撤销的内容。
-- `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。
+- `IDX-7` `verify` 按 `id` 与 `revision` 给出缺失、过期和多余项，不修复。`missing` 与 `stale` 按 `expected` 的次序，`orphan` 按 `id` 的码点次序升序。
 - `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
 - `IDX-9` `id` 与 `revision` 不是良构的 UTF-16（`isWellFormed()` 为假）时，`put` 与 `remove` 抛 `TypeError`，不写入。
 

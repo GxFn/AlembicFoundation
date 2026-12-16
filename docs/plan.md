@@ -235,3 +235,4 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | search | 身份的规范化 JSON | 只取接口列出的字段，键按字母序，`fields` 保持调用方次序 |
 | 2026-12-15 | search | `verify` 的次序；未登记的索引上 `remove` 与 `verify` | `missing`、`stale` 按 `expected` 的次序，`orphan` 按 `id` 升序；未登记时 `remove` 不做任何事，`verify` 报全部缺失 |
 | 2026-12-15 | search | `drop` 收到未登记的 id | 不做任何事，也不拼进 SQL |
+| 2026-12-15 | search | 测试缺口：顶层写入不经过 `atomic()`、向量单独 `remove` 不递增 `version`、未登记时 `remove` 不检查、登记表不用 `AUTOINCREMENT`、空词元先于就绪检查、权重 0 当作 1、`orphan` 倒序都发现不了（评审与挑错的变异） | 补测试（`IDX-1`、`IDX-2`、`IDX-3`、`IDX-6`、`IDX-7`、`IDX-8`、`FTS-3`），每条先把实现改坏确认能发现。`IDX-7` 写明 `missing`、`stale` 按 `expected` 的次序，`orphan` 按 `id` 升序 |

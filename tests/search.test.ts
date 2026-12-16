@@ -152,6 +152,15 @@ describe('search', () => {
     }
   });
 
+  test('IDX-1 未登记的索引上 remove 不做任何事：不抛错，不建表，也不登记', () => {
+    const connection = open();
+    for (const k of kinds(connection)) {
+      k.index.remove('a');
+      expect(k.indexes.list(), k.kind).toEqual([]);
+    }
+    expect(tables(connection)).toEqual([]);
+  });
+
   test('IDX-2 未 markReady 或只读连接上索引不存在时得到 not-ready，其他连接标记后同一对象下次可用', () => {
     const writer = open();
     const reader = open({ mode: 'read' });
@@ -169,6 +178,23 @@ describe('search', () => {
       w.put('b', 'r1');
       w.put('a', 'r2');
       expect(seen(r.all()), w.kind).toEqual(['a:r2', 'b:r1']);
+    });
+  });
+
+  test('IDX-2 未就绪时空词元列表同样得到 not-ready', () => {
+    const connection = open();
+    const index = openTextIndexes(connection, { name: 'kb' }).use({
+      fields: ['body'],
+      tokenizerVersion: 't',
+    });
+    expect(index.search({ terms: [], limit: 5 })).toEqual({ status: 'not-ready' });
+    index.put({ id: 'a', revision: 'r1', terms: { body: ['x'] } });
+    expect(index.search({ terms: [], limit: 5 })).toEqual({ status: 'not-ready' });
+    index.markReady();
+    expect(index.search({ terms: [], limit: 5 })).toEqual({
+      status: 'ok',
+      hits: [],
+      exhausted: true,
     });
   });
 
@@ -217,6 +243,25 @@ describe('search', () => {
       ).toThrow('rollback');
       expect(k.all(), k.kind).toEqual({ status: 'not-ready' });
       expect(k.indexes.list().some((info) => info.id === k.index.id)).toBe(false);
+    }
+  });
+
+  test('IDX-3 顶层的 put、remove、markReady、drop 各经过一次 atomic，上报一条 sqlite.atomic 事实', () => {
+    const facts: string[] = [];
+    const connection = open({ onFact: (fact) => facts.push(`${fact.op}:${fact.outcome}`) });
+    for (const k of kinds(connection)) {
+      const steps: [string, () => void][] = [
+        ['put', () => k.put('a', 'r1')],
+        ['put again', () => k.put('a', 'r2')],
+        ['remove', () => k.index.remove('a')],
+        ['markReady', () => k.index.markReady()],
+        ['drop', () => k.indexes.drop(k.index.id)],
+      ];
+      for (const [name, step] of steps) {
+        facts.length = 0;
+        step();
+        expect(facts, `${k.kind} ${name}`).toEqual(['sqlite.atomic:OK']);
+      }
     }
   });
 
@@ -385,6 +430,18 @@ describe('search', () => {
     }
   });
 
+  test('IDX-6 搜索之后单独 remove，下一次搜索不再返回被删的条目', () => {
+    const connection = open();
+    for (const k of kinds(connection)) {
+      k.put('a', 'r1');
+      k.put('b', 'r1');
+      k.index.markReady();
+      expect(seen(k.all()), k.kind).toEqual(['a:r1', 'b:r1']);
+      k.index.remove('a');
+      expect(seen(k.all()), k.kind).toEqual(['b:r1']);
+    }
+  });
+
   test('IDX-7 verify 按 id 与 revision 给出缺失、过期和多余项，不修复', () => {
     const connection = open();
     for (const k of kinds(connection)) {
@@ -395,19 +452,29 @@ describe('search', () => {
         orphan: [],
       });
       expect(tables(connection).some((t) => t.includes(k.index.id))).toBe(false);
-      k.put('a', 'r1');
-      k.put('b', 'r1');
-      k.put('c', 'r2');
+      for (const [id, revision] of [
+        ['a', 'r1'],
+        ['f', 'r1'],
+        ['c', 'r2'],
+        ['b', 'r1'],
+        ['h', 'r1'],
+        ['e', 'r1'],
+      ]) {
+        k.put(id!, revision!);
+      }
+      // missing 与 stale 按 expected 的次序，orphan 按 id 升序，与写入次序无关。
       function* expected(): Generator<Expected> {
+        yield { id: 'z', revision: 'r1' };
         yield { id: 'a', revision: 'r1' };
+        yield { id: 'h', revision: 'r2' };
         yield { id: 'c', revision: 'r3' };
         yield { id: 'd', revision: 'r1' };
       }
-      const report = { missing: ['d'], stale: ['c'], orphan: ['b'] };
+      const report = { missing: ['z', 'd'], stale: ['h', 'c'], orphan: ['b', 'e', 'f'] };
       expect(k.index.verify(expected()), k.kind).toEqual(report);
       expect(k.index.verify(expected()), k.kind).toEqual(report);
       k.index.markReady();
-      expect(seen(k.all()), k.kind).toEqual(['a:r1', 'b:r1', 'c:r2']);
+      expect(seen(k.all()), k.kind).toEqual(['a:r1', 'b:r1', 'c:r2', 'e:r1', 'f:r1', 'h:r1']);
     }
   });
 
@@ -439,6 +506,20 @@ describe('search', () => {
       k.index.markReady();
       expect(seen(k.all()), k.kind).toEqual(['z:r1']);
     });
+  });
+
+  test('IDX-8 删除最后登记的身份后用同一身份重建，写入次数相同也不沿用删除前的内容', () => {
+    const connection = open();
+    // 登记表里只有这一个身份：删除后登记表为空，重建时的登记行不能沿用删除前的编号。
+    for (const k of kinds(connection)) {
+      k.put('old', 'r1');
+      k.index.markReady();
+      expect(seen(k.all()), k.kind).toEqual(['old:r1']);
+      k.indexes.drop(k.index.id);
+      k.put('new', 'r1');
+      k.index.markReady();
+      expect(seen(k.all()), k.kind).toEqual(['new:r1']);
+    }
   });
 
   test('IDX-9 id 与 revision 不良构时，put 与 remove 抛 TypeError 且不写入', () => {
@@ -643,6 +724,9 @@ describe('search', () => {
       [['cache'], { title: 10, body: 1 }],
       [['cache'], { title: 1, body: 10 }],
       [['cache', 'y'], { title: 2.5, body: 0.5 }],
+      // 权重为 0 的字段不贡献分数：只在该字段命中的文档分数为 0，但仍是命中。
+      [['cache'], { title: 0, body: 1 }],
+      [['cache', 'y'], { title: 1, body: 0 }],
     ] as const) {
       const result = index.search({ terms, limit: 20, weights });
       if (result.status !== 'ok') {
