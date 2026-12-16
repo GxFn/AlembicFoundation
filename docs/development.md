@@ -60,7 +60,9 @@ Claude Code 可直接使用 `.claude/agents/` 中的 `researcher`、`reviewer`�
 - 参数用一个选项对象。必须由宿主决定的数值设为必填，不给默认值，例如容量、期限、输出上限。
 - 可预期的结果用带 `status` 或 `kind` 的联合类型返回，例如 `conflict`、`stale`、`not-ready`。错误只用于真正的失败。
 - 取消统一用 `signal`，超时也用它表达，不另设 `timeoutMs`。取消时以 `signal.reason` 拒绝。
+- 返回 Promise 的函数和方法不同步抛错，参数不合法也以拒绝报告。
 - 持有资源的对象都有 `close(): Promise<void>`，可等待、可重复调用。
+- 类型如实表达运行时的要求：必须同步的回调在类型上拒绝返回 Promise，经过 JSON 保存的值在类型上限定为 JSON 值。
 - 需要观测的模块接受可选的 `onFact`，事实不含键、路径、参数、内容和错误文本。
 - 底层错误原样抛出。需要识别时提供一个取细节的函数，例如 `sqliteErrorCode()`、`gitFailure()`，不包装成新错误类。
 - 第三方类型不出现在公开接口里。
