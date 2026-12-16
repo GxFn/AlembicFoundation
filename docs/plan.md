@@ -174,6 +174,8 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-15 | git | 冲突中的路径在 `listFiles('tracked')` 里重复（挑错 g13）；`listFiles('ignored')` 展开被忽略的目录 | `--deduplicate`；`--directory`，并跳过实测仍会列出的目录内文件 |
 | 2026-12-15 | git | 仓库根的路径含换行时 `openRepository` 抛 ENOENT（挑错 g8） | 三个目录分开查询。`--path-format=absolute` 已给出真实路径，去掉 `realpath`，git 不再导入 `node:fs/promises` |
 | 2026-12-15 | git | 无作用的覆盖（按 6.1 删除） | 删去 `core.untrackedCache`、`color.ui`、`diff.noprefix`、`diff.relative`、`log.showSignature` 的覆盖与 `--no-ext-diff`、`--no-textconv`、`--no-color`；`GIT_TERMINAL_PROMPT=0` 找不到起作用的场景，删去；`LC_ALL=C` 是按英文解析 stderr 的前提，保留 |
+| 2026-12-15 | git | 以 `/` 结尾的条目（嵌套仓库、被忽略的目录）交给 input 时得到 `TypeError`（挑错 g9） | `GIT-6` 补充：这类条目是目录，不能交给 `readFile`；需要读取时去掉结尾的 `/` 再交给 `listDirectory` |
+| 2026-12-15 | git | 引用文件的内容不是对象名；改名候选超过 1000 个 | 写进 5.13 的已知限制，不加测试：前者 Git 视同引用不存在，得到“尚无提交”；后者只检测内容完全相同的改名，是 Git 本身的行为 |
 | 2026-12-15 | git、input | 架构第 7 节列出的允许导入多于实际所需 | 只登记实际使用的：git 不用 `node:path`，input 不用 `node:fs`、`node:path`（常量取自 `node:fs/promises`） |
 | 2026-12-15 | input | `listDirectory`、`stat` 遇到根外或名字不符的路径 | 返回 `null`，不读取根外内容（裁定修改：改为如实区分的结果，见下方） |
 | 2026-12-15 | input | `mode` 含不含类型位 | 只含权限位（`& 0o7777`），类型由 `kind` 表达 |
