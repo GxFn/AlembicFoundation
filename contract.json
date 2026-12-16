@@ -152,7 +152,7 @@
         "SQL-4": "读取默认 number 且超出安全整数抛错，bigints 返回 bigint，arrays 按列顺序返回数组",
         "SQL-5": "最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部，exec 开启的事务中调用最外层 atomic 抛 TypeError",
         "SQL-6": "回调返回 Promise 时回滚并抛 TypeError，签名在类型上拒绝这样的回调",
-        "SQL-7": "回调抛错时回滚并原样抛出该错误",
+        "SQL-7": "回调抛错且事务仍在时回滚并原样抛出该错误，事务已被结束的按 SQL-9 处理",
         "SQL-8": "atomic 取写锁、openSqlite 切换日志模式等待超过 busyTimeoutMs 得到 BUSY，没有写入，打开时得到 BUSY 的连接已关闭",
         "SQL-9": "回调结束或提交时事务已不在、或提交失败无法确认结果时得到 OUTCOME_UNKNOWN（cause 为原错误），提交失败而事务仍开时先回滚再按原错误处理，嵌套保存点同样适用",
         "SQL-10": "close 可重复调用，之后任何调用（含关闭前准备好的语句）得到 CLOSED，关闭时事务未结束则回滚并拒绝，连接仍关闭，锁在关闭开始时释放，等进行中的备份结束才兑现",

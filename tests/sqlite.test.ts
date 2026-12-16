@@ -278,7 +278,7 @@ describe('sqlite', () => {
     ).toBeUndefined();
   });
 
-  test('SQL-7 回调抛错时回滚并原样抛出，约束冲突前的写入也被撤销', () => {
+  test('SQL-7 回调抛错且事务仍在时回滚并原样抛出，约束冲突前的写入也被撤销', () => {
     const connection = table(open());
     const failure = new Error('work failed');
     let caught: unknown;

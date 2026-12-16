@@ -214,7 +214,7 @@ type FactSink = (fact: Readonly<Fact>) => void;
 
 `cache.get` 的 `dispatched` 表示读取已被接纳，`waitMs` 是总耗时，`runMs` 为 0。加载耗时由 `cache.load` 上报。
 
-`sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。内层的故障从外层回调抛出时，外层按回调抛错处理：事务仍在则回滚、原样抛出，事实记 `FAILED`；事务已不在则按 `SQL-9` 得到 `OUTCOME_UNKNOWN`，事实也记 `OUTCOME_UNKNOWN`。模块自己判定的 `CLOSED` 事实记 `CLOSED`，例如回调关闭了连接后正常返回。
+`sqlite.atomic` 只由最外层事务上报，嵌套的保存点不单独上报。`dispatched` 表示已取得写锁、回调已开始，`waitMs` 是取得写锁的耗时，`runMs` 是回调加提交的耗时。内层的故障从外层回调抛出时，外层按回调抛错处理：事务仍在则回滚、原样抛出，事实记 `FAILED`；事务已不在则按 `SQL-9` 得到 `OUTCOME_UNKNOWN`，事实也记 `OUTCOME_UNKNOWN`。内层的 `OUTCOME_UNKNOWN` 经外层原样抛出时，即使外层已经回滚成功，调用方拿到的仍是 `OUTCOME_UNKNOWN`：这是保守的结果，不做转换。模块自己判定的 `CLOSED` 事实记 `CLOSED`，例如回调关闭了连接后正常返回。
 
 `process.run` 的 `dispatched` 表示进程已经创建，`waitMs` 为 0。返回结果时记 `OK`（无论 `end` 是什么），取消时记 `CANCELLED`，无法创建进程时记 `FAILED`。
 
@@ -363,7 +363,7 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
 - `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。在 `exec()` 自行开启的事务中调用最外层 `atomic()` 抛 `TypeError`：`atomic()` 是唯一的事务入口。
 - `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。签名在类型上拒绝这样的回调；被丢弃的 Promise 之后执行的语句不在事务内，属于调用方错误。
-- `SQL-7` 回调抛错时回滚，并原样抛出该错误。
+- `SQL-7` 回调抛错且事务仍在时，回滚并原样抛出该错误；事务已被结束的，按 `SQL-9` 处理。
 - `SQL-8` `atomic()` 取写锁、`openSqlite()` 切换日志模式时，等待超过 `busyTimeoutMs` 得到 `BUSY`，没有写入任何内容；打开时得到 `BUSY` 的连接已关闭。
 - `SQL-9` 回调结束或提交时事务已不在（SQLite 因磁盘已满、触发器 `RAISE(ROLLBACK)` 等错误自动回滚，或回调自行提交、回滚），以及提交失败且无法确认结果时，得到 `OUTCOME_UNKNOWN`，原始错误作为 `cause`。提交失败而事务仍然打开时，先回滚，再按原错误处理。嵌套的保存点同样适用。
 - `SQL-10` `close()` 可重复调用，之后的任何调用得到 `CLOSED`，包括关闭前已准备好的语句。关闭时事务未结束则先回滚，`close()` 以说明原因的错误拒绝，连接仍然关闭。本连接的锁在 `close()` 开始时释放；进行中的 `backup()` 继续完成，`close()` 等它们结束后才兑现。关闭开始后调用 `backup()` 得到 `CLOSED`。
@@ -375,7 +375,7 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 
 连接是同步的，会阻塞所在线程。大批写入、全量扫描和建索引，应由宿主把连接放进 `/worker` 的入口文件中执行。`/sqlite` 不自行创建线程。
 
-已知限制：绑定的字符串中的孤立代理项会被 `node:sqlite` 替换为 U+FFFD。以 `write` 打开操作系统层面只读的文件时，WAL 模式在打开时失败，delete 模式打开成功、写入时得到 SQLite 的只读错误。进程在备份途中被杀死时，临时文件留在目标目录。
+已知限制：绑定的字符串中的孤立代理项会被 `node:sqlite` 替换为 U+FFFD。以 `write` 打开操作系统层面只读的文件时，需要切换日志模式的会在打开时失败；不需要切换的会打开成功，写入时得到 SQLite 的只读错误（扩展错误码 8）。delete 日志模式下，备份进行中，其他连接（包括本连接）的提交会等待，超过 `busyTimeoutMs` 得到 `BUSY`；同一线程上的提交要等回到事件循环、备份释放读锁后才能完成，所以在备份兑现前必然等满 `busyTimeoutMs`。进程在备份途中被杀死时，临时文件留在目标目录。
 
 ### 5.11 receipts
 
