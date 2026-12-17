@@ -276,3 +276,14 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-16 | language | 指向重载签名算不算命中 | 记命中，单独计数（230 条）；另给只算实现体的数字（命中 594）。TypeScript 对重载调用只给出解析出的重载签名，适配器原样输出，不补实现体，写入 5.17 |
 | 2026-12-16 | language | 是否为 Core、Agent 快照生成 `dist/` | 不生成。ALB-319、ALB-329 记缺失，原因是跨包导入在快照中没有声明。验收结果见 `design/language.md` 第 7 节 |
 | 2026-12-16 | language | `Occurrence.span` 取什么范围 | 工具解析的名字：调用与构造为被调名字，导入为模块说明符，基类为类型名。写入 `Span` 的注释与 `LANG-5` |
+| 2026-12-16 | language | 宿主内存的验收看哪个数（原记录只给了连续五次的波动） | 首次分析（新宿主、冷子进程）的 RSS 增量不超过 100 MB；同一适配器连续分析 10 次，逐次记录增量，不随次数增长。`close()` 后堆回到基线、RSS 不回落，是 V8 与 malloc 没有归还。数字见 `design/language.md` 第 7 节 |
+| 2026-12-16 | language | 返回的对象归谁所有，同一结果内的数组能否共用（实现中各文件的 `coverage[].roles` 是同一个数组） | `LANG-11` 补写：每次 `analyze()`、`probe()` 返回调用方拥有的新对象，修改它们不影响以后的结果；`analyze()` 结果内的数组可以共用，类型为 `readonly`，不为此复制 |
+| 2026-12-16 | language | 没有 `read` 授权时 `probe()` 给什么 | 认可实现：`missing` 记 `variant-mismatch`，`needs` 为 `read` |
+| 2026-12-16 | language | `readRoots` 在 root 之外时，`reads` 的路径怎样写 | 认可实现：相对 root，以 `../` 开头 |
+| 2026-12-16 | language | 工具给出的目标一部分在输入之外时，只留输入内的目标、不作标记 | `targets` 只含输入内的目标，同时带 `unresolved: 'outside-input'`；`LANG-4` 写明非空 `targets` 带 `unresolved` 的含义 |
+| 2026-12-16 | language | 子进程崩溃、读取时内容已变的结果与正常结果身份相同（原 5.17 已知限制：宿主不应缓存） | `LANG-6` 不留例外：身份计入各文件的缺口（`path` 与 `gap`，按路径排序），删去这条已知限制。计入全部缺口而不只这两种：Apple 适配器的 `index-stale` 取决于文件时间，不在摘要中；其余缺口由输入决定，计入无害 |
+| 2026-12-16 | language | `scope` 之外文件的声明是否输出 | 不输出。`LANG-3`、`LANG-4` 写明：出现的 `targets` 可以指向结果中没有的声明 |
+| 2026-12-16 | language | 用 TypeScript 未公开的 `ts.matchFiles` 求 `include`、`exclude` | 认可；升级 `typescript` 时须确认它仍在（5.17 已知限制、`design/language.md` 第 6 节） |
+| 2026-12-16 | language | 验收的输入怎样取 | 认可实现的取法，写进验收记录（`design/language.md` 第 7 节） |
+| 2026-12-16 | language | 行为修正没有改版本号时身份不变 | 身份计入适配器自身运行代码的摘要（本包 `dist` 下各 `.js` 文件），创建适配器时计算一次，写入 `LANG-6` |
+| 2026-12-16 | language | 契约测试的标题用中文还是英文 | 中文，与仓库其余模块一致 |
