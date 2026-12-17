@@ -15,6 +15,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import type {
   AnalysisInput,
   AnalysisResult,
@@ -851,6 +853,27 @@ describe('lang-typescript 专有约定', () => {
       expect(legacy.reads).toEqual(forced.reads);
       expect(legacy.coverage).toEqual(forced.coverage);
       expect(legacy.identity).not.toBe(forced.identity);
+    } finally {
+      await warm.close();
+    }
+  });
+
+  test('5.17 常驻的子进程上，分析结束后宿主不再保留这次的 signal 与请求，不随分析次数累积', async () => {
+    setFlagsFromString('--expose-gc');
+    const gc = runInNewContext('gc') as () => void;
+    const warm = createTypeScriptAdapter();
+    const once = async () => {
+      const signal = new AbortController().signal;
+      await warm.analyze(input({ signal }));
+      return new WeakRef(signal);
+    };
+    try {
+      await once();
+      // 第二次用的是常驻的子进程。
+      const ref = await once();
+      await new Promise((resolve) => setImmediate(resolve));
+      gc();
+      expect(ref.deref()).toBeUndefined();
     } finally {
       await warm.close();
     }

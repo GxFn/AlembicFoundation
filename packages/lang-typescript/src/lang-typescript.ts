@@ -184,6 +184,9 @@ const everyFile = (files: readonly FileDigest[], gap: Gap): FileCoverage[] =>
 interface Child {
   process: ChildProcess;
   exited: Promise<Error | undefined>; // 无法启动时为启动的错误
+  // 子进程退出时交给正在进行的交换。exited 上只注册一次回调：常驻的子进程上每次交换都注册的话，
+  // 回调连同它保留的请求一直累积到子进程退出（实测每次分析 5000 个文件时宿主堆增长 216 KB）。
+  onExit?: ((failed: Error | undefined) => void) | undefined;
 }
 
 export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
@@ -212,15 +215,16 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
         }
       });
     });
-    const entry = { process: child, exited };
+    const entry: Child = { process: child, exited };
     // LANG-9：子进程退出（宿主收到 exit）后才移出集合，close() 等集合中的每一个都退出。
     // 空闲的子进程可能被系统终止（例如内存不足）：宿主处理 exit 之后的分析重新启动子进程；
     // 在那之前开始的分析仍交给它，按崩溃处理，全部文件记 tool-failed（5.17 已知限制）。
-    void exited.then(() => {
+    void exited.then((failed) => {
       children.delete(entry);
       if (idle === entry) {
         idle = undefined;
       }
+      entry.onExit?.(failed);
     });
     children.add(entry);
     return entry;
@@ -242,6 +246,7 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
           signal.removeEventListener('abort', stop);
           closed.signal.removeEventListener('abort', stop);
           child.process.off('message', onMessage);
+          child.onExit = undefined;
           then();
         }
       };
@@ -252,9 +257,7 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       signal.addEventListener('abort', stop);
       closed.signal.addEventListener('abort', stop);
       child.process.on('message', onMessage);
-      void child.exited.then((failed) =>
-        settle(() => (failed ? reject(failed) : resolve(undefined)))
-      );
+      child.onExit = (failed) => settle(() => (failed ? reject(failed) : resolve(undefined)));
       if (child.process.pid !== undefined) {
         child.process.send(request);
       }
