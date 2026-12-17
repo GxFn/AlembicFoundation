@@ -3,6 +3,7 @@ import { constants } from 'node:buffer';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
+  chmodSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -174,6 +175,32 @@ describe('lang-typescript 专有约定', () => {
     const none = await probe({ root: temp(), allow: ['read'], env: {}, signal });
     expect(none.variants).toEqual([]);
     expect(none.missing).toEqual([{ reason: 'variant-mismatch' }]);
+  });
+
+  test('LANG-10 probe 跳过没有权限列出的目录，其余照常找出变体', async () => {
+    const dir = copy();
+    mkdirSync(join(dir, 'locked'));
+    writeFileSync(join(dir, 'locked/tsconfig.json'), '{}');
+    chmodSync(join(dir, 'locked'), 0o000);
+    try {
+      const signal = AbortSignal.timeout(60_000);
+      const found = await probe({ root: dir, allow: ['read'], env: {}, signal });
+      expect(found.variants.map((v) => v.tsconfig).sort()).toEqual([
+        'tsconfig.json',
+        'tsconfig.other.json',
+      ]);
+    } finally {
+      chmodSync(join(dir, 'locked'), 0o755);
+    }
+  });
+
+  test('LANG-10 probe 列目录途中取消时以 reason 拒绝，不当作读不了的目录跳过', async () => {
+    const control = new AbortController();
+    const reason = new Error('stop');
+    // 调用时 signal 尚未触发；列第一个目录之前触发。
+    const pending = probe({ root, allow: ['read'], env: {}, signal: control.signal });
+    control.abort(reason);
+    await expect(pending).rejects.toBe(reason);
   });
 
   test('LANG-1 变体的 tsconfig 在 root 之外是输入错误', async () => {

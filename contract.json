@@ -318,7 +318,7 @@
       "package": "@alembic/lang-typescript",
       "entry": "@alembic/lang-typescript",
       "implements": "language",
-      "maxLines": 289,
+      "maxLines": 292,
       "imports": [
         "node:child_process",
         "node:crypto",

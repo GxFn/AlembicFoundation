@@ -318,8 +318,14 @@ export async function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVa
   const root = await openInputRoot(input.root);
   const variants: TypeScriptVariant[] = [];
   const visit = async (dir: string): Promise<void> => {
-    const listing = await root.listDirectory(dir, { signal: input.signal });
-    for (const { name, kind } of listing.kind === 'directory' ? listing.entries : []) {
+    const listing = await root.listDirectory(dir, { signal: input.signal }).catch((error) => {
+      // LANG-10、5.17：没有权限列出的目录跳过；其他 IO 错误（INPUT-9 原样抛出）照常抛出。
+      if (['EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+        return undefined;
+      }
+      throw error;
+    });
+    for (const { name, kind } of listing?.kind === 'directory' ? listing.entries : []) {
       const path = dir === '' ? name : `${dir}/${name}`;
       if (kind === 'directory' && name !== 'node_modules' && !name.startsWith('.')) {
         await visit(path);
