@@ -205,6 +205,55 @@ describe('lang-typescript 专有约定', () => {
     expect(big.declarations.some((d) => d.file === 'src/main.ts')).toBe(true);
   });
 
+  test('LANG-3 很长的二元表达式（2 万项拼接）照常分析：遍历用显式的栈，不耗尽调用栈', async () => {
+    const dir = copy();
+    const terms = Array.from({ length: 20_000 }, (_, i) => `"p${i}"`).join(' + ');
+    const text = `import { total } from './shapes.js';\nexport const s = ${terms};\ntotal([]);\n`;
+    writeFileSync(join(dir, 'src/long.ts'), text);
+    const long = await adapter.analyze(
+      input({
+        root: dir,
+        files: digestsOf(dir),
+        readRoots: [join(dir, 'node_modules')],
+        scope: ['src/long.ts'],
+      })
+    );
+    expect(long.coverage.find((c) => c.path === 'src/long.ts')?.gap).toBeUndefined();
+    expect(long.occurrences.find((o) => o.role === 'call')).toMatchObject({
+      span: { startLine: 3, startColumn: 0, endLine: 3, endColumn: 5 },
+      targets: ['src/shapes.ts#total'],
+    });
+  });
+
+  test('LANG-4 目标在不输出记录的 .js、.json 文件中时有键，不记 outside-input，声明不在结果中', async () => {
+    const dir = temp();
+    const options = {
+      module: 'NodeNext',
+      strict: true,
+      types: [],
+      allowJs: true,
+      resolveJsonModule: true,
+    };
+    writeFileSync(join(dir, 'package.json'), '{ "type": "module" }');
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }));
+    writeFileSync(join(dir, 'legacy.js'), 'export function legacy() {\n  return 1;\n}\n');
+    writeFileSync(join(dir, 'data.json'), '{ "a": 1 }\n');
+    writeFileSync(
+      join(dir, 'use.ts'),
+      "import { legacy } from './legacy.js';\nimport data from './data.json' with { type: 'json' };\nlegacy();\nexport const a = data.a;\n"
+    );
+    const mixed = await adapter.analyze(input({ root: dir, files: digestsOf(dir), readRoots: [] }));
+    expect(mixed.occurrences.map((o) => [o.role, o.targets, o.unresolved])).toEqual([
+      ['import', ['legacy.js'], undefined],
+      ['import', ['data.json'], undefined],
+      ['call', ['legacy.js#legacy'], undefined],
+    ]);
+    for (const path of ['legacy.js', 'data.json']) {
+      expect(mixed.coverage.find((c) => c.path === path)?.gap).toBe('unsupported-language');
+    }
+    expect(mixed.declarations.every((d) => d.file === 'use.ts')).toBe(true);
+  });
+
   test('LANG-3 LANG-6 工具进程在分析途中退出时全部文件记 tool-failed，身份与正常结果不同', async () => {
     const before = toolProcesses(tool);
     const fresh = createTypeScriptAdapter();

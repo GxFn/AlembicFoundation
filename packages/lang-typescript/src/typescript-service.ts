@@ -617,15 +617,19 @@ async function analyze(request: Request): Promise<Reply> {
     }
   }
 
+  // analyzed：files 中编译器用到的文件，目标在其中时有键（包括 .js 等不输出记录的文件）；
+  // fileOf：其中输出记录的文件。
   const analyzed = new Map<ts.SourceFile, string>();
   const fileOf = new Map<string, ts.SourceFile>();
   for (const { path } of request.files) {
+    const file = texts.has(abs(path)) ? program.getSourceFile(abs(path)) : undefined;
+    if (file !== undefined) {
+      analyzed.set(file, path);
+    }
     if (!gaps.has(path)) {
-      const file = program.getSourceFile(abs(path));
       if (file === undefined) {
         gaps.set(path, parseFailed.has(abs(path)) ? 'parse-failed' : 'variant-mismatch');
       } else {
-        analyzed.set(file, path);
         fileOf.set(path, file);
       }
     }
@@ -827,15 +831,17 @@ async function analyze(request: Request): Promise<Reply> {
     return undefined;
   };
   // 目标不是结构声明时（函数体内的声明、参数、匿名函数）随出现登记，键含名字所在的行列。
+  // 遍历一个文件时先登记在 pending 中，遍历成功后才并入 extra：遍历失败（tool-failed）时
+  // 丢弃的出现不会留下只被它们引用的声明。
   const extra = new Map<ts.Node, Declaration>();
   const extras = new Map<string, Declaration[]>();
-  const keyOf = (node: ts.Declaration) => {
+  const keyOf = (node: ts.Declaration, pending: Map<ts.Node, Declaration>) => {
     const file = node.getSourceFile();
     const path = analyzed.get(file);
     if (path === undefined) {
       return undefined;
     }
-    const known = structure(file, path).get(node) ?? extra.get(node);
+    const known = structure(file, path).get(node) ?? extra.get(node) ?? pending.get(node);
     if (known) {
       return known.key;
     }
@@ -854,16 +860,14 @@ async function analyze(request: Request): Promise<Reply> {
       ...(signed(node) ? { signature: signatureOf(node, file.text) } : {}),
       body: hasBody(node, file.isDeclarationFile),
     };
-    extra.set(node, declaration);
-    const list = extras.get(path) ?? [];
-    list.push(declaration);
-    extras.set(path, list);
+    pending.set(node, declaration);
     return declaration.key;
   };
 
   const walked = new Map<string, Occurrence[]>();
   const walk = (file: ts.SourceFile, path: string) => {
     const list: Occurrence[] = [];
+    const pending = new Map<ts.Node, Declaration>();
     const emit = (
       role: Role,
       at: ts.Node,
@@ -874,7 +878,7 @@ async function analyze(request: Request): Promise<Reply> {
       const targets: string[] = [];
       let outside = false;
       for (const node of nodes) {
-        const key = keyOf(owner(node));
+        const key = keyOf(owner(node), pending);
         if (key === undefined) {
           outside = true;
         } else {
@@ -954,7 +958,7 @@ async function analyze(request: Request): Promise<Reply> {
     };
     const intrinsic = (tag: ts.JsxTagNameExpression) =>
       ts.isJsxNamespacedName(tag) || (ts.isIdentifier(tag) && /^[a-z]|-/.test(tag.text));
-    const visit = (node: ts.Node): void => {
+    const visit = (node: ts.Node) => {
       if (ts.isCallExpression(node)) {
         if (node.expression.kind !== ts.SyntaxKind.ImportKeyword) {
           call('call', node, node.expression);
@@ -988,10 +992,27 @@ async function analyze(request: Request): Promise<Reply> {
           base(type.expression);
         }
       }
-      ts.forEachChild(node, visit);
     };
-    visit(file);
+    // 先序遍历用显式的栈：深层嵌套的表达式不会让遍历本身耗尽调用栈（检查器仍可能，见 5.17
+    // 已知限制）。
+    const stack: ts.Node[] = [file];
+    for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+      visit(node);
+      const children: ts.Node[] = [];
+      ts.forEachChild(node, (child) => {
+        children.push(child);
+      });
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i] as ts.Node);
+      }
+    }
     walked.set(path, list);
+    for (const [node, declaration] of pending) {
+      extra.set(node, declaration);
+      const own = extras.get(declaration.file) ?? [];
+      own.push(declaration);
+      extras.set(declaration.file, own);
+    }
   };
 
   const emitted = request.scope ?? request.files.map((f) => f.path);
