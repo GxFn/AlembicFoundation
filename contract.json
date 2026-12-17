@@ -285,7 +285,8 @@
         "JRN-12": "多个 commit 放进同一个外层 atomic 时一起提交或一起回滚",
         "JRN-13": "close 释放存活标记，不修改记录，不关闭宿主传入的连接，之后的调用（含持有者的 commit）得到 CLOSED",
         "JRN-14": "key、host 不是非空的良构字符串或 lockDirectory 为空串时抛 TypeError，maxEvents、limit 不是正的安全整数、after 不是非负安全整数、finishedBefore 不是有限数或锁文件路径超过 504 字节时抛 RangeError，都不写入",
-        "JRN-15": "可写连接已在事务中时 openJournal 抛 TypeError，不建表、不建锁文件，只读连接不受限制"
+        "JRN-15": "可写连接已在事务中时 openJournal 抛 TypeError，不建表、不建锁文件，只读连接不受限制",
+        "JRN-16": "返回的记录、事件页、事件、持有者与 commit、takeOver 的结果都是原型为 Object.prototype、只含签名字段的普通对象，列表是普通数组"
       }
     }
   }

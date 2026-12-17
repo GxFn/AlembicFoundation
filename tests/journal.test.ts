@@ -1008,6 +1008,50 @@ describe('journal', () => {
     expect(readdirSync(locks)).toHaveLength(1);
   });
 
+  test('JRN-16 记录、事件页、事件、持有者与提交、接管的结果都是只含签名字段的普通对象', async () => {
+    const plain = (value: unknown, keys: string[]) => {
+      expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+      expect(Object.keys(value as object).sort()).toEqual([...keys].sort());
+    };
+    const array = (value: unknown) => {
+      expect(Object.getPrototypeOf(value)).toBe(Array.prototype);
+      return value as unknown[];
+    };
+    const fields = ['key', 'host', 'instance', 'epoch', 'version', 'finished', 'state'];
+    const recordKeys = [...fields, 'createdAt', 'updatedAt'];
+    const previous = open();
+    previous.create('old', { phase: 'running' });
+    await previous.close();
+    const journal = open('daemon', { maxEvents: 2 });
+    const holder = journal.create('job', { phase: 'running' }, ticks(1, 3));
+    plain(holder, ['key', 'commit']);
+    plain(holder.commit({ events: ticks(4, 4) }), ['status', 'version']);
+    const record = journal.get('job')!;
+    plain(record, recordKeys);
+    plain(record.state, ['phase']);
+    for (const item of array(journal.list({ limit: 10 }))) {
+      plain(item, recordKeys);
+    }
+    for (const item of array(journal.holding())) {
+      plain(item, ['key', 'commit']);
+    }
+    const page = journal.events('job', { after: 2, limit: 10 });
+    plain(page, ['status', 'events', 'next', 'more']);
+    for (const event of array(page.status === 'ok' && page.events)) {
+      plain(event, ['seq', 'at', 'data']);
+      plain((event as { data: unknown }).data, ['kind', 'n']);
+    }
+    plain(journal.events('job', { after: 0, limit: 10 }), ['status', 'floor', 'head']);
+    plain(journal.events('nope', { after: 0, limit: 10 }), ['status']);
+    const result = taken(journal.takeOver('old'));
+    plain(result, ['status', 'record', 'holder']);
+    plain(result.record, recordKeys);
+    plain(result.holder, ['key', 'commit']);
+    plain(journal.takeOver('job'), ['status']);
+    plain(holder.commit({ finish: true }), ['status', 'version']);
+    plain(holder.commit({ finish: true }), ['status']);
+  });
+
   test('SQL-8 create、commit、takeOver、prune 等写锁超时得到 BUSY，不写入任何内容', async () => {
     const waiter = openSqlite({ path, mode: 'write', create: true, busyTimeoutMs: 0 });
     connections.push(waiter);

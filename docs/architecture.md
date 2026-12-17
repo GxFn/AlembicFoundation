@@ -718,6 +718,7 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 - `JRN-13` `close()` 释放存活标记，不修改任何记录，也不关闭宿主传入的连接。之后的调用得到 `CLOSED`，包括已取得的持有者的 `commit()`。
 - `JRN-14` `key` 与 `host`（包括 `list()` 的 `host`）不是非空的良构字符串（`isWellFormed()` 为假），或 `lockDirectory` 为空串时抛 `TypeError`；`maxEvents`、`limit` 不是正的安全整数，`after` 不是非负的安全整数，`finishedBefore` 不是有限数，或锁文件的绝对路径超过 504 字节时抛 `RangeError`。两者都不写入任何内容，`openJournal` 不建表、不建锁目录。
 - `JRN-15` 可写连接已在事务中（`atomic()`、`read()` 的回调中，或 `exec('BEGIN')` 开启的事务）时，`openJournal` 抛 `TypeError`，不建表、不建锁目录和锁文件：否则外层回滚后表随之消失，journal 却已返回。只读连接不受此限制。
+- `JRN-16` 返回的记录、事件页、事件、持有者，以及 `commit()`、`takeOver()` 的结果都是普通对象：原型为 `Object.prototype`，只含签名中的字段；列表是普通数组。`node:sqlite` 的行对象原型为 `null`，不直接返回。
 
 `S`、`E` 限定为 JSON 值：状态与事件内容经 `JSON.stringify` 保存、`JSON.parse` 还原，非有限数还原为 `null`；`JSON.stringify` 抛错时这次写入整个撤销（`JRN-1`、`JRN-3`）。没有索引签名的 `interface` 不能直接作为 `S`、`E`，请用 `type` 别名，泛型转发时带上同样的约束，与 5.11 相同。
 
