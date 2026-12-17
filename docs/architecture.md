@@ -852,7 +852,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 - `LANG-3` `files` 中每个文件在 `coverage` 中恰好出现一次。`roles` 中没有列出的角色表示未知，不表示没有。给出 `scope` 时只输出 `scope` 中文件的声明与出现，`scope` 之外的文件在 `coverage` 中 `declarations` 为假、`roles` 为空。
 - `LANG-4` `targets` 是工具给出的目标中位于 `files` 之内的部分，不按可信度过滤，不去重。为空时必须带 `unresolved`；非空时带 `unresolved`（只可能是 `outside-input`）表示工具还给了 `files` 之外的目标。`targets` 中的键可能不在本结果的 `declarations` 中，例如 `scope` 之外文件的声明不输出。
 - `LANG-5` 行从 1 起，列从 0 起按 UTF-16 码元。文件按 UTF-8 解码，开头的 BOM 不计，无效字节换成 U+FFFD，位置按解码后的文字计算；只有 LF 换行，CRLF 中的 CR 属于换行，单独的 CR、U+2028、U+2029 不换行。出现的 `span` 是工具解析的名字所在的范围：调用与构造为被调名字，导入为模块说明符，基类为类型名。文件读不到、不是普通文件或内容与摘要不一致时，该文件记为 `input-changed`，不输出它的记录。
-- `LANG-6` `identity` 由适配器版本与代码摘要、工具链、`variant`、`files` 与 `reads` 的摘要、`scope`，以及各文件的缺口（`path` 与 `gap`，按路径排序）计算。身份相同则结果相同。结果不随 `root` 的位置变化，不含 `root` 与 `readRoots` 的绝对路径。输入在调用时复制，调用之后修改输入不影响这次的结果与身份。各数组（含 `targets`）按固定顺序排列，与 `files`、`scope` 的顺序无关。
+- `LANG-6` `identity` 由适配器版本与代码摘要、工具链、`variant`、`files` 与 `reads` 的摘要、`scope`，以及各文件的缺口（`path` 与 `gap`，按路径排序）计算。身份相同则结果相同。结果不随 `root` 的位置变化：经符号链接到达同一项目时结果相同；项目复制到别处时，除 `reads` 与 `identity` 外结果相同，`reads` 相同则 `identity` 相同（编译器生成的索引含项目的绝对路径，复制后重新生成的索引是不同的 `reads`）。结果不含 `root` 与 `readRoots` 的绝对路径。输入在调用时复制，调用之后修改输入不影响这次的结果与身份。各数组（含 `targets`）按固定顺序排列，与 `files`、`scope` 的顺序无关。
 - `LANG-7` 编译索引只使用与 `variant` 匹配的单元。单元比源文件旧，或索引记录的位置上不是该符号的名称时，该文件记为 `index-stale`，不输出它的记录。
 - `LANG-8` `signal` 触发后以 `signal.reason` 拒绝，同时调用了 `close()` 也如此；不返回部分结果，返回前相关子进程已经退出。
 - `LANG-9` `close()` 可重复调用，兑现时本适配器启动的子进程都已退出。之后的 `analyze` 得到 `CLOSED`。

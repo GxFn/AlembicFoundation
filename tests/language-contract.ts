@@ -24,9 +24,11 @@ import type {
   AnalysisInput,
   AnalysisResult,
   FileDigest,
+  Gap,
   LanguageAdapter,
   Occurrence,
   ProbeInput,
+  ProbeLevel,
   ProbeResult,
   Role,
   Span,
@@ -47,14 +49,22 @@ export interface ContractSubject<V> {
   name: string;
   createAdapter(): LanguageAdapter<V>;
   probe(input: ProbeInput): Promise<ProbeResult<V>>;
-  project: string; // 样例项目目录，测试复制后使用；files 是其中 node_modules 以外的全部文件
+  project: string; // 样例项目目录，测试复制后使用；files 是其中 node_modules 与 readRoots 以外的全部文件
+  // 读取编译索引的适配器在复制项目之后、改动文件之后由它生成索引（放在 readRoots 中）。
+  prepare?(root: string): void;
   readRoots: readonly string[]; // 相对项目根
   variant: V;
   otherVariant: V; // LANG-7
+  // 变体中随项目位置改变的部分（如索引库的绝对路径）由它换算到 root，缺省原样使用。
+  place?(variant: V, root: string): V;
+  // LANG-10：列出 variant 与 otherVariant 所需的授权与环境变量（{root} 换成项目根），缺省为 read 与空环境。
+  discovery?: { allow: readonly ProbeLevel[]; env: Record<string, string> };
   tool: string; // 适配器子进程命令行中的标识，用来确认子进程已经退出（LANG-8、LANG-9）
+  resident?: boolean; // LANG-9：分析之后子进程常驻，缺省为真；每次分析启动一次的适配器为假
   traps: { env: Record<string, string>; markers: readonly string[] }; // LANG-2：env 中的 {root} 换成项目根
   unsupported: string; // LANG-3：适配器不支持的文件
   excluded: string; // LANG-3、LANG-7：只属于 otherVariant 的文件
+  excludedGap?: Gap; // excluded 在 variant 下的缺口，缺省 variant-mismatch
   spans: readonly SpanSite[]; // LANG-5：名字的范围，含一处补充平面字符之后的位置
   // LANG-5：写进样例项目副本后分析的文件（字节）与其中名字的范围。字节中要有开头的 UTF-8 BOM、
   // CRLF、单独的 CR、U+2028、U+2029 与无效的 UTF-8 字节。
@@ -63,10 +73,11 @@ export interface ContractSubject<V> {
   change: { file: string; text: string; name: string };
   sites: {
     union: Site; // LANG-3、LANG-4：工具给出两个以上目标，都在别的文件中
-    partial: Site; // LANG-4：工具给出的目标一部分在 files 之外
-    untyped: Site; // LANG-4：untyped-receiver
+    // LANG-4：工具给出的目标一部分在 files 之外；适配器看不到 files 之外同一目标的声明时省略
+    partial?: Site;
+    untyped?: Site; // LANG-4：untyped-receiver；工具不会给出时省略
     outside: Site; // LANG-4：outside-input
-    unknown: Site; // LANG-4：no-target
+    unknown?: Site; // LANG-4：no-target；工具不会给出时省略
     switched: Site & { main: string; other: string }; // LANG-7：两个变体下目标所在的文件
   };
 }
@@ -91,9 +102,11 @@ function snapshot(root: string): string[] {
     });
 }
 
-export function digestsOf(root: string): FileDigest[] {
+// exclude 是相对 root 的目录（readRoots），其中的文件不计入。
+export function digestsOf(root: string, exclude: readonly string[] = []): FileDigest[] {
   return readdirSync(root, { recursive: true, encoding: 'utf8' })
     .filter((path) => !path.split('/').includes('node_modules'))
+    .filter((path) => !exclude.some((dir) => path === dir || path.startsWith(`${dir}/`)))
     .filter((path) => lstatSync(join(root, path)).isFile())
     .sort()
     .map((path) => ({ path, digest: digestOf(readFileSync(join(root, path))) }));
@@ -159,27 +172,30 @@ export function languageContract<V>(subject: ContractSubject<V>) {
     let toolchain: Toolchain;
     let adapter: LanguageAdapter<V>;
     let main: AnalysisResult;
+    const place = (variant: V, at: string) => subject.place?.(variant, at) ?? variant;
     const input = (patch: Partial<AnalysisInput<V>> = {}): AnalysisInput<V> => ({
       root,
       files,
       readRoots: subject.readRoots.map((r) => join(root, r)),
-      variant: subject.variant,
       toolchain,
       privateDir,
       signal: AbortSignal.timeout(60_000),
       ...patch,
+      variant: place(patch.variant ?? subject.variant, patch.root ?? root),
     });
-    const copyProject = () => {
-      const dir = temp('alembic-lang-');
+    const copyTo = (dir: string) => {
       cpSync(subject.project, dir, { recursive: true });
+      subject.prepare?.(dir);
       return dir;
     };
+    const copyProject = () => copyTo(temp('alembic-lang-'));
+    const digests = (at: string) => digestsOf(at, subject.readRoots);
 
     beforeAll(async () => {
       root = copyProject();
       privateDir = temp('alembic-lang-private-');
       before = snapshot(root);
-      files = digestsOf(root);
+      files = digests(root);
       const found = await subject.probe({
         root,
         allow: ['read'],
@@ -189,7 +205,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       toolchain = found.toolchains[0] as Toolchain;
       adapter = subject.createAdapter();
       main = await adapter.analyze(input());
-    });
+    }, 60_000);
     afterAll(async () => {
       await adapter.close();
       for (const dir of temps.splice(0)) {
@@ -260,7 +276,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(main.coverage.map((c) => c.path)).toEqual(files.map((f) => f.path));
       const gaps = new Map(main.coverage.map((c) => [c.path, c.gap]));
       expect(gaps.get(subject.unsupported)).toBe('unsupported-language');
-      expect(gaps.get(subject.excluded)).toBe('variant-mismatch');
+      expect(gaps.get(subject.excluded)).toBe(subject.excludedGap ?? 'variant-mismatch');
       for (const c of main.coverage.filter((c) => c.gap !== undefined)) {
         expect(c).toMatchObject({ declarations: false, roles: [] });
         expect(main.declarations.filter((d) => d.file === c.path)).toEqual([]);
@@ -299,21 +315,22 @@ export function languageContract<V>(subject: ContractSubject<V>) {
     test('LANG-4 目标是工具给出的 files 内的目标，为空或另有 files 之外的目标时带 unresolved', () => {
       expect(at(main, subject.sites.union).targets.length).toBeGreaterThanOrEqual(2);
       expect(at(main, subject.sites.union).unresolved).toBeUndefined();
-      const partial = at(main, subject.sites.partial);
-      expect(partial.targets.length).toBeGreaterThan(0);
-      expect(partial.unresolved).toBe('outside-input');
-      expect(at(main, subject.sites.untyped)).toMatchObject({
-        targets: [],
-        unresolved: 'untyped-receiver',
-      });
+      const { partial, untyped, unknown } = subject.sites;
+      if (partial) {
+        const found = at(main, partial);
+        expect(found.targets.length).toBeGreaterThan(0);
+        expect(found.unresolved).toBe('outside-input');
+      }
+      if (untyped) {
+        expect(at(main, untyped)).toMatchObject({ targets: [], unresolved: 'untyped-receiver' });
+      }
       expect(at(main, subject.sites.outside)).toMatchObject({
         targets: [],
         unresolved: 'outside-input',
       });
-      expect(at(main, subject.sites.unknown)).toMatchObject({
-        targets: [],
-        unresolved: 'no-target',
-      });
+      if (unknown) {
+        expect(at(main, unknown)).toMatchObject({ targets: [], unresolved: 'no-target' });
+      }
       for (const o of main.occurrences) {
         if (o.targets.length === 0) {
           expect(o.unresolved, JSON.stringify(o)).toBeDefined();
@@ -337,10 +354,11 @@ export function languageContract<V>(subject: ContractSubject<V>) {
     test('LANG-5 按 UTF-8 解码，开头的 BOM 不计，无效字节为 U+FFFD；只有 LF 换行，单独的 CR、U+2028、U+2029 不换行', async () => {
       const copy = copyProject();
       writeFileSync(join(copy, subject.lines.file), subject.lines.bytes);
+      subject.prepare?.(copy);
       const result = await adapter.analyze(
         input({
           root: copy,
-          files: digestsOf(copy),
+          files: digests(copy),
           readRoots: subject.readRoots.map((r) => join(copy, r)),
           scope: [subject.lines.file],
         })
@@ -353,7 +371,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
           endColumn: s.endColumn,
         });
       }
-    });
+    }, 60_000);
 
     test('LANG-5 读不到、不是普通文件或内容与摘要不符的文件记 input-changed，没有记录', async () => {
       const copy = copyProject();
@@ -387,15 +405,15 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       } finally {
         chmodSync(join(copy, unreadable), 0o644);
       }
-    });
+    }, 60_000);
 
     test('LANG-6 摘要不变而读到的内容已变（input-changed）时，身份与正常结果不同', async () => {
       const copy = copyProject();
-      const digests = digestsOf(copy);
+      const listed = digests(copy);
       const at = () =>
         input({
           root: copy,
-          files: digests,
+          files: listed,
           readRoots: subject.readRoots.map((r) => join(copy, r)),
         });
       const normal = await adapter.analyze(at());
@@ -406,7 +424,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       // 读到的 files 之外的文件相同，身份只可能因缺口而不同。
       expect(changed.reads).toEqual(normal.reads);
       expect(changed.identity).not.toBe(normal.identity);
-    });
+    }, 60_000);
 
     test('LANG-6 输入在调用时复制：调用之后修改 files、scope、variant、toolchain 不影响这次的结果与身份', async () => {
       const scope = [subject.sites.union.file];
@@ -414,14 +432,14 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         ...input({ scope }),
         files: files.map((f) => ({ ...f })),
         scope: [...scope],
-        variant: structuredClone(subject.variant),
+        variant: structuredClone(place(subject.variant, root)),
         toolchain: { ...toolchain },
       };
       const pending = adapter.analyze(mutable);
       (mutable.files[0] as FileDigest).digest = digestOf('changed');
       mutable.files.reverse().pop();
       mutable.scope.push(subject.change.file);
-      Object.assign(mutable.variant as object, subject.otherVariant);
+      Object.assign(mutable.variant as object, place(subject.otherVariant, root));
       mutable.toolchain.version = `${toolchain.version}-changed`;
       expect(await pending).toEqual(await adapter.analyze(input({ scope })));
     });
@@ -453,21 +471,33 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(new Set(main.declarations.map((d) => d.key)).size).toBe(main.declarations.length);
     }, 60_000);
 
-    test('LANG-6 结果不随 root 的位置变化（换一层目录的副本、经符号链接到达），不含 root 与 readRoots 的绝对路径', async () => {
-      const deeper = join(temp('alembic-lang-'), 'a', 'b');
-      cpSync(subject.project, deeper, { recursive: true });
+    test('LANG-6 结果不随 root 的位置变化：经符号链接到达时相同，复制到别处时除 reads 与 identity 外相同、reads 相同则 identity 相同，都不含 root 与 readRoots 的绝对路径', async () => {
+      const readRootsAt = (at: string) => subject.readRoots.map((r) => join(at, r));
       const link = join(temp('alembic-lang-'), 'link');
       symlinkSync(root, link);
-      for (const at of [deeper, link]) {
-        const readRoots = subject.readRoots.map((r) => join(at, r));
-        expect(await adapter.analyze(input({ root: at, readRoots }))).toEqual(main);
+      expect(await adapter.analyze(input({ root: link, readRoots: readRootsAt(link) }))).toEqual(
+        main
+      );
+      // 复制后重新生成的编译索引含新位置的绝对路径，是不同的 reads；reads 按路径加摘要的数组比较。
+      const deeper = copyTo(join(temp('alembic-lang-'), 'a', 'b'));
+      const copied = await adapter.analyze(input({ root: deeper, readRoots: readRootsAt(deeper) }));
+      const { reads, identity, ...rest } = copied;
+      const { reads: mainReads, identity: mainIdentity, ...mainRest } = main;
+      expect(rest).toEqual(mainRest);
+      const listed = (list: readonly FileDigest[]) =>
+        JSON.stringify(list.map((r) => [r.path, r.digest]));
+      expect(identity === mainIdentity).toBe(listed(reads) === listed(mainReads));
+      for (const [result, at] of [
+        [main, root],
+        [copied, deeper],
+      ] as const) {
+        const text = JSON.stringify(result);
+        const absolute = [at, ...readRootsAt(at)];
+        for (const path of [...absolute, ...absolute.map((p) => realpathSync(p))]) {
+          expect(text.includes(path), path).toBe(false);
+        }
       }
-      const text = JSON.stringify(main);
-      const absolute = [root, ...subject.readRoots.map((r) => join(root, r))];
-      for (const path of [...absolute, ...absolute.map((p) => realpathSync(p))]) {
-        expect(text.includes(path), path).toBe(false);
-      }
-    });
+    }, 60_000);
 
     test('LANG-6 身份随 files 与 reads 的摘要、变体和 scope 改变', async () => {
       const identities = new Set([main.identity]);
@@ -494,18 +524,19 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         digestOf(readFileSync(join(copy, read.path)))
       );
       expect(moved.identity).not.toBe(main.identity);
-    });
+    }, 60_000);
 
     test('LANG-6 文件改动后，常驻子进程与新启动的子进程结果相同', async () => {
       const copy = copyProject();
       const at = () =>
         input({
           root: copy,
-          files: digestsOf(copy),
+          files: digests(copy),
           readRoots: subject.readRoots.map((r) => join(copy, r)),
         });
       const before = await adapter.analyze(at());
       appendFileSync(join(copy, subject.change.file), subject.change.text);
+      subject.prepare?.(copy);
       const warm = await adapter.analyze(at());
       expect(warm.identity).not.toBe(before.identity);
       expect(warm.declarations.some((d) => d.name === subject.change.name)).toBe(true);
@@ -602,7 +633,9 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       const fresh = subject.createAdapter();
       await fresh.analyze(input());
       const idle = started(before);
-      expect(idle.length).toBeGreaterThan(0);
+      if (subject.resident ?? true) {
+        expect(idle.length).toBeGreaterThan(0);
+      }
       const pending = fresh.analyze(input());
       const first = fresh.close();
       const second = fresh.close();
@@ -626,10 +659,18 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         chmodSync(locked, 0o700);
       }
       const signal = AbortSignal.timeout(60_000);
-      const found = await subject.probe({ root, allow: ['read'], env: {}, signal });
-      expect(found.variants).toContainEqual(subject.variant);
-      expect(found.variants).toContainEqual(subject.otherVariant);
-    });
+      const { allow, env } = subject.discovery ?? { allow: ['read'], env: {} };
+      const found = await subject.probe({
+        root,
+        allow,
+        env: Object.fromEntries(
+          Object.entries(env).map(([n, v]) => [n, v.replaceAll('{root}', root)])
+        ),
+        signal,
+      });
+      expect(found.variants).toContainEqual(place(subject.variant, root));
+      expect(found.variants).toContainEqual(place(subject.otherVariant, root));
+    }, 60_000);
 
     test('LANG-11 返回的对象都是只含签名字段的普通对象，列表是普通数组', async () => {
       // 原型为 Object.prototype；自有键都是签名中的字段，必填的都在。
