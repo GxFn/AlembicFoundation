@@ -61,6 +61,9 @@
 
 @alembic/lang-typescript       依赖两个基础包与 typescript（精确版本）
   （根入口）  TypeScript 语言适配器与 probe()
+
+@alembic/lang-apple            依赖两个基础包；读取程序在 macOS 上构建，运行时加载 Xcode 的 libIndexStore
+  （根入口）  Swift、Objective-C 语言适配器与 probe()
 ```
 
 两个基础包都没有根入口；语言适配器包只有根入口（每个依赖族一个包，见 5.17）。包内部只允许以下运行时导入：
@@ -76,6 +79,8 @@
 - `journal → node:sqlite、node:crypto、node:path、node:fs、fault`；只引用 `sqlite` 与 `receipts` 的类型
 - `lang-typescript → node:child_process、node:crypto、node:fs、node:path、/fault、/input`
 - `typescript-service`（`lang-typescript` 包内的子进程脚本，不导出）`→ node:buffer、node:crypto、node:fs、node:path、/map、/input、typescript`
+- `lang-apple → node:buffer、node:child_process、node:crypto、node:fs/promises、node:path、/fault、/input`，以及包内的 `apple-index`
+- `apple-index`（`lang-apple` 包内的模块，不导出）没有运行时导入
 
 其余模块互不导入。`import type` 不受限制。`contract.json` 中 `entry` 为 `null` 的模块是包内脚本，不导出、没有接口快照；`implements` 表示该模块实现另一个模块的契约，`catch` 的注释可以引用那些编号；`typesOnly` 的入口没有运行时导出。
 
@@ -754,9 +759,9 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 
 锁文件路径的长度按调用方给的路径检查（按当前工作目录解析，不展开符号链接），SQLite 比较的是展开符号链接后的完整路径，两者可能不同。给的路径不超过 504 字节、展开后超长的，可写的 `openJournal` 在建表、建目录之后打开锁文件时失败，得到 SQLite 的“无法打开”错误（错误码 14）；给的路径超过 504 字节、真实路径较短的，也在入口被拒绝，调用方可以改传真实路径。
 
-### 5.17 language 与 lang-typescript
+### 5.17 language、lang-typescript 与 lang-apple
 
-`@alembic/foundation/language` 只有类型：Core 依赖这组接口，不依赖任何语言工具。每个依赖族一个适配器包，各自导出 `probe()` 与适配器工厂；适配器只报告工具给出的事实，置信度、候选、去重与关系种类都由 Core 决定（决定与理由见 `design/language.md` 第 1 节）。首个适配器是 `@alembic/lang-typescript`。
+`@alembic/foundation/language` 只有类型：Core 依赖这组接口，不依赖任何语言工具。每个依赖族一个适配器包，各自导出 `probe()` 与适配器工厂；适配器只报告工具给出的事实，置信度、候选、去重与关系种类都由 Core 决定（决定与理由见 `design/language.md` 第 1 节）。首个适配器是 `@alembic/lang-typescript`，第二个是读取 Xcode 编译索引的 `@alembic/lang-apple`。
 
 ```ts
 // @alembic/foundation/language
@@ -831,6 +836,15 @@ interface ProbeResult<Variant> {
 interface TypeScriptVariant { tsconfig: string }            // 相对 root
 function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant>;
 function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
+
+// @alembic/lang-apple（根入口）
+interface AppleVariant {
+  indexStore: string;       // 派生目录中 Index.noindex/DataStore 的绝对路径，须在 readRoots 内
+  target: string;           // 去掉系统版本的目标三元组，如 arm64-apple-ios-simulator
+  configuration: string;    // 单元输出路径中 <工程>.build 之后的一段，如 Debug-iphonesimulator
+}
+function createAppleAdapter(): LanguageAdapter<AppleVariant>;
+function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 ```
 
 - `LANG-1` `probe()` 与 `analyze()` 只写 `privateDir` 和系统临时目录，项目目录前后完全一致。
@@ -851,7 +865,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 
 键的写法各适配器相同。文件本身的键是路径；结构声明（文件、模块与命名空间层的声明及其成员，各适配器定义哪些是结构声明）的键为 `路径#限定名`，限定名以 `.` 连接各层的名字，同一限定名重复出现时按源码顺序从第二个起加 `~2`、`~3`；其余声明的键为 `路径#名字@行:列`，行列是名字的起点（`LANG-5`）。组成键的名字中的 `%`、`#`、`.`、`~`、`@` 写成 `%25`、`%23`、`%2E`、`%7E`、`%40`，孤立的代理项写成 `%u` 加四位大写十六进制（如 `%uD800`）；路径中的 `%`、`#` 写成 `%25`、`%23`。`name` 与 `file` 不转义。`name` 与 `receiver` 是良构字符串：其中的孤立代理项（如字符串字面量名字 `'\uD800'`，或截断时切开的代理对）换成 U+FFFD，需要区分原样的名字时用键；`signature` 与位置来自按 UTF-8 解码后的文字（`LANG-5`），本来就良构。
 
-每个适配器包都必须通过同一套契约测试。套件在 `tests/language-contract.ts`，以适配器工厂、`probe()` 与样例项目为参数，由各包的测试文件调用；样例项目放在 `tests/fixtures/<包名>/`，其中的 `node_modules` 是测试数据（依赖声明与 `LANG-2` 的陷阱）。
+每个适配器包都必须通过同一套契约测试。套件在 `tests/language-contract.ts`，以适配器工厂、`probe()` 与样例项目为参数，由各包的测试文件调用；样例项目放在 `tests/fixtures/<包名>/`，其中的 `node_modules` 是测试数据（依赖声明与 `LANG-2` 的陷阱）。读取编译索引的适配器，样例项目只签入源码：测试复制项目之后现场编译出索引，放在 `readRoots` 中（lang-apple 为项目下的 `home/`，模仿 Xcode 的默认派生目录）；需要 Xcode 的测试在其他平台上跳过并写明原因。
 
 **lang-typescript 的约定**
 
@@ -866,6 +880,23 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 - **身份（`LANG-6`）。** `identity` 是以下内容的 JSON 的 sha256：适配器 `id`、版本与运行代码摘要（创建适配器时计算一次：本包 `dist` 下各 `.js` 文件，加上它们经相对路径与 `@alembic` 包名传递导入的模块，如子进程用到的 `/input` 与 `/map` 的实现；只取各文件内容的 sha256 并排序，与安装位置无关），工具链，tsconfig，按路径排序的 `files` 与 `reads` 摘要，排序后的 `scope`（未给时为 `null`），按路径排序的各文件缺口。运行代码摘要让没有改版本号的行为修正也改变身份；`scope` 改变输出的记录；`input-changed`、`too-large`（按磁盘上的大小判断，不核对摘要）、`tool-failed` 取决于读取时的文件内容和工具是否出错，不由摘要决定；所以都计入身份。`files` 与 `scope` 在复制时按路径排序，子进程按这个顺序遍历文件，`targets` 按键排序。
 
 已知限制：空闲子进程被系统终止（如内存不足）后、宿主处理它的退出之前开始的分析仍交给它，全部文件记 `tool-failed`，之后的分析重新启动子进程；子进程的堆与栈用 Node 的默认值，超大项目可能耗尽内存，子进程崩溃，全部文件记 `tool-failed`；`include`、`exclude` 的匹配用到 TypeScript 未公开的 `ts.matchFiles`，接收者类型的写法用到 `checker.typeToTypeNode` 未公开的第 4 个参数（内部标志 `DoNotIncludeSymbolChain`，让模块类型写成相对出现位置的导入路径），升级 `typescript` 时须确认它们仍在；`readRoots` 中指向其外的符号链接视为不存在，TypeScript 把 `node_modules` 中包的路径换成真实路径时，换回调用方给出的写法后再记入 `reads`；JS、JSX 文件只作为编译器的输入，不输出记录；嵌套过深时 TypeScript 自身的解析、绑定（建检查器时对全部文件进行）或检查会耗尽子进程的调用栈，分别记该文件 `parse-failed`、全部文件 `tool-failed`、该文件 `tool-failed`，阈值随表达式的形状与子进程的 JIT 状态变化：本机（Node 26，默认栈）实测二元表达式（如长串字符串拼接）5 万项内都能分析；方法链 500 层可以，600 至 1000 层起在检查或绑定时溢出；嵌套调用 400 层可以，500 至 1000 层检查时溢出，1200 层起解析失败；对象字面量、括号、数组、`if` 嵌套在 600 至 2000 层之间解析或绑定失败；同一输入在新启动与常驻的子进程中结果可能不同（缺口计入身份，身份随之不同）；tsconfig 的 `extends` 链过长时，TypeScript 自身解析配置也会耗尽调用栈，子进程崩溃，全部文件记 `tool-failed`，`reads` 为空：本机实测 1300 层以内都能分析，1350 至 1500 层之间开始溢出（新启动的子进程较早，做过分析的常驻子进程可能稍深），1600 层起每次都溢出；注释与字符串之外出现 U+FFFD（包括无效字节解码得到的）时，TypeScript 把文件当作二进制文件，其后的内容不解析；接收者中联合类型成员的顺序取决于检查器创建类型的先后，给出 `scope` 时只遍历其中的文件，这个顺序可能与完整分析不同（如完整分析为 `B | A`，只分析使用处的文件为 `A | B`）；空闲子进程保留上次分析的语法树（含绑定结果，按 TypeScript 文档注册表的编译设置键复用），直到下次分析或关闭；Linux 上子进程在 IPC 通道建好之后、exec 之前因描述符耗尽无法启动时，同样以启动的错误拒绝，但通道的宿主一端由 Node 保留、不会关闭，每次泄漏一个描述符（原因见 5.12 的已知限制）。
+
+**lang-apple 的约定**
+
+- **工具链。** 工具是 Xcode 自带的 `libIndexStore.dylib`。`Toolchain` 的 `id` 为 `xcode`，`executable` 为 `<开发者目录>/Toolchains/XcodeDefault.xctoolchain/usr/lib/libIndexStore.dylib`，`version` 为 `<开发者目录>/../version.plist` 中的 `CFBundleShortVersionString (ProductBuildVersion)`，`digest` 为动态库的摘要（`sha256:` 加十六进制）。`analyze()` 按 `executable` 重新读这两个文件，任何字段不符或读不到时全部文件记 `toolchain-missing`。只支持 macOS，其他平台上 `probe()` 没有工具链。
+- **探测（`LANG-10`）。** 开发者目录依次取 `env.DEVELOPER_DIR`（以 `.app` 结尾时补 `/Contents/Developer`）、`/var/db/xcode_select_link` 指向的目录、`/Applications/Xcode.app/Contents/Developer`。索引库在默认派生目录 `<env.HOME>/Library/Developer/Xcode/DerivedData/*/` 中：该目录的 `info.plist`（XML）中 `WorkspacePath` 等于 `root` 或其真实路径、或在其中时，`Index.noindex/DataStore` 是本项目的索引库。以上都是读文件，属于 `read` 级别：`allow` 不含 `read` 时没有工具链与变体，`missing` 为 `toolchain-missing` 与 `variant-mismatch`，都写明 `needs: 'read'`。没有 Xcode 时 `missing` 为 `toolchain-missing`；没有索引库时为 `index-missing`。列出变体要运行读取程序，属于 `tool` 级别：没有 `tool` 授权时变体为空，`missing` 为 `variant-mismatch` 并写明 `needs: 'tool'`；有授权时，变体是主文件在 `root` 内的单元给出的 `{ indexStore, target, configuration }`（规则见“单元与变体”），去重后排序，一个都没有时 `missing` 为 `index-missing`。列派生目录遇到 `EACCES`、`EPERM` 时跳过。
+- **进程。** 读取程序是包内的 C 程序 `apple-index-reader`，源码在 `native/`：`npm run build` 只在 macOS 上用 `xcrun clang` 编译本机架构的产物放进 `dist/`，不签入，随包发布；其他平台跳过。每次 `analyze()` 启动一次，`tool` 级的 `probe()` 每个索引库启动一次，不常驻；不经 shell，环境变量为空（不继承 `DYLD_*`）。它不链接 Xcode 中的库，运行时以 `dlopen` 加载 `Toolchain.executable`，只调用列出单元、读取单元与记录的接口，不调用清理、事件监听等会写索引或常驻的接口；宿主退出（父进程号改变）后自行退出。`signal` 触发或 `close()` 时以 SIGKILL 终止它，等它退出后才拒绝；无法启动时以底层错误拒绝。读取程序异常退出时全部支持的文件记 `tool-failed`；索引库打不开（如目录不存在）时记 `index-missing`。
+- **读取范围（`LANG-1`、`LANG-2`）。** `files` 中的 `.swift`、`.m`、`.h` 经 `/input` 各读一次，与摘要核对后使用，读不到、不是普通文件或摘要不符的记 `input-changed`；修改时间用来判断过期。`files` 之外只读 Xcode 的 `version.plist` 与 `libIndexStore.dylib`、派生目录的 `info.plist`、`indexStore` 中的单元与记录文件，都以 `O_NONBLOCK` 打开、`fstat` 确认是普通文件之后才读，否则当作不存在。`reads` 是参与结果的单元文件（与变体匹配、主文件在 `files` 中的单元，以及头文件经由的桥接头与模块单元）和读到的记录文件，路径相对 `root`，索引库在 `root` 之外时以 `../` 开头；读哪些文件只取决于索引与 `files` 的路径，不随文件内容改变。分析不写任何文件。
+- **单元与变体（`LANG-7`）。** 单元的目标三元组去掉系统版本（`ios16.0` 记作 `ios`，`macosx` 记作 `macos`，保留 `simulator`、`macabi` 等环境段）后等于 `variant.target`，且输出路径中第一个以 `.build` 结尾的段之后的那一段等于 `variant.configuration`，才与变体匹配。`.swift`、`.m` 文件：没有以它为主文件的匹配单元记 `index-missing`（只属于其他变体的文件也是如此）；有多个（同一文件编进多个目标）记 `variant-mismatch`；单元文件的修改时间早于源文件记 `index-stale`。`.h` 文件：记录取自匹配单元的依赖，包括经由桥接头的预编译单元与模块单元的依赖；没有任何依赖记 `index-missing`；只看修改时间不早于该头文件的单元给出的记录，一个都没有记 `index-stale`，有不同的记录（各单元的宏不同）记 `variant-mismatch`。没有符号的头文件只有文件依赖、没有记录，照常输出，只有 module 声明。
+- **名字核对（`LANG-7`、`LANG-5`）。** 索引的位置是编译器的行与从 1 起的 UTF-8 字节列：clang 把 LF、CRLF 与单独的 CR 都算作换行，Swift 只按 LF 计行，两者都把开头的 BOM 计入第一行的列。先按编译器的规则求出字节偏移，再按 `LANG-5` 换算成行与 UTF-16 列。位置上的文字取反引号括起的标识符（核对时去掉反引号）、标识符或运算符字符串，否则取一个字符。名字取符号名中第一个 `(` 或 `:` 之前的部分：Swift 的函数、方法、枚举成员与运算符取参数表之前，Objective-C 的选择子取第一段（`saveKey:value:` 为 `saveKey`）。以下种类另有规则：构造器在声明处为 `init`，在使用处为 `init`、`Self`、`[`（`[Int]()` 这类字面量类型的构造）或同一位置上被引用的类型的名字，同一位置没有类型引用时（泛型参数、局部类型）为任意标识符；析构器为 `deinit`；下标在声明处为 `subscript`，在使用处为 `[`（Swift 的索引不把下标的使用记为调用，实际不输出）；`callAsFunction` 的调用为 `(`；扩展为被扩展的类型名或同一位置上被引用的类型（`extension TimeInterval` 在索引中名为 `Double`）；Objective-C 的类扩展在索引中没有名字，为同一位置的类名。只核对要输出的声明与出现，访问器、隐式的出现、参数与宏不核对；任何一处不符，该文件记 `index-stale`，不输出记录。
+- **哪些文件有记录（`LANG-3`）。** `.swift`、`.m`、`.h` 输出记录；`.mm`、C、C++ 与其他扩展名记 `unsupported-language`。Swift 文件的 `roles` 为全部四种；`.m`、`.h` 为 `call`、`construct`、`base`：`#import` 不在索引中，`import` 记为未知。文件超过 V8 的字符串长度上限记 `too-large`。`scope` 的处理与 lang-typescript 相同。
+- **声明与键。** 记录中非隐式的声明与定义。种类：类、Objective-C 类别与类扩展为 `class`，结构与联合为 `struct`，枚举为 `enum`，协议为 `interface`，Swift 扩展按被扩展的种类，类型别名与关联类型为 `type`，函数为 `function`，全局变量为 `variable`，属性、实例变量与枚举成员为 `property`，方法、下标与析构器为 `method`，构造器为 `constructor`。不输出访问器（`get`、`set`、`willSet`、`didSet` 等，归属于属性）、泛型参数、参数与局部符号、宏、模块，以及隐式的声明（成员逐一构造器、宏展开生成的成员）。名字是索引的符号名：Swift 带参数标签（`init(radius:)`、`area()`、`+(_:_:)`、`subscript(_:)`），Objective-C 为选择子；Swift 扩展的名字是被扩展的类型名，Objective-C 类别是类别名，类扩展是类名。索引中的名字按 UTF-8 解码，无效字节换成 U+FFFD，所以 `name` 与 `receiver` 本来就是良构字符串。容器是 `CHILD_OF` 关系指向的符号在本文件中最近的一个声明，访问器换成它所属的属性。键按上文各适配器相同的写法；输出的声明都是结构声明（参数与局部符号不输出），所以没有 `路径#名字@行:列` 形式的键，都是 `路径#限定名`：限定名是容器的限定名（不含 `~N`）加 `.` 加名字；容器不在本文件时以关系中的符号名作前缀；同一限定名重复（类型与它的扩展、同一文件中的声明与定义）按源码顺序从第二个起加 `~2`、`~3`。`body` 在有定义角色、且容器不是协议时为真，Objective-C `@interface` 中的声明与协议成员为假。文件本身是 `module`，键为转义后的路径，`span` 是整个文件，头文件的 `body` 为假。索引不提供 `exported` 与 `signature`，不输出。
+- **出现。** 记录中非隐式的出现：对模块符号的引用为 `import`（`import` 语句与限定名中的模块名都是）；带调用角色的，构造器为 `construct`，其余为 `call`（含 Objective-C 消息、运算符、带关联值的枚举成员与 `callAsFunction`）；带 `BASE_OF` 关系的类型引用为 `base`（类与协议的继承、遵循，含扩展上的遵循）。`span` 是名字核对时取到的文字。`from` 对调用与构造取 `CALLED_BY`、没有时取 `CONTAINED_BY` 关系指向的符号，对 `base` 取继承它的类型，再取本文件中该符号位置不晚于出现的最后一个声明（访问器换成属性），没有时缺省。索引标为动态派发时 `dynamic` 为 `true`；`receiver` 是 `RECEIVED_BY` 关系中类型的名字，Objective-C 对 `id` 发消息时没有。
+- **目标（`LANG-4`）。** 出现的 USR 在 `files` 中的全部声明的键，按键排序。`files` 中有匹配单元的文件，记录都读来取键，包括有缺口的文件、`scope` 之外的文件与记 `unsupported-language` 的 C、C++ 文件，这些声明不一定在结果中。隐式声明（成员逐一构造器、默认构造器）以所属类型的声明为目标。一个都没有时 `targets` 为空，记 `outside-input`。索引只记录解析出符号的出现，所以没有 `no-target` 与 `untyped-receiver`；一个出现只对应一个 USR；适配器只读 `files` 中文件的记录，看不到 `files` 之外同一 USR 的声明（如同一个 C 函数在 `files` 之外的头文件中再次声明），所以 `targets` 非空时不带 `outside-input`。
+- **身份（`LANG-6`）。** `identity` 是以下内容的 JSON 的 sha256：适配器 `id`、版本与包内运行时文件（`dist/lang-apple.js`、`dist/apple-index.js`、读取程序）的摘要，工具链，变体（`indexStore` 取相对 `root` 的路径），按路径排序的 `files` 与 `reads` 摘要，按路径排序的各文件缺口，排序后的 `scope`（未给时为 `null`）。其中没有 `root` 与 `readRoots` 的绝对路径。
+- **Xcode 同时写索引。** Xcode 写单元与记录都是先写临时文件再改名。读取程序对每个单元与记录依次打开、`fstat`、读取并计算摘要、交给 libIndexStore 解析，最后按路径再 `stat` 一次，inode、大小或修改时间变了即视为读取途中被替换。被替换的单元不参与选择，它的主文件记 `index-stale`；记录被替换、缺失或 libIndexStore 拒绝解析时，用到它的文件记 `index-stale`。
+
+已知限制：只支持默认的派生目录位置，自定义 DerivedData 位置与工程设置中的 Build Location 不支持；同一变体中一个文件编进多个目标时只记 `variant-mismatch`，不能按目标选择；索引没有内容摘要，名字核对只能发现位置与名字对不上的过期，文件时间回退且改动没有移动已有符号的位置（如只在末尾追加）时发现不了；过期只比较修改时间，Swift 的单元不记录同一模块的其他文件，其他文件改动后，本文件中指向它们的目标可能过期，直到重新编译；Swift 文件中有单独的 CR 时，索引的行号只按 LF 计、列却从 CR 之后算，位置有歧义，核对不通过的记 `index-stale`；构造器在同一位置没有类型引用时，名字核对接受任意标识符；读取程序检查之后、libIndexStore 打开之前文件被换成 FIFO 时仍可能阻塞，窗口只有一次 `open`；Objective-C 的 `#import`、宏与 C++ 不报告；读取程序只在 macOS 上构建。
 
 ## 6 工程约定
 
@@ -911,13 +942,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 
 ## 7 后续模块
 
-契约已全部定稿，尚未实现。实施次序、验收标准与停止条件见 [plan.md](plan.md)。
-
-| 阶段 | 入口 | 职责 | 允许的运行时导入 | 定稿文档 |
-|---|---|---|---|---|
-| M6b | `@alembic/lang-apple` | Swift、Objective-C 适配器，读取已有的编译索引 | 包自定 | `design/language.md` |
-
-除此之外不新增入口。每个模块开始实现时，接口与契约移入第 5 节，`observe` 中 `Fact.op` 的取值同步增加。
+M6b 的 `@alembic/lang-apple` 正在实施，接口与契约已移入 5.17；实施次序、验收标准与停止条件见 [plan.md](plan.md)。除此之外不新增入口。每个模块开始实现时，接口与契约移入第 5 节，`observe` 中 `Fact.op` 的取值同步增加。
 
 ## 8 已知限制
 

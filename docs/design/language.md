@@ -20,14 +20,13 @@
 
 ## 2 接口
 
-`@alembic/foundation/language` 与 `@alembic/lang-typescript` 的接口已移入 `architecture.md` 5.17。M6a 把 `FileDigest`、`Toolchain` 的摘要字段改为 `` digest: `sha256:${string}` ``，与 `/input` 的读取结果写法相同（研究报告中是十六进制的 `sha256` 字段），宿主读到的摘要可以直接传入。`lang-apple` 的接口在 M6b 开始时移入：
+`@alembic/foundation/language`、`@alembic/lang-typescript` 与 `@alembic/lang-apple` 的接口都已移入 `architecture.md` 5.17。M6a 把 `FileDigest`、`Toolchain` 的摘要字段改为 `` digest: `sha256:${string}` ``，与 `/input` 的读取结果写法相同（研究报告中是十六进制的 `sha256` 字段），宿主读到的摘要可以直接传入。`lang-apple` 的变体在 M6b 开工时定为：
 
 ```ts
-// @alembic/lang-apple
-interface AppleVariant { indexStore: string; target: string; outputPrefix?: string }
-function createAppleAdapter(): LanguageAdapter<AppleVariant>;
-function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
+interface AppleVariant { indexStore: string; target: string; configuration: string }
 ```
+
+`indexStore` 是派生目录中 `Index.noindex/DataStore` 的绝对路径，须在 `readRoots` 内；`target` 是去掉系统版本的目标三元组（如 `arm64-apple-ios-simulator`，`macosx` 视为 `macos`）；`configuration` 是单元输出路径中 `<工程>.build` 之后的一段，即 `$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)`（如 `Debug-iphonesimulator`）。原设计中的 `outputPrefix?` 删去：Xcode 把单元的输出路径改写为 `/<工程或包>.build/<配置>/<目标>.build/...`，配置段已经能区分真机与模拟器，输出前缀不再需要。
 
 ## 3 契约
 
@@ -38,7 +37,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 | 次序 | 包与语言 | 验收语料 | 开工前必须具备 |
 |---|---|---|---|
 | 1 | `lang-typescript`：TS、TSX，随后 JS、JSX | 五仓固定快照中 CodeGraph 贡献的 879 条关系与 244 个目标。逐条分类为命中、工具判定不同、缺失，缺失项逐条给出原因。增量样例 | 无 |
-| 2 | `lang-apple`：Swift，随后 Objective-C | 调研资料替代原型的 baseline 与 challenge 样例；同一索引中两个变体的单元必须被区分；切换分支后的过期判断 | **用户指定一个真实 Xcode 工程**，验证派生目录索引是否齐全并能按变体区分。不成立时停止，报告用户 |
+| 2 | `lang-apple`：Swift，随后 Objective-C | 调研资料替代原型的 baseline 与 challenge 样例；同一索引中两个变体的单元必须被区分；切换分支后的过期判断 | **用户指定一个真实 Xcode 工程**，验证派生目录索引是否齐全并能按变体区分。不成立时停止，报告用户。2026-12-16 已具备：用户指定的真实工程（纯 Swift）共 206 个 Swift 源文件，非测试的 150 个在同一索引库中各有一个真机单元与一个模拟器单元，56 个测试文件没有单元；第三方包的源码在工程目录之外 |
 | 3 | `lang-python`（Pyright） | 工厂返回类型切换、未激活虚拟环境的存根定位 | 验证 Pyright 是否会启动解释器 |
 | 4 | `lang-clangd`：非 Apple 的 C、C++ | 增量样例 | 固定使用 `--background-index=false`，编译数据库放在 `privateDir` |
 | 5 | `lang-jvm`：Kotlin、Java | JVM 源集切换 | 有 JDK 与 Gradle 的机器，用户同意 `project-code` 级别 |

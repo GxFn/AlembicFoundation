@@ -14,7 +14,7 @@
 | M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已完成 |
 | M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已完成 |
 | M6a | `foundation/language`、`@alembic/lang-typescript` | `architecture.md` 5.17 | M4 | 已完成 |
-| M6b | `@alembic/lang-apple` | `design/language.md` | M6a，且用户指定真实 Xcode 工程 | 待开始 |
+| M6b | `@alembic/lang-apple` | `architecture.md` 5.17 | M6a，且用户指定真实 Xcode 工程 | 进行中 |
 | M7 | 五仓一次性改接，删除旧实现 | `tasks/` | 见第 4 节 | 待开始，需用户授权修改各仓 |
 
 M2 与 M4 可以并行，M3 与 M5 可以并行。并行时各自使用独立分支或工作树，`architecture.md`、`contract.json`、`package.json` 由后完成的一方合并。
@@ -312,4 +312,9 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-16 | language | 常驻子进程上每次分析都在退出 Promise 上留下回调，宿主内存随分析次数增长（验收重测时发现） | 认可修正：每个子进程只登记一次退出处理，分析结束时清掉 |
 | 2026-12-16 | language | `name` 中可能有孤立代理项（键已按上面转义） | `name` 与 `receiver` 必须是良构字符串，孤立代理项换成 U+FFFD（`toWellFormed()`）；需要区分原样的名字时用键；`signature` 与位置来自解码后的文字，不必处理。写进 5.17 共用部分，`lang-apple` 同样遵守 |
 | 2026-12-16 | language | tsconfig 的 `extends` 链极深时全部文件记 `tool-failed`、`reads` 为空 | TypeScript 自身溢出，写进 5.17 已知限制，注明实测层数 |
+| 2026-12-16 | language | `lang-apple` 的变体怎样表示 | `{ indexStore, target, configuration }`：`indexStore` 是 DataStore 的绝对路径，不在 `readRoots` 内时 `TypeError`；`target` 是去掉系统版本的三元组，`macosx` 视为 `macos`，保留环境段；`configuration` 是输出路径中 `<工程>.build` 之后的一段。删去 `outputPrefix?` |
+| 2026-12-16 | language | `lang-apple` 的读取程序怎样实现 | C 程序，手写 libIndexStore 的声明，运行时 `dlopen` 工具链指向的动态库，构建时不链接 Xcode 路径。`npm run build` 只在 macOS 上用 `xcrun clang` 编译，产物不签入、随包发布。每次分析启动一次，只读打开索引，不调用清理、监听等写入或常驻的接口 |
+| 2026-12-16 | language | `lang-apple` 的探测分级 | `read`：开发者目录、工具链与版本、默认派生目录中 `WorkspacePath` 在 `root` 内的索引库；`tool`：运行读取程序列出变体。没有 `tool` 时 `missing` 为 `variant-mismatch`、`needs: 'tool'`。自定义派生目录位置首版不支持 |
+| 2026-12-16 | language | `lang-apple` 怎样选择单元与判断过期 | 只用与变体匹配、主文件在 `files` 中的单元；没有记 `index-missing`，多个记 `variant-mismatch`；头文件取匹配单元依赖中的记录，不同记录记 `variant-mismatch`；单元比源文件旧或名字核对不符记 `index-stale`；列由 UTF-8 字节换算为 UTF-16 |
+| 2026-12-16 | language | `lang-apple` 的 `reads`、身份、目标与语言 | `reads` 是读到的单元与记录，路径相对 `root`；身份按新的 `LANG-6`；目标为 USR 在 `files` 中的声明的键，全在外时 `outside-input`；`.swift`、`.m`、`.h` 输出记录，`.mm`、C、C++ 记 `unsupported-language`；键的形状与 lang-typescript 一致，`exported`、`signature` 不给 |
 | 2026-12-17 | language、process | CI 在 Linux 上发现：子进程在建好管道之后、exec 之前因描述符耗尽失败时，Node 对 `EMFILE` 提前返回，不关闭管道的宿主一端，EMFILE 测试按数量放回描述符时抛错 | 是 Node 的行为，这些句柄经公开接口拿不到，不绕过：写进 5.12、5.17 已知限制；测试每轮之后重新占满描述符，子宿主失败时给出标准错误 |
