@@ -1,6 +1,7 @@
 // TypeScript 适配器：通用契约套件，加上只属于 TypeScript 的约定（架构 5.17）。
 import { constants } from 'node:buffer';
 import {
+  appendFileSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -11,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type {
   AnalysisInput,
   AnalysisResult,
@@ -274,6 +276,31 @@ describe('lang-typescript 专有约定', () => {
       expect(o.from).toBeUndefined();
     }
     expect(occurrence(33, 47)).toMatchObject({ role: 'import', from: 'src/main.ts#either' });
+  });
+
+  test('LANG-6 本包的运行代码改变时身份改变，版本号不变也如此', async () => {
+    // 把构建好的包复制到临时目录，依赖经符号链接取本仓库的 node_modules。
+    const dir = temp();
+    const pkg = join(dir, 'lang-typescript');
+    const built = join(import.meta.dirname, '..', 'packages', 'lang-typescript');
+    cpSync(join(built, 'dist'), join(pkg, 'dist'), { recursive: true });
+    cpSync(join(built, 'package.json'), join(pkg, 'package.json'));
+    symlinkSync(join(import.meta.dirname, '..', 'node_modules'), join(dir, 'node_modules'));
+    const copy: typeof import('@alembic/lang-typescript') = await import(
+      pathToFileURL(join(pkg, 'dist', 'lang-typescript.js')).href
+    );
+    // 摘要在创建适配器时计算：same 取的是改动之前的代码。
+    const same = copy.createTypeScriptAdapter();
+    appendFileSync(join(pkg, 'dist', 'typescript-service.js'), '\n// 行为修正\n');
+    const fixed = copy.createTypeScriptAdapter();
+    try {
+      const [before, after] = await Promise.all([same.analyze(input()), fixed.analyze(input())]);
+      expect(before).toEqual(result);
+      expect(after.identity).not.toBe(before.identity);
+      expect({ ...after, identity: '' }).toEqual({ ...before, identity: '' });
+    } finally {
+      await Promise.all([same.close(), fixed.close()]);
+    }
   });
 
   test('LANG-6 键：文件为路径，声明为 路径#限定名，同名依次加 ~N', () => {

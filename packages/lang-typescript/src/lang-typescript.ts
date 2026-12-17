@@ -2,7 +2,7 @@
 // 不加载 typescript；分析在常驻子进程中运行（决定 L5）。
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { Fault } from '@alembic/foundation/fault';
 import type {
@@ -33,6 +33,14 @@ const bundled = (): Toolchain => ({
 });
 const byPath = (a: { path: string }, b: { path: string }) =>
   a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+
+// LANG-6：本包运行代码（dist 下各 .js 文件）的摘要。行为修正即使没有改版本号，也改变身份。
+function runtimeDigest() {
+  const dir = import.meta.dirname;
+  const names = readdirSync(dir).filter((name) => name.endsWith('.js'));
+  return digest(JSON.stringify(names.sort().map((n) => [n, digest(readFileSync(join(dir, n)))])));
+}
 
 // 5.17：路径越出 root 等输入错误以 TypeError 拒绝。
 function relative(path: string, what: string) {
@@ -65,12 +73,13 @@ function check(input: AnalysisInput<TypeScriptVariant>) {
   }
 }
 
-// LANG-6：由适配器版本、工具链、变体、files 与 reads 的摘要计算。scope 改变输出的记录，也计入。
+// LANG-6：由适配器版本与运行代码的摘要、工具链、变体、files 与 reads 的摘要计算。scope 改变
+// 输出的记录，也计入。
 // 各文件的缺口也计入：input-changed、too-large、tool-failed 取决于读取时的文件与工具是否出错，
 // 不由摘要决定。
 function identity(
   input: AnalysisInput<TypeScriptVariant>,
-  adapter: { id: string; version: string },
+  self: readonly string[], // 适配器 id、版本、运行代码的摘要
   reads: readonly FileDigest[],
   coverage: readonly FileCoverage[]
 ) {
@@ -80,11 +89,11 @@ function identity(
   const scope = input.scope ? [...input.scope].sort() : null;
   const gaps = coverage.flatMap((c) => (c.gap === undefined ? [] : [[c.path, c.gap]]));
   const parts = [
-    [adapter.id, adapter.version],
+    self,
     [id, version, executable, sha256],
     [input.variant.tsconfig, digests(input.files), digests(reads), scope, gaps],
   ];
-  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  return digest(JSON.stringify(parts));
 }
 
 // 子进程的回复按行编码（见 typescript-service 的 Reply），还原为契约中的对象，同一字符串共用。
@@ -130,6 +139,9 @@ interface Child {
 }
 
 export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
+  // LANG-6：版本与运行代码的摘要在创建适配器时取一次。
+  const release = versionAt(new URL('../package.json', import.meta.url).href);
+  const code = runtimeDigest();
   const children = new Set<Child>();
   const closed = new AbortController();
   let idle: Child | undefined;
@@ -199,10 +211,7 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
     }
     input.signal.throwIfAborted();
     check(input);
-    const adapter = {
-      id: 'typescript',
-      version: versionAt(new URL('../package.json', import.meta.url).href),
-    };
+    const adapter = { id: 'typescript', version: release };
     // LANG-11：结果中的工具链只取签名中的字段，不放进宿主传入的对象。
     const { id, version, executable, sha256 } = input.toolchain;
     const toolchain: Toolchain = {
@@ -215,7 +224,7 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       reads: readonly FileDigest[],
       records: Pick<AnalysisResult, 'declarations' | 'occurrences' | 'coverage'>
     ): AnalysisResult => ({
-      identity: identity(input, adapter, reads, records.coverage),
+      identity: identity(input, ['typescript', release, code], reads, records.coverage),
       adapter,
       toolchain,
       reads,
