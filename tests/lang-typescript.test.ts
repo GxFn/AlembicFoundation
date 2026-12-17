@@ -1,6 +1,6 @@
 // TypeScript 适配器：通用契约套件，加上只属于 TypeScript 的约定（架构 5.17）。
 import { constants } from 'node:buffer';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   cpSync,
@@ -246,6 +246,39 @@ describe('lang-typescript 专有约定', () => {
     expect(outcomes[0]).toBe('EMFILE');
     for (const outcome of outcomes) {
       expect(['EMFILE', 'result']).toContain(outcome);
+    }
+  }, 60_000);
+
+  test('5.17 files 之外只读普通文件：extends、/// <reference>、tsconfig 的 files、变体本身是 FIFO 时不阻塞，视为不存在', async () => {
+    const dir = copy();
+    for (const path of ['base.json', 'tsconfig.fifo.json', 'node_modules/dep/fifo.d.ts']) {
+      execFileSync('mkfifo', [join(dir, path)]);
+    }
+    writeFileSync(join(dir, 'tsconfig.extends.json'), JSON.stringify({ extends: './base.json' }));
+    const listing = { extends: './tsconfig.json', files: ['node_modules/dep/fifo.d.ts'] };
+    writeFileSync(join(dir, 'tsconfig.files.json'), JSON.stringify(listing));
+    const reference = '/// <reference path="../node_modules/dep/fifo.d.ts" />\n';
+    writeFileSync(join(dir, 'src/ref.ts'), `${reference}export const r = 1;\n`);
+    // FIFO 不是普通文件，不在 files 中。
+    const listed = digestsOf(dir);
+    const run = (tsconfig: string) =>
+      adapter.analyze(
+        input({
+          root: dir,
+          files: listed,
+          readRoots: [join(dir, 'node_modules')],
+          variant: { tsconfig },
+        })
+      );
+    for (const tsconfig of ['tsconfig.extends.json', 'tsconfig.fifo.json']) {
+      const gaps = new Set((await run(tsconfig)).coverage.map((c) => c.gap));
+      expect(gaps, tsconfig).toEqual(new Set(['variant-mismatch', 'unsupported-language']));
+    }
+    for (const tsconfig of ['tsconfig.json', 'tsconfig.files.json']) {
+      const analyzed = await run(tsconfig);
+      expect(analyzed.coverage.find((c) => c.path === 'src/ref.ts')?.gap, tsconfig).toBeUndefined();
+      expect(analyzed.reads.map((r) => r.path)).not.toContain('node_modules/dep/fifo.d.ts');
+      expect(analyzed.reads.map((r) => r.path)).toContain('node_modules/dep/index.d.ts');
     }
   }, 60_000);
 

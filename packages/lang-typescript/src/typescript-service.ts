@@ -2,7 +2,16 @@
 // 只读取 files、readRoots、变体的配置链与自带的标准库（LANG-1、LANG-2），不写任何文件。
 import { constants } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  constants as modes,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import type {
   Declaration,
@@ -139,6 +148,17 @@ const decode = (b: Uint8Array) =>
         ? 'utf-16le'
         : 'utf-8'
   ).decode(b);
+
+// 5.17：files 之外只读普通文件。以 O_NONBLOCK 打开、fstat 确认后再读：FIFO 与设备视为不存在，
+// 打开与读取都不阻塞。
+function regular(real: string): Buffer | undefined {
+  const fd = openSync(real, modes.O_RDONLY | modes.O_NONBLOCK);
+  try {
+    return fstatSync(fd).isFile() ? readFileSync(fd) : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function attempt<T>(read: () => T, otherwise: T): T {
   // LANG-1：读取边界之外、不存在或读不到的路径都视为不存在，与 ts.sys 的处理相同。
@@ -392,10 +412,12 @@ async function analyze(request: Request): Promise<Reply> {
     return real === undefined
       ? undefined
       : attempt(() => {
-          const bytes = readFileSync(real);
-          const text = decode(bytes);
+          const bytes = regular(real);
+          if (bytes === undefined) {
+            return undefined;
+          }
           reads.set(relative(base, path), `sha256:${sha256(bytes)}`);
-          return text;
+          return decode(bytes);
         }, undefined);
   };
   const isFile = (real: string | undefined) =>
