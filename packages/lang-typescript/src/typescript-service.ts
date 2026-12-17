@@ -699,7 +699,9 @@ async function analyze(request: Request): Promise<Reply> {
       const span = spanOf(file, node.getStart(file), node.end);
       const container = parent.key === undefined ? {} : { container: parent.key };
       const body = hasBody(node, ambient);
-      map.set(node, { key, name, kind, file: path, span, ...container, ...fields, body });
+      // 5.17：name 是良构字符串，孤立代理项换成 U+FFFD；原样的名字只在键中（%uD800）。
+      const shown = name.toWellFormed();
+      map.set(node, { key, name: shown, kind, file: path, span, ...container, ...fields, body });
       return { key, prefix };
     };
     const flag = (exports: Set<ts.Node> | undefined, node: ts.Node) =>
@@ -871,7 +873,7 @@ async function analyze(request: Request): Promise<Reply> {
     const container = enclosing(node, file, path);
     const declaration: Declaration = {
       key: `${pathKey(path)}#${nameKey(text)}@${at.line}:${at.column}`,
-      name: text,
+      name: text.toWellFormed(), // 5.17：孤立代理项换成 U+FFFD，原样的名字在键中
       kind,
       file: path,
       span: spanOf(file, node.getStart(file), node.end),
@@ -1087,7 +1089,8 @@ function receiverText(checker: ts.TypeChecker, type: ts.Type, at: ts.Node) {
   // 带 IgnoreErrors 时总能生成（typeToString 同样如此假定）。
   const node = checker.typeToTypeNode(type, at, flags, 4) as ts.TypeNode;
   const text = printer.printNode(ts.EmitHint.Unspecified, node, at.getSourceFile());
-  return text.length >= 320 ? `${text.slice(0, 317)}...` : text;
+  // 5.17：receiver 是良构字符串。字面量类型中的孤立代理项原样打印，截断也可能切开代理对。
+  return (text.length >= 320 ? `${text.slice(0, 317)}...` : text).toWellFormed();
 }
 
 // 5.17：宿主死亡后没有人接收结果。创建程序与遍历文件都是同步的，处理不了 IPC 断开的事件，

@@ -695,7 +695,41 @@ describe('lang-typescript 专有约定', () => {
     const names = new Map(odd.declarations.map((d) => [d.key, d.name]));
     expect(names.get('we%23ird%25.ts')).toBe('we#ird%.ts');
     expect(names.get('we%23ird%25.ts#C.a%7E2')).toBe('a~2');
-    expect(names.get('we%23ird%25.ts#C.%uD800')).toBe('\uD800');
+    // name 中的孤立代理项换成 U+FFFD（下一条）。
+    expect(names.get('we%23ird%25.ts#C.%uD800')).toBe('\uFFFD');
+  });
+
+  test('5.17 name 与 receiver 是良构字符串：孤立代理项换成 U+FFFD，原样的名字在键中写成 %uD800', async () => {
+    const dir = temp();
+    writeFileSync(join(dir, 'package.json'), '{ "type": "module" }');
+    const options = { module: 'NodeNext', strict: true, types: [] };
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }));
+    const long = `${'a'.repeat(310)}\u{1F600}`;
+    const source = [
+      "export const o = { '\\uD800': 1, '\\uDC00x': 2 };",
+      "const pair = ['\\uD801'] as const;",
+      'export const w = { a: pair[0], f() {} };',
+      'w.f();',
+      `export const v = { s: '${long}' as const, f() {} };`,
+      'v.f();',
+      "export function g() { const q = { '\\uDC01'() {} }; q['\\uDC01'](); }",
+      '',
+    ];
+    writeFileSync(join(dir, 's.ts'), source.join('\n'));
+    const odd = await adapter.analyze(input({ root: dir, files: digestsOf(dir), readRoots: [] }));
+    const names = new Map(odd.declarations.map((d) => [d.key, d.name]));
+    expect(names.get('s.ts#o.%uD800')).toBe('\uFFFD');
+    expect(names.get('s.ts#o.%uDC00x')).toBe('\uFFFDx');
+    expect(names.get('s.ts#%uDC01@7:34')).toBe('\uFFFD');
+    // 字面量类型中的孤立代理项原样打印；截成 317 个字符时切开了代理对，留下半个。
+    expect(odd.occurrences.map((o) => o.receiver)).toEqual([
+      '{ a: "\uFFFD"; f(): void; }',
+      `{ s: "${'a'.repeat(310)}\uFFFD...`,
+      "{ '\\uDC01'(): void; }",
+    ]);
+    for (const d of odd.declarations) {
+      expect(d.name.isWellFormed(), d.key).toBe(true);
+    }
   });
 
   test('5.17 角色：import type、export from、类型与表达式中的 import()、import = 是 import；标签模板、装饰器、JSX 组件是 call；构造不带 receiver', () => {
