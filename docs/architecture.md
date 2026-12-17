@@ -722,15 +722,29 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 - `JRN-15` 可写连接已在事务中（`atomic()`、`read()` 的回调中，或 `exec('BEGIN')` 开启的事务）时，`openJournal` 抛 `TypeError`，不建表、不建锁目录和锁文件：否则外层回滚后表随之消失，journal 却已返回。只读连接不受此限制。
 - `JRN-16` 返回的记录、事件页、事件、持有者，以及 `commit()`、`takeOver()` 的结果都是普通对象：原型为 `Object.prototype`，只含签名中的字段；列表是普通数组。`node:sqlite` 的行对象原型为 `null`，不直接返回。
 
-`S`、`E` 限定为 JSON 值：状态与事件内容经 `JSON.stringify` 保存、`JSON.parse` 还原，非有限数还原为 `null`；`JSON.stringify` 抛错时这次写入整个撤销（`JRN-1`、`JRN-3`）。没有索引签名的 `interface` 不能直接作为 `S`、`E`，请用 `type` 别名，泛型转发时带上同样的约束，与 5.11 相同。
+`S`、`E` 限定为 JSON 值：状态与事件内容经 `JSON.stringify` 保存、`JSON.parse` 还原，非有限数还原为 `null`；`JSON.stringify` 抛错时这次写入整个撤销（`JRN-1`、`JRN-3`）。没有索引签名的 `interface` 不能直接作为 `S`、`E`，请用 `type` 别名，泛型转发时带上同样的约束，与 5.11 相同。journal 不检查状态与事件的结构，读取其他宿主种类的记录时，`S`、`E` 只是调用方的断言。
 
-写入（`create`、`commit`、`takeOver`、`prune`）都在 `connection.atomic()` 中执行：等待写锁超过 `busyTimeoutMs` 得到 `BUSY`（`SQL-8`），在外层 `atomic()` 中调用时随外层提交或回滚。读取（`get`、`list`、`holding`、`events`）在 `connection.read()` 中执行，一次调用里的各条语句看到同一时刻已提交的内容。可写连接上，`openJournal` 在表不存在时建表，需要取一次写锁。表 `foundation_journal` 与 `foundation_journal_event` 归 Foundation，宿主不直接读写。
+写入（`create`、`commit`、`takeOver`、`prune`）都在 `connection.atomic()` 中执行：等待写锁超过 `busyTimeoutMs` 得到 `BUSY`（`SQL-8`），在外层 `atomic()` 中调用时随外层提交或回滚。提交结果无法确认时得到 `OUTCOME_UNKNOWN`（`SQL-9`），写入可能已经生效：`commit()` 之后用 `get()` 读到的 `version` 确认；`create()`、`takeOver()` 之后用 `holding()` 确认，已生效时从中取回持有者。读取（`get`、`list`、`holding`、`events`）在 `connection.read()` 中执行，一次调用里的各条语句看到同一时刻已提交的内容；等待锁超过 `busyTimeoutMs` 时原样抛 SQLite 的忙错误（错误码 5），与 5.10 相同。可写连接上，`openJournal` 每次都在 `atomic()` 中执行建表语句（表已存在时不改动），所以总要取一次写锁。表 `foundation_journal` 与 `foundation_journal_event` 归 Foundation，宿主不直接读写。
 
-`version` 从 1 开始，每次提交加一，得到 `stale` 的不加。接管只改变 `instance` 与 `epoch`。`createdAt`、`updatedAt` 与事件的 `at` 都是 `Date.now()` 毫秒数，`prune()` 拿结束那次提交的 `updatedAt` 与 `finishedBefore` 比较，从最早结束的开始删。`list()` 按创建先后从新到旧返回。`create()` 遇到已存在的键（包括已结束的记录）时抛 SQLite 的唯一约束错误（扩展错误码 2067），不写入任何内容。
+`version` 从 1 开始，每次提交加一，得到 `stale` 的不加。接管只改变 `instance` 与 `epoch`。`takeOver()` 依次判断：记录不存在为 `missing`，已结束为 `finished`，宿主种类不同为 `foreign`，原实例存活为 `alive`，否则为 `taken`；几个条件同时成立时得到最先的一个。`createdAt`、`updatedAt` 与事件的 `at` 都是 `Date.now()` 毫秒数，`prune()` 拿结束那次提交的 `updatedAt` 与 `finishedBefore` 比较，从最早结束的开始删。`list()` 按创建先后从新到旧返回。`create()` 遇到已存在的键（包括已结束的记录）时抛 SQLite 的唯一约束错误（扩展错误码 2067），不写入任何内容。
+
+事件页：`ok` 时 `events` 是 `after` 之后的事件，最多 `limit` 条；`next` 是本页最后一条的序号，本页为空时等于 `after`；`more` 表示 `next` 之后还有事件。`reset` 时 `head` 是最新的事件序号，`floor` 是仍保留的最早序号，一条都没有时为 `head + 1`；`floor - 1` 到 `head` 之间的游标都有效，从 `floor - 1` 续读得到全部保留的事件。
 
 存活标记：可写实例在 `lockDirectory`（不存在时创建）中建立 `<instance>.lock`，用 `node:sqlite` 保持一个独占事务，`close()` 时释放并删除这个文件。判活时以只读、零等待读取该文件：因持有者的锁而忙即存活；读得到，或确认文件不存在（`ENOENT`），即已退出；无权访问、不是 SQLite 库等其余错误原样抛出，`takeOver()` 随之不改写记录。读取只取共享锁，多个进程同时判活互不影响。`takeOver()` 成功时删除原实例的锁文件，`isOwnerAlive()` 不删除任何文件。`lockDirectory` 在打开时按当前工作目录解析为绝对路径，与 `SQL-1` 相同按文件路径解释，`file:` 开头的也是普通目录名。锁文件路径为该目录加上 42 字节（分隔符、36 位实例标识与 `.lock`）。SQLite 打不开超过 504 字节的路径：`sqlite/sqlite@version-3.54.1:src/os_unix.c:180` 把 `MAX_PATHNAME` 定为 512，`sqlite/sqlite@version-3.54.1:src/pager.c:4864` 在 `nPathname+8 > mxPathname` 时返回 `SQLITE_CANTOPEN`，8 字节留给 `-journal` 后缀。所以目录的绝对路径最长 462 字节。
 
-已知限制：只支持本机文件系统，不支持网络盘。锁文件被外部删除（例如定期清理临时目录）时，仍在运行的实例会被判为已退出；记录被接管后，它的提交得到 `stale`（`JRN-2`）。被强制终止的实例的锁文件在它的记录被接管时删除，没有留下未结束记录的会留在目录中。清理后用同一个键重新创建的是新记录，代次与事件序号都从 1 开始：旧的持有者得到 `stale`，但读取方旧的游标只要不晚于新的最新序号，就不会得到 `reset`。
+已知限制：只支持本机文件系统，不支持网络盘。下面几种情形会把仍在运行的实例判为已退出，记录被接管后，它的提交得到 `stale`（`JRN-2`），数据不会损坏，只是工作重复做：
+
+- 锁文件被外部删除，例如定期清理临时目录。
+- 持有者所在的进程用普通文件接口打开再关闭自己的锁文件，例如 `fs.cpSync` 复制数据目录、`/input` 读取或扫描到锁目录。按 POSIX 记录锁的规则，进程关闭一个文件的任一描述符，就释放它在这个文件上的全部锁。flock 锁不受此影响，但 Node 自带的 SQLite 只在 macOS 上提供 `unix-flock`，Linux 上没有，所以不换锁机制。用法要求：锁目录不得放在宿主会读取、复制或用 `/input` 扫描的目录中。
+- 各宿主的 `lockDirectory` 不一致。判活到自己的锁目录里找不到对方的锁文件，同宿主种类的实例会接管存活实例的记录。
+
+被强制终止的实例的锁文件在它的记录被接管时删除，没有留下未结束记录的会留在目录中。不扫描目录清理：新实例先建锁文件、后取锁，扫描清理可能删掉刚建立、尚未加锁的文件。
+
+清理后用同一个键重新创建的是新记录，代次与事件序号都从 1 开始：旧的持有者得到 `stale`，但读取方旧的游标只要不晚于新的最新序号，就不会得到 `reset`，读到的是新记录的事件。键不应在清理后复用。
+
+系统时钟回拨时，`updatedAt` 可能小于 `createdAt`，事件的 `at` 不单调，`prune()` 删除的次序与真实的结束次序不同。
+
+宿主关闭时先 `close()` journal，再关闭连接。只关闭连接时，存活标记保留到 `journal.close()` 或进程退出，其间它持有的记录不能被接管。
 
 锁文件路径的长度按调用方给的路径检查（按当前工作目录解析，不展开符号链接），SQLite 比较的是展开符号链接后的完整路径，两者可能不同。给的路径不超过 504 字节、展开后超长的，可写的 `openJournal` 在建表、建目录之后打开锁文件时失败，得到 SQLite 的“无法打开”错误（错误码 14）；给的路径超过 504 字节、真实路径较短的，也在入口被拒绝，调用方可以改传真实路径。
 

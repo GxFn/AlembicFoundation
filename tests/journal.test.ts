@@ -393,7 +393,7 @@ describe('journal', () => {
     expect(other.get('job')).toEqual(finished);
   });
 
-  test('JRN-5 takeOver 只在宿主种类相同、原实例已退出且记录未结束时成功，代次加一', async () => {
+  test('JRN-5 takeOver 只在宿主种类相同、原实例已退出且记录未结束时成功，代次加一；几个条件同时成立时得到判定次序中最先的一个', async () => {
     const first = open('daemon');
     const plugin = open('plugin');
     first.create('d1', { phase: 'running' }, [{ kind: 'started' }]);
@@ -402,6 +402,11 @@ describe('journal', () => {
     expect(second.takeOver('d1')).toEqual({ status: 'alive' });
     expect(second.takeOver('nope')).toEqual({ status: 'missing' });
     expect(second.takeOver('p1')).toEqual({ status: 'foreign' });
+    // 判定次序为 missing、finished、foreign、alive：已结束的先于宿主种类不同与存活，宿主种类不同先于存活。
+    first.create('d2', { phase: 'running' }).commit({ finish: true });
+    plugin.create('p2', { phase: 'running' }).commit({ finish: true });
+    expect(second.takeOver('d2')).toEqual({ status: 'finished' });
+    expect(second.takeOver('p2')).toEqual({ status: 'finished' });
     const old = second.get('d1')!;
     await first.close();
     await plugin.close();
