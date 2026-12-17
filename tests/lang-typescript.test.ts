@@ -115,6 +115,16 @@ describe('@alembic/lang-typescript specifics', () => {
     }
   });
 
+  test('LANG-11 a probed variant is a plain object with only tsconfig', async () => {
+    const signal = AbortSignal.timeout(60_000);
+    const found = await probe({ root, allow: ['read'], env: {}, signal });
+    expect(found.variants.length).toBeGreaterThan(0);
+    for (const v of found.variants) {
+      expect(Object.getPrototypeOf(v)).toBe(Object.prototype);
+      expect(Object.keys(v)).toEqual(['tsconfig']);
+    }
+  });
+
   test('LANG-1 a variant tsconfig outside root is an input error', async () => {
     await expect(
       adapter.analyze(input({ variant: { tsconfig: '../tsconfig.json' } }))

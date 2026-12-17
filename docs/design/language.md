@@ -31,7 +31,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 
 ## 3 契约
 
-`LANG-1` 至 `LANG-10` 已移入 `architecture.md` 5.17。
+`LANG-1` 至 `LANG-10` 已移入 `architecture.md` 5.17；`LANG-11`（返回只含签名字段的普通对象）是 M6a 按 `development.md` 的规则新增的。
 
 ## 4 次序与准入
 

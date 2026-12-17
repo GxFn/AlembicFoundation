@@ -432,5 +432,76 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(found.variants).toContainEqual(subject.variant);
       expect(found.variants).toContainEqual(subject.otherVariant);
     });
+
+    test('LANG-11 returned objects are plain objects with only the fields of their signature', async () => {
+      // 原型为 Object.prototype；自有键都是签名中的字段，必填的都在。
+      const plain = (value: object, required: string[], optional: string[] = []) => {
+        expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+        const keys = Reflect.ownKeys(value);
+        const known = [...required, ...optional];
+        expect(keys.filter((k) => typeof k !== 'string' || !known.includes(k))).toEqual([]);
+        expect(required.filter((k) => !keys.includes(k))).toEqual([]);
+      };
+      const list = <T>(value: readonly T[]) => {
+        expect(Object.getPrototypeOf(value)).toBe(Array.prototype);
+        return value;
+      };
+      const span = ['startLine', 'startColumn', 'endLine', 'endColumn'];
+      // 宿主传入的工具链多出签名之外的字段时，结果中的工具链仍只含签名字段。
+      const extended = { ...toolchain, chosenBy: 'host' };
+      const result = await adapter.analyze(input({ toolchain: extended }));
+      expect(result.declarations.length).toBeGreaterThan(0);
+      expect(result.occurrences.length).toBeGreaterThan(0);
+      plain(result, [
+        'identity',
+        'adapter',
+        'toolchain',
+        'reads',
+        'declarations',
+        'occurrences',
+        'coverage',
+      ]);
+      plain(result.adapter, ['id', 'version']);
+      plain(result.toolchain, ['id', 'version'], ['executable', 'sha256']);
+      for (const r of list(result.reads)) {
+        plain(r, ['path', 'sha256']);
+      }
+      for (const d of list(result.declarations)) {
+        plain(
+          d,
+          ['key', 'name', 'kind', 'file', 'span', 'body'],
+          ['container', 'signature', 'exported']
+        );
+        plain(d.span, span);
+      }
+      for (const o of list(result.occurrences)) {
+        plain(
+          o,
+          ['role', 'file', 'span', 'targets'],
+          ['from', 'unresolved', 'dynamic', 'receiver']
+        );
+        plain(o.span, span);
+        list(o.targets);
+      }
+      for (const c of list(result.coverage)) {
+        plain(c, ['path', 'declarations', 'roles'], ['gap']);
+        list(c.roles);
+      }
+      const signal = AbortSignal.timeout(60_000);
+      const found = await subject.probe({ root, allow: ['read'], env: {}, signal });
+      plain(found, ['toolchains', 'variants', 'missing']);
+      for (const t of list(found.toolchains)) {
+        plain(t, ['id', 'version'], ['executable', 'sha256']);
+      }
+      // 变体的字段由适配器定义，这里只查原型；字段由各适配器的测试核对。
+      for (const v of list(found.variants)) {
+        expect(Object.getPrototypeOf(v)).toBe(Object.prototype);
+      }
+      const denied = await subject.probe({ root, allow: [], env: {}, signal });
+      expect(denied.missing.length).toBeGreaterThan(0);
+      for (const m of list(denied.missing)) {
+        plain(m, ['reason'], ['needs']);
+      }
+    });
   });
 }

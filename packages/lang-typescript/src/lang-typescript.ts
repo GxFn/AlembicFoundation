@@ -201,13 +201,21 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       id: 'typescript',
       version: versionAt(new URL('../package.json', import.meta.url).href),
     };
+    // LANG-11：结果中的工具链只取签名中的字段，不放进宿主传入的对象。
+    const { id, version, executable, sha256 } = input.toolchain;
+    const toolchain: Toolchain = {
+      id,
+      version,
+      ...(executable === undefined ? {} : { executable }),
+      ...(sha256 === undefined ? {} : { sha256 }),
+    };
     const result = (
       reads: readonly FileDigest[],
       records: Pick<AnalysisResult, 'declarations' | 'occurrences' | 'coverage'>
     ): AnalysisResult => ({
       identity: identity(input, adapter, reads),
       adapter,
-      toolchain: input.toolchain,
+      toolchain,
       reads,
       declarations: records.declarations,
       occurrences: records.occurrences,
