@@ -214,7 +214,8 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
     });
     const entry = { process: child, exited };
     // LANG-9：子进程退出（宿主收到 exit）后才移出集合，close() 等集合中的每一个都退出。
-    // 空闲的子进程可能被系统终止（例如内存不足），下次分析要重新启动，不能当作崩溃。
+    // 空闲的子进程可能被系统终止（例如内存不足）：宿主处理 exit 之后的分析重新启动子进程；
+    // 在那之前开始的分析仍交给它，按崩溃处理，全部文件记 tool-failed（5.17 已知限制）。
     void exited.then(() => {
       children.delete(entry);
       if (idle === entry) {
