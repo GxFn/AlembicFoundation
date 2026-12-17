@@ -249,10 +249,17 @@ const signed = (node: ts.Node): node is Signed =>
   ts.isMethodSignature(node) ||
   ts.isConstructorDeclaration(node) ||
   ts.isFunctionExpression(node);
-// 源码中从类型参数或参数表到返回类型的部分，空白合并为一个空格。
+// 源码中从类型参数或参数表到返回类型的部分，空白合并为一个空格。没有返回类型时止于右括号：
+// 参数表之后跳过注释的第一个记号（注释里也可能有括号）。
+const scanner = ts.createScanner(ts.ScriptTarget.Latest, true);
 const signatureOf = (node: Signed, text: string) => {
   const start = (node.typeParameters ?? node.parameters).pos - 1;
-  const end = node.type ? node.type.end : text.indexOf(')', node.parameters.end) + 1;
+  let end = node.type?.end;
+  if (end === undefined) {
+    scanner.setText(text, node.parameters.end);
+    scanner.scan();
+    end = scanner.getTokenEnd();
+  }
   return text.slice(start, end).replace(/\s+/g, ' ');
 };
 

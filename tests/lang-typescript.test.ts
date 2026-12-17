@@ -444,6 +444,11 @@ describe('lang-typescript 专有约定', () => {
     expect(occurrence(38, 27)).toMatchObject({ role: 'call', targets: ['src/shapes.ts#api.run'] });
   });
 
+  test('5.17 signature 没有返回类型时止于右括号，参数后注释里的括号不算', () => {
+    const commented = result.declarations.find((d) => d.key === 'src/signatures.ts#commented');
+    expect(commented?.signature).toBe('(x: number /* ) */)');
+  });
+
   test('LANG-4 函数体内的目标按需输出，键含名字的位置', () => {
     expect(occurrence(16, 2)?.targets).toEqual(['src/main.ts#local@13:11']);
     expect(result.declarations.find((d) => d.key === 'src/main.ts#local@13:11')).toMatchObject({
