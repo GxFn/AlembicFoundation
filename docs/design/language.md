@@ -141,3 +141,31 @@ interface AppleVariant { indexStore: string; target: string; configuration: stri
 **子进程。** RSS 为 0.7 至 1.6 GB（第二轮重测 0.7 至 1.8 GB），随 GC 时机变化；此前另测过每次分析后在子进程内强制 GC，堆稳定在 276 MB，连续八次不增长。
 
 **增量样例。** 在 Core 源码的副本上冷分析用 3.2 秒；改动两个文件（新增一个导出函数并在另一个文件中调用）后，常驻子进程用 2.3 秒，结果与新启动的子进程完全相同，新调用解析到新函数；改回后结果与最初完全相同。契约测试套件中有一条 `LANG-6` 测试固定这一点。
+
+## 8 M6b 验收
+
+2026-12-16，macOS arm64，Xcode 27.3（27C47），Node 26.13.1。实验脚本与逐条明细留在实施时的实验目录，不签入。
+
+**样例。** 替代原型的 baseline 与 challenge 样例原样写成项目，用 swiftc 与 clang（`arm64-apple-ios17.0`，Objective-C 的头文件目录经 `CPATH` 给出，相当于 Xcode 的头文件映射）编译出与 Xcode 布局相同的索引，再以对应的变体分析一次。按行尾的 `// @名字` 标记找到出现：预期的目标声明在 `targets` 中为命中；反例要求标记行上没有项目内的目标。
+
+| 样例 | 预期 | 命中 | 反例 | 通过 |
+|---|---:|---:|---:|---:|
+| Swift baseline | 15 | 15 | 2 | 2 |
+| Swift challenge | 8 | 8 | 1 | 1 |
+| Objective-C baseline | 16 | 16 | 6 | 6 |
+| Objective-C challenge（含 `flushLocal` 的 7 条） | 8 | 8 | 2 | 1 |
+
+- Objective-C baseline 中 `category.trimmed` 的目标是类别方法，键用类别名（`Categories/NSString+Validation.m#Validation.trimmed`），语料写作 `NSString.trimmed`，按 5.17 的键规则计为命中。
+- 未通过的反例 `idDynamic`：对 `id` 发送 `flushLocal`，两个类都实现了它。clang 把消息解析到 `LiveStore` 的声明，适配器原样输出这两个键（`.h` 与 `.m`），`dynamic` 为真、没有 `receiver`。按 `LANG-4` 目标是工具的原始回答，是否采信由 Core 依据 `dynamic` 与缺少接收者决定（第 1 节决定 L2），适配器不改写。
+- 验收中发现并修正两处名字核对：Objective-C 中 `dispatch_once` 是宏，展开出的调用记在宏名的位置，两个文件因此整个记成 `index-stale`，改为接受同一位置上被引用的宏名；真实工程中 `extension TimeInterval` 在索引中名为 `Double`、以泛型参数构造（`T(...)`）时同一位置没有类型引用，改为扩展接受同一位置的类型名、构造在没有类型引用时接受任何标识符（已知限制）。
+
+**混编宏切换。** 调研资料中的 iOS 混编样例（Swift 经桥接头调用 Objective-C，`USE_REMOTE` 决定 `activeStore()` 的返回类型），在同一个索引库中以两个配置分别编译（`USE_REMOTE=0` 与 `1`，Swift 与 clang 都带这个宏）。`probe()` 列出两个变体，各分析一次，`Profile.swift` 中 4 处调用的目标全部正确：`activeStore()` 指向本配置的那份声明（`Stores.h` 第 14 行与 `Stores.m` 第 11 行，或第 12 行与第 9 行），`store.identifier()` 分别指向 `LocalStore.readKey` 与 `RemoteStore.readKey`（Swift 名经 `NS_SWIFT_NAME` 改写），另两处固定接收者的调用两个配置相同。
+
+**变体不混用与切换分支。** 由测试覆盖（`tests/lang-apple.test.ts`）：同一索引库中真机与模拟器各有单元，只属于模拟器的文件在真机变体下记 `index-missing`，同一调用在两个变体下指向不同文件；同一变体中编进两个目标的文件、按两组宏编译的头文件记 `variant-mismatch`。合成的 Git 仓库在分支上改动文件后、编译前记 `index-stale`，编译后输出新位置；切回原分支再次记 `index-stale`，把文件修改时间改回单元之前，名字核对仍然发现位置对不上。
+
+**真实工程。** 用户指定的真实工程（纯 Swift 的 iOS 工程，派生目录中已有 Xcode 编译出的真机与模拟器索引）。只读：工程目录与派生目录都没有运行任何构建或 Git 命令，分析前后对工程目录（16441 个条目）与索引库（6600 个条目）做的快照（类型、权限、大小、修改时间、inode 与内容摘要）完全相同。
+
+- `files` 是工程中全部 206 个 Swift 源文件（不含 5 个 `Package.swift`）。`probe()` 列出两个变体：`arm64-apple-ios` / `Debug-iphoneos` 与 `arm64-apple-ios-simulator` / `Debug-iphonesimulator`。
+- 两个变体都是 150 个文件有记录，56 个记 `index-missing`，后者全部是测试文件，索引中没有它们的单元。没有 `index-stale` 与 `variant-mismatch`。
+- 两个变体的结果中，声明（3854 个，键相同）与出现（9257 个，位置、角色、目标都相同）完全一致，其中 7102 个出现指向系统框架或工程目录之外的第三方包，记 `outside-input`。两次的身份不同：`reads` 各有 150 个单元（互不相同）与 150 个记录，记录有 131 个是同一个文件（记录按内容命名），19 个不同。
+- 用时：每次分析 0.35 至 0.42 秒（读取程序一次运行加宿主解释）。宿主峰值 RSS 从 75 MB 升到 144 至 154 MB，即增加 69 至 79 MB；读取程序读出全部 624 个记录时峰值 RSS 为 11 MB。
