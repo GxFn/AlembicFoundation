@@ -59,8 +59,7 @@ if (mode === 'emfile') {
   // 写出方忽略 SIGTERM，要写 64 MB（pipe-writer.mjs）。本端不再读取时它的写入得到 EPIPE，记下实际
   // 写出的字节数后结束；本端继续读取时它写完全部 64 MB。写出方结束后通知本进程，再整理垃圾、量
   // ArrayBuffer 占用。
-  // 不用 dd 报告字节数：Linux CI 上 dd 提前结束、没有打印统计行（推断是被 SIGPIPE 结束，这本是
-  // PROC-6 允许的结果），测试解析不到字节数。
+  // 不用 dd 报告字节数：Linux CI 上读不到 dd 的统计行。
   const written = fifo('written');
   const count = join(dir, 'written-bytes');
   const writer = fileURLToPath(new URL('./pipe-writer.mjs', import.meta.url));
