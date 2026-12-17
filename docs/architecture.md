@@ -942,7 +942,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 
 ## 7 后续模块
 
-M6b 的 `@alembic/lang-apple` 正在实施，接口与契约已移入 5.17；实施次序、验收标准与停止条件见 [plan.md](plan.md)。除此之外不新增入口。每个模块开始实现时，接口与契约移入第 5 节，`observe` 中 `Fact.op` 的取值同步增加。
+`@alembic/lang-apple` 的接口与契约见 5.17。实施次序、验收标准与停止条件见 [plan.md](plan.md)。除此之外不新增入口。每个模块开始实现时，接口与契约移入第 5 节，`observe` 中 `Fact.op` 的取值同步增加。
 
 ## 8 已知限制
 

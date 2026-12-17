@@ -14,7 +14,7 @@
 | M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已完成 |
 | M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已完成 |
 | M6a | `foundation/language`、`@alembic/lang-typescript` | `architecture.md` 5.17 | M4 | 已完成 |
-| M6b | `@alembic/lang-apple` | `architecture.md` 5.17 | M6a，且用户指定真实 Xcode 工程 | 实现与验收已合入，收尾见本节末 |
+| M6b | `@alembic/lang-apple` | `architecture.md` 5.17 | M6a，且用户指定真实 Xcode 工程 | 已完成 |
 | M7 | 五仓一次性改接，删除旧实现 | `tasks/` | 见第 4 节 | 待开始，需用户授权修改各仓 |
 
 M2 与 M4 可以并行，M3 与 M5 可以并行。并行时各自使用独立分支或工作树，`architecture.md`、`contract.json`、`package.json` 由后完成的一方合并。
@@ -23,25 +23,13 @@ Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第
 
 ### 接手时的现状与下一步（2026-12-17）
 
-M1–M6a 已完成，M6b 的 16 个提交（适配器、契约套件的扩展、两轮评审与挑错的修复）已合入 main。后续次序由用户定：先完成 M6b 收尾，再由用户安排 Codex 与 Fable 复核，然后确定版本，最后才是 M7。M7 的任务卡 C4–C7 在定版之前不起草。
+M1–M6b 已完成。**下一步由用户安排 Codex 与 Fable 复核。** 复核后确定版本，最后才进入 M7。定版前不起草 C4–C7 任务卡，修改上层仓库前须逐仓取得用户授权。
 
-**M6b 收尾。** 下面几项做完、`npm run check` 逐提交通过后，状态改为已完成：
+M6a 与 M6b 的验收结果见 [语言适配器设计](design/language.md) 第 7、8 节。收尾复核使用 macOS 和 Node 26.13.1。
 
-1. **Linux。** M6b 只在 macOS 上运行过。读取程序只在 macOS 上编译，lang-apple 的测试在其他平台登记一条跳过。Linux 上的检查要由 CI 确认；本仓库的 CI 只在推送 main、提 PR 或手动触发时运行，推送前先问用户。
-2. **lang-typescript 的副本测试。** 裁定 53 把套件中“复制到别处”的比较放宽为“除 `reads` 与 `identity` 外相同，`reads` 相同则 `identity` 相同”。lang-typescript 的副本实测与原结果完全相同，在它自己的测试里补一条副本 `toEqual` 原结果，防止回退。
-3. **删去走不到的分支。** lang-apple 的键转义中处理孤立代理项的那一支走不到：名字来自按 UTF-8 解码的读取程序输出，无效字节已是 U+FFFD。按 6.1 删掉它，并在 5.17 的 lang-apple 约定中写明这一点；改坏实验中 A12 因此存活。
-4. **认可的做法。** 实现者请确认的另外四项都认可：
-   - 套件中 5 个测试与 lang-apple 两个测试的时限改为 60 秒，断言不变，不算放宽；
-   - 读不到的文件（EACCES、EPERM）记 `input-changed` 提前到 feat 提交；
-   - 已知限制：Xcode 记下的工程路径须是 `root`，或在 `root` 的真实路径之下；
-   - 只改测试的提交放在验收记录之后。
-5. **裁定者的复核。** 实现者自报的结果是：
-   - 每个提交都通过检查；
-   - 用户指定的真实工程上两个变体各分析一次，计数与变基前相同；
-   - 挑错的 11 条都对应已有裁定；
-   - 改坏实验只存活 4 条，都等价或走不到。
-
-   裁定者在最终代码上还要亲自重跑：逐提交检查、真实工程验收（只读）、挑错与评审探针。
+- 用户指定的真实工程中，两个变体各 206 个文件，150 个有记录，56 个测试文件记为 `index-missing`。每个变体有 3854 个声明、9257 个出现（其中 7102 个带 `outside-input`）、300 项 `reads`。两个变体的声明和出现完全相同，身份不同。工程和索引库的前后快照均相同。
+- 17 组挑错脚本无挂起，11 条标记均与已有裁定一致。37 个评审探针的行为与上次复核一致。
+- Linux 以推送后对应提交的 CI 为准。macOS 与 Linux 各用 Node 26.13.1 和 26.x 运行 `npm run check`。只有 macOS 构建原生读取程序并执行依赖 Xcode 的测试。
 
 **M6 之后。**
 - `tests/process.test.ts` 中 PROC-6 有一次偶发失败：负载高时写端在写出字节数文件之前就被终止，单独运行 30 次都通过。M6 之后处理。
@@ -352,3 +340,5 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-17 | language、process | CI 在 Linux 上发现：子进程在建好管道之后、exec 之前因描述符耗尽失败时，Node 对 `EMFILE` 提前返回，不关闭管道的宿主一端，EMFILE 测试按数量放回描述符时抛错 | 是 Node 的行为，这些句柄经公开接口拿不到，不绕过：写进 5.12、5.17 已知限制；测试每轮之后重新占满描述符，子宿主失败时给出标准错误 |
 | 2026-12-17 | language | 契约套件要求项目复制到别处后结果与原来完全相同；读取编译索引的适配器做不到：编译器生成的单元含项目的绝对路径，复制后重新生成的索引是不同的 `reads`，身份随之不同（M6b 实施时发现，声明、出现与覆盖都相同） | 改为通用规则，不按适配器区分：经符号链接到达时结果完全相同；复制到别处时除 `reads` 与 `identity` 外相同，`reads` 相同则 `identity` 相同（`reads` 按路径加摘要的数组比较）；两种情形都不含各自的 root、readRoots 及其真实路径。`LANG-6` 与 `contract.json` 同步改写。lang-typescript 在副本中的 `reads` 相同，仍是完整比较 |
 | 2026-12-17 | language | 契约套件要求 `sites.partial`（工具给出的目标一部分在 `files` 之外），lang-apple 只读 `files` 中文件的记录，看不到 `files` 之外同一 USR 的声明 | 套件中 `sites.partial` 改为可选，适配器看不到时省略，lang-typescript 继续提供。lang-apple 保留现有约定（`targets` 非空时不带 `outside-input`），5.17 写准原因，测试固定。不改为读匹配单元在 `files` 之外的非系统记录：第三方头文件多的工程每次分析可能多读上千条记录，没有实测；收益只是 C 与 Objective-C 跨头文件重复声明时多一个标记。实测 Swift 生成的 `-Swift.h` 的记录中没有 `@objc` 类与成员的声明，Objective-C 经它的引用与 Swift 的声明是同一个 USR，所以它不作为约定中的例子 |
+| 2026-12-17 | lang-typescript | `LANG-6` 共用套件允许项目副本的 `reads` 与 `identity` 一起变化，怎样发现 TypeScript 的回退 | 在专有测试中把样例复制到更深的目录，用 `toEqual` 比较完整结果。实测让读取摘要随真实路径变化时，共用套件的副本检查通过，专有测试失败 |
+| 2026-12-17 | lang-apple | 键转义中处理孤立代理项的分支在改坏实验 A12 中未被发现 | 读取程序的输出按 UTF-8 解码，无效字节已替换为 U+FFFD，名字中不会出现孤立代理项。按 6.1 删除不可达的分支，在 5.17 写明原因。共用键规则不变 |

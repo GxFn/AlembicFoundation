@@ -13,8 +13,7 @@ Alembic 的可嵌入技术运行库：保证技术操作正确执行、资源正
 
 开发与运行要求 Node 26.13.1 及以上。
 
-后续模块（Apple 语言适配器）的接口已定稿，次序与验收标准见
-[docs/plan.md](docs/plan.md)。
+各阶段的进度、实施次序与验收标准见 [docs/plan.md](docs/plan.md)。
 
 ## 用法
 
