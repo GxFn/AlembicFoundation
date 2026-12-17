@@ -531,5 +531,31 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         plain(m, ['reason'], ['needs']);
       }
     });
+
+    test('LANG-11 每次返回调用方拥有的新对象，修改它们不影响以后的结果', async () => {
+      // 改动结果中的每个对象与数组：对象加字段，数组追加元素。
+      const scramble = (value: unknown): void => {
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            scramble(item);
+          }
+          value.push('scrambled');
+        } else if (typeof value === 'object' && value !== null) {
+          for (const item of Object.values(value)) {
+            scramble(item);
+          }
+          Object.assign(value, { scrambled: true });
+        }
+      };
+      const first = await adapter.analyze(input());
+      const analyzed = structuredClone(first);
+      scramble(first);
+      expect(await adapter.analyze(input())).toEqual(analyzed);
+      const signal = AbortSignal.timeout(60_000);
+      const found = await subject.probe({ root, allow: ['read'], env: {}, signal });
+      const probed = structuredClone(found);
+      scramble(found);
+      expect(await subject.probe({ root, allow: ['read'], env: {}, signal })).toEqual(probed);
+    });
   });
 }
