@@ -33,6 +33,7 @@ export const SIMULATOR = {
 // 变体：目标三元组、SDK 与配置（单元输出路径中 <工程>.build 之后的一段）。
 const VARIANTS = {
   device: ['arm64-apple-ios17.0', 'iphoneos', DEVICE.configuration],
+  'device-ios18': ['arm64-apple-ios18.0', 'iphoneos', DEVICE.configuration],
   simulator: ['arm64-apple-ios17.0-simulator', 'iphonesimulator', SIMULATOR.configuration],
   release: ['arm64-apple-ios17.0', 'iphoneos', 'Release-iphoneos'],
   'intel-simulator': ['x86_64-apple-ios17.0-simulator', 'iphonesimulator', SIMULATOR.configuration],

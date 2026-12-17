@@ -728,9 +728,9 @@ if (onMacOS()) {
       expect(touched.reads).toEqual(base.reads);
       expect(touched.identity).not.toBe(base.identity);
       utimesSync(bridging, atime, mtime);
-      // 加 -g 重编（没有桥接头的目标）：单元文件改变（记录调试编译），单元名、记录与输出都不变。
+      // 单元记录完整的目标三元组，匹配变体时会去掉系统版本。只改部署版本，单元名、记录与输出不变。
       const widget = FIXTURE.find((t) => t.module === 'Widget') as IndexTarget;
-      buildIndex(dir, work, [{ ...widget, swiftFlags: ['-g'] }]);
+      buildIndex(dir, work, [{ ...widget, variants: ['device-ios18'] }]);
       const rebuilt = await adapter.analyze(input({ root: dir }));
       expect(gaps(rebuilt)).toEqual(gaps(base));
       expect(rebuilt.declarations).toEqual(base.declarations);
