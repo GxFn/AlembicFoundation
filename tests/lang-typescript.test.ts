@@ -282,6 +282,42 @@ describe('lang-typescript 专有约定', () => {
     }
   }, 60_000);
 
+  test('5.17 经 readRoots 中的链接到达 files 中的文件（工作区包）时，按 files 中的那个文件对待', async () => {
+    const dir = temp();
+    const write = (path: string, text: string) => {
+      mkdirSync(join(dir, path, '..'), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    };
+    const options = { module: 'NodeNext', strict: true, types: [] };
+    write('tsconfig.json', JSON.stringify({ compilerOptions: options, include: ['packages'] }));
+    const exports = { '.': './src/index.ts' };
+    write('packages/shared/package.json', JSON.stringify({ name: '@scope/shared', exports }));
+    write('packages/shared/src/index.ts', 'export function shared(): number {\n  return 1;\n}\n');
+    write('packages/app/src/main.ts', "import { shared } from '@scope/shared';\nshared();\n");
+    mkdirSync(join(dir, 'node_modules/@scope'), { recursive: true });
+    symlinkSync('../../packages/shared', join(dir, 'node_modules/@scope/shared'));
+    const listed = digestsOf(dir);
+    const run = (list: FileDigest[]) =>
+      adapter.analyze(input({ root: dir, files: list, readRoots: [join(dir, 'node_modules')] }));
+    const linked = await run(listed);
+    const uses = linked.occurrences.filter((o) => o.file === 'packages/app/src/main.ts');
+    expect(uses.map((o) => [o.role, o.targets, o.unresolved])).toEqual([
+      ['import', ['packages/shared/src/index.ts'], undefined],
+      ['call', ['packages/shared/src/index.ts#shared'], undefined],
+    ]);
+    // 包清单与源码都取 files 中核对过摘要的那一份，不记入 reads。
+    expect(linked.reads).toEqual([]);
+    // files 中的那一份与摘要不符时，经链接也视为不存在。
+    const wrong = `sha256:${'0'.repeat(64)}` as const;
+    const changed = listed.map((f) =>
+      f.path === 'packages/shared/src/index.ts' ? { ...f, digest: wrong } : f
+    );
+    const missing = await run(changed);
+    const call = missing.occurrences.find((o) => o.role === 'call');
+    expect(call).toMatchObject({ targets: [], unresolved: 'no-target' });
+    expect(missing.reads).toEqual([]);
+  });
+
   test('LANG-3 变体的 tsconfig 读不到时全部文件记 variant-mismatch', async () => {
     const missing = await adapter.analyze(input({ variant: { tsconfig: 'tsconfig.absent.json' } }));
     const gaps = new Map(missing.coverage.map((c) => [c.path, c.gap]));

@@ -381,49 +381,7 @@ async function analyze(request: Request): Promise<Reply> {
     return reply([], [], new Set());
   };
 
-  // 读取边界：路径与真实路径都在允许的目录内才读（LANG-1、LANG-2）。
-  const areas = (dirs: readonly string[]): Area[] =>
-    dirs.flatMap((given) => {
-      const real = attempt(() => realpathSync(given), undefined);
-      return real === undefined ? [] : [{ given, real }];
-    });
-  const readRoots = areas(request.readRoots.map((r) => resolve(r)));
-  const rootArea = areas([base]);
-  const configAreas = [...rootArea, ...readRoots];
-  // 真实路径换回调用方的写法，root 优先：root 本身可能经过符号链接（如 /var 与 /private/var），
-  // reads 的路径要相对 root（LANG-6）。
-  const lexical = (real: string) => {
-    const area = configAreas.find((a) => under(real, a.real));
-    return area === undefined ? real : join(area.given, relative(area.real, real));
-  };
-  const located = new Map<string, string | undefined>();
-  const locate = (path: string, list: Area[]) => {
-    const cacheKey = `${list === readRoots ? 'r' : 'c'}${path}`;
-    if (!located.has(cacheKey)) {
-      const real = list.some((a) => under(path, a.given) || under(path, a.real))
-        ? attempt(() => realpathSync(path), undefined)
-        : undefined;
-      located.set(cacheKey, real && list.some((a) => under(real, a.real)) ? real : undefined);
-    }
-    return located.get(cacheKey);
-  };
-  const external = (path: string, list: Area[]) => {
-    const real = locate(path, list);
-    return real === undefined
-      ? undefined
-      : attempt(() => {
-          const bytes = regular(real);
-          if (bytes === undefined) {
-            return undefined;
-          }
-          reads.set(relative(base, path), `sha256:${sha256(bytes)}`);
-          return decode(bytes);
-        }, undefined);
-  };
-  const isFile = (real: string | undefined) =>
-    real !== undefined && attempt(() => statSync(real).isFile(), false);
-
-  // 由 files 构成的虚拟目录，只供 include 与 exclude 匹配。
+  // 由 files 构成的虚拟目录，供 include 与 exclude 匹配，也回答经链接到达的 files 中的目录。
   const tree = new Map<string, { files: string[]; directories: string[] }>();
   const entry = (dir: string) => {
     const found = tree.get(dir) ?? { files: [], directories: [] };
@@ -447,6 +405,63 @@ async function analyze(request: Request): Promise<Reply> {
       }
     }
   }
+
+  // 读取边界：路径与真实路径都在允许的目录内才读（LANG-1、LANG-2）。
+  const areas = (dirs: readonly string[]): Area[] =>
+    dirs.flatMap((given) => {
+      const real = attempt(() => realpathSync(given), undefined);
+      return real === undefined ? [] : [{ given, real }];
+    });
+  const readRoots = areas(request.readRoots.map((r) => resolve(r)));
+  const rootArea = areas([base]);
+  const configAreas = [...rootArea, ...readRoots];
+  // 真实路径换回调用方的写法，root 优先：root 本身可能经过符号链接（如 /var 与 /private/var），
+  // reads 的路径要相对 root（LANG-6）。
+  const lexical = (real: string) => {
+    const area = configAreas.find((a) => under(real, a.real));
+    return area === undefined ? real : join(area.given, relative(area.real, real));
+  };
+  // 5.17：经链接（如 node_modules 中的工作区包）到达的真实路径是 files 中的文件或所在目录时，
+  // 按 files 对待：内容取核对过摘要的那一份，不记入 reads；目录按 files 构成的目录树回答。
+  const inFiles = (real: string) => {
+    const path = lexical(real);
+    return listed.has(path) || tree.has(path) ? path : undefined;
+  };
+  const located = new Map<string, string | undefined>();
+  const locate = (path: string, list: Area[]) => {
+    const cacheKey = `${list === readRoots ? 'r' : 'c'}${path}`;
+    if (!located.has(cacheKey)) {
+      const real = list.some((a) => under(path, a.given) || under(path, a.real))
+        ? attempt(() => realpathSync(path), undefined)
+        : undefined;
+      const allowed =
+        real !== undefined &&
+        (list.some((a) => under(real, a.real)) || inFiles(real) !== undefined);
+      located.set(cacheKey, allowed ? real : undefined);
+    }
+    return located.get(cacheKey);
+  };
+  const external = (path: string, list: Area[]) => {
+    const real = locate(path, list);
+    const own = real === undefined ? undefined : inFiles(real);
+    if (real === undefined || own !== undefined) {
+      return own === undefined ? undefined : texts.get(own);
+    }
+    return attempt(() => {
+      const bytes = regular(real);
+      if (bytes === undefined) {
+        return undefined;
+      }
+      reads.set(relative(base, path), `sha256:${sha256(bytes)}`);
+      return decode(bytes);
+    }, undefined);
+  };
+  const isFile = (real: string | undefined) => {
+    const own = real === undefined ? undefined : inFiles(real);
+    return own === undefined
+      ? real !== undefined && attempt(() => statSync(real).isFile(), false)
+      : texts.has(own);
+  };
 
   // 变体：tsconfig 及其 extends 链可以在 root 内读取；读不到任何一环时整个变体不成立。
   const configPath = abs(request.tsconfig);
@@ -546,10 +561,13 @@ async function analyze(request: Request): Promise<Reply> {
     readFile: programText,
     directoryExists: (dir) => {
       const real = locate(dir, readRoots);
+      const own = real === undefined ? undefined : inFiles(real);
       return (
         tree.has(dir) ||
         under(dir, libDir) ||
-        (real !== undefined && attempt(() => statSync(real).isDirectory(), false))
+        (own === undefined
+          ? real !== undefined && attempt(() => statSync(real).isDirectory(), false)
+          : tree.has(own))
       );
     },
     getDirectories: (dir) => {
@@ -558,9 +576,10 @@ async function analyze(request: Request): Promise<Reply> {
       if (real === undefined) {
         return own;
       }
-      const names = attempt(() => readdirSync(real), []);
+      const mine = inFiles(real);
+      const names = mine === undefined ? attempt(() => readdirSync(real), []) : [];
       const dirs = names.filter((n) => attempt(() => statSync(join(real, n)).isDirectory(), false));
-      return [...new Set([...own, ...dirs])];
+      return [...new Set([...own, ...dirs, ...(mine ? (tree.get(mine)?.directories ?? []) : [])])];
     },
     realpath: (path) => {
       const real = listed.has(path) ? undefined : locate(path, readRoots);
