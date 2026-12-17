@@ -443,15 +443,10 @@ function matchOf(
   return 0;
 }
 
-// 键（5.17 共用部分）：名字中的 % # . ~ @ 与孤立代理项转义，路径中的 % # 转义。
-const hex = (c: string, width: number) =>
-  (c.codePointAt(0) as number).toString(16).toUpperCase().padStart(width, '0');
-export const escapePath = (path: string) => path.replace(/[%#]/g, (c) => `%${hex(c, 2)}`);
-const escapeName = (name: string) =>
-  name.replace(
-    /[%#.~@]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
-    (c) => (c.length === 1 && c >= '\uD800' ? `%u${hex(c, 4)}` : `%${hex(c, 2)}`)
-  );
+// 读取程序的输出按 UTF-8 解码，名字里不会有孤立代理项（5.17）。
+const escapeChar = (c: string) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`;
+export const escapePath = (path: string) => path.replace(/[%#]/g, escapeChar);
+const escapeName = (name: string) => name.replace(/[%#.~@]/g, escapeChar);
 
 const ZERO: Span = { startLine: 0, startColumn: 0, endLine: 0, endColumn: 0 };
 const byPosition = (a: Mention, b: Mention) => a.line - b.line || a.column - b.column;
