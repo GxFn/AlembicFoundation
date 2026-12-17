@@ -29,6 +29,23 @@ const project = join(import.meta.dirname, 'fixtures', 'lang-typescript');
 const built = join(import.meta.dirname, '..', 'packages', 'lang-typescript');
 const tool = 'typescript-service.js';
 
+// LANG-5：BOM，第 1 行以 CRLF 结束；第 2 行的注释里有单独的 CR、U+2028、U+2029 与无效字节 FF；
+// 第 3 行用单独的 CR 分隔函数体内的声明与调用。
+const lines = {
+  file: 'src/lines.ts',
+  bytes: Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from('a(); function a() {}\r\n/* \r \u2028 \u2029 '),
+    Buffer.from([0xff]),
+    Buffer.from(' */ a();\nfunction outer() {\r  function inner() {}\r  inner();\r}\n'),
+  ]),
+  spans: [
+    { file: 'src/lines.ts', role: 'call', line: 1, column: 0, endColumn: 1 },
+    { file: 'src/lines.ts', role: 'call', line: 2, column: 14, endColumn: 15 },
+    { file: 'src/lines.ts', role: 'call', line: 3, column: 43, endColumn: 48 },
+  ],
+} as const;
+
 languageContract<TypeScriptVariant>({
   name: '@alembic/lang-typescript',
   createAdapter: createTypeScriptAdapter,
@@ -47,6 +64,7 @@ languageContract<TypeScriptVariant>({
     text: '\nexport function added(): number {\n  return 1;\n}\n',
     name: 'added',
   },
+  lines,
   unsupported: 'notes.md',
   excluded: 'src/excluded/only-other.ts',
   spans: [
@@ -316,6 +334,37 @@ describe('lang-typescript 专有约定', () => {
     const call = missing.occurrences.find((o) => o.role === 'call');
     expect(call).toMatchObject({ targets: [], unresolved: 'no-target' });
     expect(missing.reads).toEqual([]);
+  });
+
+  test('LANG-5 LANG-6 按需输出的键中的行列与 span 相同，单独的 CR 不换行', async () => {
+    const dir = copy();
+    writeFileSync(join(dir, lines.file), lines.bytes);
+    const analyzed = await adapter.analyze(
+      input({ root: dir, files: digestsOf(dir), readRoots: [join(dir, 'node_modules')] })
+    );
+    const call = analyzed.occurrences.find((o) => o.file === lines.file && o.span.startLine === 3);
+    expect(call?.targets).toEqual(['src/lines.ts#inner@3:30']);
+    expect(analyzed.declarations.find((d) => d.key === 'src/lines.ts#inner@3:30')?.span).toEqual({
+      startLine: 3,
+      startColumn: 21,
+      endLine: 3,
+      endColumn: 40,
+    });
+  });
+
+  test('LANG-5 以字节 FF FE 开头的文件按 UTF-8 解码为两个 U+FFFD，不当作 UTF-16', async () => {
+    const dir = copy();
+    // 按 UTF-16LE 解读是两个字符加一个 U+FFFD，没有换行，文件的范围止于第 1 行第 3 列。
+    writeFileSync(join(dir, 'src/utf16.ts'), Buffer.from([0xff, 0xfe, ...Buffer.from('b();\n')]));
+    const decoded = await adapter.analyze(
+      input({ root: dir, files: digestsOf(dir), readRoots: [join(dir, 'node_modules')] })
+    );
+    expect(decoded.declarations.find((d) => d.key === 'src/utf16.ts')?.span).toEqual({
+      startLine: 1,
+      startColumn: 0,
+      endLine: 2,
+      endColumn: 0,
+    });
   });
 
   test('LANG-3 变体的 tsconfig 读不到时全部文件记 variant-mismatch', async () => {

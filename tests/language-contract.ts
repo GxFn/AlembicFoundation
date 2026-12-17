@@ -41,6 +41,8 @@ export interface Site {
   column: number;
 }
 
+export type SpanSite = Site & { role: Role; endColumn: number };
+
 export interface ContractSubject<V> {
   name: string;
   createAdapter(): LanguageAdapter<V>;
@@ -53,7 +55,10 @@ export interface ContractSubject<V> {
   traps: { env: Record<string, string>; markers: readonly string[] }; // LANG-2：env 中的 {root} 换成项目根
   unsupported: string; // LANG-3：适配器不支持的文件
   excluded: string; // LANG-3、LANG-7：只属于 otherVariant 的文件
-  spans: readonly (Site & { role: Role; endColumn: number })[]; // LANG-5：名字的范围，含一处补充平面字符之后的位置
+  spans: readonly SpanSite[]; // LANG-5：名字的范围，含一处补充平面字符之后的位置
+  // LANG-5：写进样例项目副本后分析的文件（字节）与其中名字的范围。字节中要有开头的 UTF-8 BOM、
+  // CRLF、单独的 CR、U+2028、U+2029 与无效的 UTF-8 字节。
+  lines: { file: string; bytes: Uint8Array; spans: readonly SpanSite[] };
   // LANG-6：追加到文件末尾的文字与它新增的声明名；这个文件与摘要不符时，reads 不变。
   change: { file: string; text: string; name: string };
   sites: {
@@ -321,6 +326,27 @@ export function languageContract<V>(subject: ContractSubject<V>) {
     test('LANG-5 范围：行从 1 起，列按 UTF-16 码元，覆盖工具解析的名字', () => {
       for (const s of subject.spans) {
         expect(at(main, s, s.role).span).toEqual({
+          startLine: s.line,
+          startColumn: s.column,
+          endLine: s.line,
+          endColumn: s.endColumn,
+        });
+      }
+    });
+
+    test('LANG-5 按 UTF-8 解码，开头的 BOM 不计，无效字节为 U+FFFD；只有 LF 换行，单独的 CR、U+2028、U+2029 不换行', async () => {
+      const copy = copyProject();
+      writeFileSync(join(copy, subject.lines.file), subject.lines.bytes);
+      const result = await adapter.analyze(
+        input({
+          root: copy,
+          files: digestsOf(copy),
+          readRoots: subject.readRoots.map((r) => join(copy, r)),
+          scope: [subject.lines.file],
+        })
+      );
+      for (const s of subject.lines.spans) {
+        expect(at(result, s, s.role).span, JSON.stringify(s)).toEqual({
           startLine: s.line,
           startColumn: s.column,
           endLine: s.line,

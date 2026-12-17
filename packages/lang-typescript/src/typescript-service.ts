@@ -139,15 +139,9 @@ const sha256 = (data: string | Uint8Array) => createHash('sha256').update(data).
 const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const byPath = (a: { path: string }, b: { path: string }) => order(a.path, b.path);
 const under = (path: string, dir: string) => path === dir || path.startsWith(`${dir}/`);
-// 与 ts.sys.readFile 相同：按字节序标记解码，去掉标记。
-const decode = (b: Uint8Array) =>
-  new TextDecoder(
-    b[0] === 0xfe && b[1] === 0xff
-      ? 'utf-16be'
-      : b[0] === 0xff && b[1] === 0xfe
-        ? 'utf-16le'
-        : 'utf-8'
-  ).decode(b);
+// LANG-5：按 UTF-8 解码，去掉开头的 BOM，无效字节换成 U+FFFD；位置按解码后的文字计算。
+const utf8 = new TextDecoder();
+const decode = (b: Uint8Array) => utf8.decode(b);
 
 // 5.17：files 之外只读普通文件。以 O_NONBLOCK 打开、fstat 确认后再读：FIFO 与设备视为不存在，
 // 打开与读取都不阻塞。
@@ -169,15 +163,35 @@ function attempt<T>(read: () => T, otherwise: T): T {
   }
 }
 
+// LANG-5：只有 LF 换行，CRLF 的 CR 属于换行；单独的 CR、U+2028、U+2029 不换行。TypeScript 的
+// 行表把它们都当作换行，所以行列在这里按 LF 计算：行从 1 起，列按 UTF-16 码元从 0 起。
+const lineStarts = new WeakMap<ts.SourceFile, number[]>();
+function position(file: ts.SourceFile, at: number) {
+  let starts = lineStarts.get(file);
+  if (starts === undefined) {
+    starts = [0];
+    for (let i = file.text.indexOf('\n'); i !== -1; i = file.text.indexOf('\n', i + 1)) {
+      starts.push(i + 1);
+    }
+    lineStarts.set(file, starts);
+  }
+  // 最后一个不大于 at 的行首。
+  let low = 0;
+  let high = starts.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if ((starts[middle] as number) <= at) {
+      low = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return { line: low + 1, column: at - (starts[low] as number) };
+}
 const spanOf = (file: ts.SourceFile, start: number, end: number): Span => {
-  const a = file.getLineAndCharacterOfPosition(start);
-  const b = file.getLineAndCharacterOfPosition(end);
-  return {
-    startLine: a.line + 1,
-    startColumn: a.character,
-    endLine: b.line + 1,
-    endColumn: b.character,
-  };
+  const a = position(file, start);
+  const b = position(file, end);
+  return { startLine: a.line, startColumn: a.column, endLine: b.line, endColumn: b.column };
 };
 const bySpan = (a: Span, b: Span) =>
   a.startLine - b.startLine ||
@@ -826,12 +840,12 @@ async function analyze(request: Request): Promise<Reply> {
       return known.key;
     }
     const name = ts.getNameOfDeclaration(node);
-    const at = file.getLineAndCharacterOfPosition((name ?? node).getStart(file));
+    const at = position(file, (name ?? node).getStart(file));
     const text = name ? label(name, file) : '<anonymous>';
     const kind = kindOf(node);
     const container = enclosing(node, file, path);
     const declaration: Declaration = {
-      key: `${path}#${text}@${at.line + 1}:${at.character}`,
+      key: `${path}#${text}@${at.line}:${at.column}`,
       name: text,
       kind,
       file: path,
