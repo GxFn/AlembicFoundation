@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { isFault } from '@alembic/foundation/fault';
 import {
   type Holder,
@@ -465,27 +466,36 @@ describe('journal', () => {
     ).toEqual({ status: 'committed', version: 2 });
   });
 
-  test('JRN-5 持有者进程被 SIGKILL 后，四个进程同时接管，恰好一个得到 taken', async () => {
+  test('JRN-5 持有者进程被 SIGKILL 后，四个进程同时接管它的每一条记录，每条恰好一个得到 taken', async () => {
     const victim = await started();
-    victim.call('create', 'job', { phase: 'running' }, [{ kind: 'started' }]);
+    const keys = range(1, 30).map((n) => `job-${n}`);
+    for (const key of keys) {
+      victim.call('create', key, { phase: 'running' }, [{ kind: 'started' }]);
+    }
     const created = await victim.reply();
+    for (const _ of keys.slice(1)) {
+      await victim.reply();
+    }
     expect(await victim.kill()).toBe('SIGKILL');
     const racers = await Promise.all([1, 2, 3, 4].map(() => started()));
-    for (const racer of racers) {
-      racer.call('takeOver', 'job');
-    }
-    const results = await Promise.all(racers.map((racer) => racer.reply()));
-    expect(results.map((r) => r.status).sort()).toEqual(['alive', 'alive', 'alive', 'taken']);
-    const winner = results.find((r) => r.status === 'taken');
-    expect(winner.record).toMatchObject({ epoch: 2, version: 1, finished: false });
     const journal = open();
-    expect(journal.get('job')).toEqual(winner.record);
-    expect(journal.isOwnerAlive(winner.record)).toBe(true);
+    // 每一轮四个进程同时接管同一条记录；判定与改写不在同一事务时，几轮之内就会出现两个 taken。
+    for (const key of keys) {
+      for (const racer of racers) {
+        racer.call('takeOver', key);
+      }
+      const results = await Promise.all(racers.map((racer) => racer.reply()));
+      expect(results.map((r) => r.status).sort()).toEqual(['alive', 'alive', 'alive', 'taken']);
+      const winner = results.find((r) => r.status === 'taken');
+      expect(winner.record).toMatchObject({ key, epoch: 2, version: 1, finished: false });
+      expect(journal.get(key)).toEqual(winner.record);
+      expect(journal.isOwnerAlive(winner.record)).toBe(true);
+    }
     // 原实例的锁文件随接管删除。
     expect(existsSync(lockFile(created))).toBe(false);
   });
 
-  test('JRN-6 进程被 SIGKILL 或不关闭就退出后判定为已退出，被暂停或卡住时始终判定为存活', async () => {
+  test('JRN-6 进程被 SIGKILL 或不关闭就退出后判定为已退出，被暂停或卡住时始终判定为存活，判活不删除锁文件', async () => {
     const journal = open();
     const holder = await started();
     holder.call('create', 'job', { phase: 'running' });
@@ -505,6 +515,8 @@ describe('journal', () => {
     expect(journal.takeOver('job')).toEqual({ status: 'alive' });
     expect(await holder.kill()).toBe('SIGKILL');
     expect(journal.isOwnerAlive(record)).toBe(false);
+    // 判活不删除任何文件，锁文件在接管时才删除。
+    expect(existsSync(lockFile(record))).toBe(true);
 
     const quitter = await started();
     quitter.call('create', 'other', { phase: 'running' });
@@ -513,8 +525,11 @@ describe('journal', () => {
     quitter.call('exit');
     expect(await quitter.exit()).toBe(0);
     expect(journal.isOwnerAlive(other)).toBe(false);
+    expect(existsSync(lockFile(other))).toBe(true);
     expect(journal.takeOver('job').status).toBe('taken');
     expect(journal.takeOver('other').status).toBe('taken');
+    expect(existsSync(lockFile(record))).toBe(false);
+    expect(existsSync(lockFile(other))).toBe(false);
   });
 
   test('JRN-6 多个进程同时反复判活，已退出的实例都判为已退出，存活的都判为存活', async () => {
@@ -534,6 +549,43 @@ describe('journal', () => {
       prober.call('probe', live, 200);
     }
     expect(await Promise.all(probers.map((p) => p.reply()))).toEqual([200, 200, 200, 200]);
+  });
+
+  test('JRN-6 另一个连接正在读取已退出实例的锁文件时（如同另一个进程正在判活），判活与接管仍得到已退出', async () => {
+    const victim = await started();
+    victim.call('create', 'job', { phase: 'running' });
+    const record = await victim.reply();
+    expect(await victim.kill()).toBe('SIGKILL');
+    // 持有共享锁直到关闭。判活若要独占锁，就会把这里误判为存活。
+    const reader = new DatabaseSync(lockFile(record), { readOnly: true, timeout: 0 });
+    try {
+      reader.exec('BEGIN');
+      reader.prepare('SELECT 1 FROM sqlite_schema').get();
+      const journal = open();
+      expect(journal.isOwnerAlive(record)).toBe(false);
+      expect(journal.takeOver('job').status).toBe('taken');
+    } finally {
+      reader.close();
+    }
+  });
+
+  test('JRN-6 持有者所在的进程对自己的记录反复判活、尝试接管之后，另一个进程判活仍为存活', async () => {
+    const connection = connect();
+    const owner = open('daemon', { connection });
+    const sibling = open('daemon', { connection });
+    owner.create('job', { phase: 'running' });
+    const record = owner.get('job')!;
+    for (const _ of range(1, 20)) {
+      expect(owner.isOwnerAlive(record)).toBe(true);
+      expect(sibling.isOwnerAlive(record)).toBe(true);
+      expect(sibling.takeOver('job')).toEqual({ status: 'alive' });
+    }
+    // 本进程内的判活经 SQLite 自己的锁表，即使文件锁已丢失也会得到存活，只有另一个进程能看出来。
+    const prober = await started();
+    prober.call('probe', record, 1);
+    expect(await prober.reply()).toBe(1);
+    prober.call('takeOver', 'job');
+    expect(await prober.reply()).toEqual({ status: 'alive' });
   });
 
   test('JRN-6 锁目录无权访问、锁文件不可读或不是 SQLite 库时，判活与接管原样抛出错误，不当作已退出或存活', async () => {
@@ -619,6 +671,9 @@ describe('journal', () => {
     expect(seqs(first)).toEqual([1, 2]);
     const rest = journal.events('job', { after: 2, limit: 10 });
     expect(rest).toMatchObject({ status: 'ok', next: 5, more: false });
+    // 恰好剩 limit 条：这一页满了，但之后没有更多。
+    expect(journal.events('job', { after: 2, limit: 3 })).toMatchObject({ next: 5, more: false });
+    expect(journal.events('job', { after: 1, limit: 3 })).toMatchObject({ next: 4, more: true });
     expect(seqs(rest)).toEqual([3, 4, 5]);
     expect(rest.status === 'ok' && rest.events.map((e) => e.data)).toEqual(ticks(3, 5));
     expect(journal.events('job', { after: 5, limit: 10 })).toEqual({
@@ -851,6 +906,32 @@ describe('journal', () => {
     expect(taken(other.takeOver('job')).record.epoch).toBe(2);
   });
 
+  test('JRN-13 close 关闭锁连接、判活关闭探测连接：反复打开、判活、关闭之后，本进程打开的文件描述符数不增长', async () => {
+    const connection = connect();
+    const victim = await started();
+    victim.call('create', 'dead', { phase: 'running' });
+    const dead = await victim.reply();
+    expect(await victim.kill()).toBe('SIGKILL');
+    const owner = open('daemon', { connection });
+    owner.create('live', { phase: 'running' });
+    const live = owner.get('live')!;
+    const options = { connection, host: 'daemon', lockDirectory: locks, maxEvents: 1 };
+    const cycle = async () => {
+      const journal = openJournal<State, Event>(options);
+      expect(journal.isOwnerAlive(dead)).toBe(false);
+      expect(journal.isOwnerAlive(live)).toBe(true);
+      await journal.close();
+    };
+    const descriptors = () => readdirSync('/dev/fd').length;
+    await cycle();
+    const before = descriptors();
+    for (const _ of range(1, 100)) {
+      await cycle();
+    }
+    // 每次泄漏一个就会多出 100 个；留一点余量给测试进程自己的活动。
+    expect(descriptors() - before).toBeLessThan(10);
+  });
+
   test('JRN-14 键、宿主种类不是非空的良构字符串或锁目录为空串时抛 TypeError，数值不合法或锁文件路径过长时抛 RangeError，都不写入', () => {
     const connection = connect();
     const options = { connection, host: 'daemon', lockDirectory: locks, maxEvents: 1 };
@@ -925,6 +1006,35 @@ describe('journal', () => {
     expect(viewer.get('job')).toBeUndefined();
     journals.push(openJournal(options));
     expect(readdirSync(locks)).toHaveLength(1);
+  });
+
+  test('SQL-8 create、commit、takeOver、prune 等写锁超时得到 BUSY，不写入任何内容', async () => {
+    const waiter = openSqlite({ path, mode: 'write', create: true, busyTimeoutMs: 0 });
+    connections.push(waiter);
+    const journal = open('daemon', { connection: waiter });
+    const holder = journal.create('job', { phase: 'running' }, [{ kind: 'started' }]);
+    journal.create('done', { phase: 'running' }).commit({ finish: true });
+    // 原实例已退出：接管会走到改写那一步。
+    const previous = open();
+    previous.create('orphan', { phase: 'running' });
+    await previous.close();
+    const snapshot = () => ({
+      records: journal.list({ limit: 10 }),
+      events: journal.events('job', { after: 0, limit: 10 }),
+    });
+    const before = snapshot();
+    const blocker = connect();
+    blocker.exec('BEGIN IMMEDIATE');
+    const busy = (run: () => unknown) =>
+      expect(run).toThrow(expect.objectContaining({ code: 'BUSY' }));
+    busy(() => journal.create('new', { phase: 'running' }));
+    busy(() => holder.commit({ state: { phase: 'blocked' }, events: [{ kind: 'x' }] }));
+    busy(() => journal.takeOver('orphan'));
+    busy(() => journal.takeOver('job'));
+    busy(() => journal.prune({ finishedBefore: Date.now() + 1000, limit: 10 }));
+    blocker.exec('ROLLBACK');
+    expect(snapshot()).toEqual(before);
+    expect(holder.commit({ finish: true })).toEqual({ status: 'committed', version: 2 });
   });
 
   test('SQL-8 openJournal 建表要取一次写锁，等待超时得到 BUSY，不留下锁文件', () => {
