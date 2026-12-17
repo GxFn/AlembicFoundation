@@ -716,7 +716,7 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 - `JRN-11` 使用只读连接且数据库中尚无任务表时，读取结果为空，不创建任何文件或表。只读连接不创建锁文件，`create()`、`takeOver()`、`prune()` 抛 `TypeError`。
 - `JRN-12` 多个 `commit()` 放进同一个外层 `atomic()` 时，一起提交或一起回滚。
 - `JRN-13` `close()` 释放存活标记，不修改任何记录，也不关闭宿主传入的连接。之后的调用得到 `CLOSED`，包括已取得的持有者的 `commit()`。
-- `JRN-14` `key` 与 `host`（包括 `list()` 的 `host`）不是非空的良构字符串（`isWellFormed()` 为假）时抛 `TypeError`；`maxEvents`、`limit` 不是正的安全整数，或 `after` 不是非负的安全整数时抛 `RangeError`。两者都不写入任何内容。
+- `JRN-14` `key` 与 `host`（包括 `list()` 的 `host`）不是非空的良构字符串（`isWellFormed()` 为假），或 `lockDirectory` 为空串时抛 `TypeError`；`maxEvents`、`limit` 不是正的安全整数，`after` 不是非负的安全整数，`finishedBefore` 不是有限数，或锁文件的绝对路径超过 504 字节时抛 `RangeError`。两者都不写入任何内容，`openJournal` 不建表、不建锁目录。
 - `JRN-15` 可写连接已在事务中（`atomic()`、`read()` 的回调中，或 `exec('BEGIN')` 开启的事务）时，`openJournal` 抛 `TypeError`，不建表、不建锁目录和锁文件：否则外层回滚后表随之消失，journal 却已返回。只读连接不受此限制。
 
 `S`、`E` 限定为 JSON 值：状态与事件内容经 `JSON.stringify` 保存、`JSON.parse` 还原，非有限数还原为 `null`；`JSON.stringify` 抛错时这次写入整个撤销（`JRN-1`、`JRN-3`）。没有索引签名的 `interface` 不能直接作为 `S`、`E`，请用 `type` 别名，泛型转发时带上同样的约束，与 5.11 相同。
@@ -725,9 +725,11 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 
 `version` 从 1 开始，每次提交加一，得到 `stale` 的不加。接管只改变 `instance` 与 `epoch`。`createdAt`、`updatedAt` 与事件的 `at` 都是 `Date.now()` 毫秒数，`prune()` 拿结束那次提交的 `updatedAt` 与 `finishedBefore` 比较，从最早结束的开始删。`list()` 按创建先后从新到旧返回。`create()` 遇到已存在的键（包括已结束的记录）时抛 SQLite 的唯一约束错误（扩展错误码 2067），不写入任何内容。
 
-存活标记：可写实例在 `lockDirectory`（不存在时创建）中建立 `<instance>.lock`，用 `node:sqlite` 保持一个独占事务，`close()` 时释放并删除这个文件。判活时以只读、零等待读取该文件：因持有者的锁而忙即存活；读得到，或确认文件不存在（`ENOENT`），即已退出；无权访问、不是 SQLite 库等其余错误原样抛出，`takeOver()` 随之不改写记录。读取只取共享锁，多个进程同时判活互不影响。`takeOver()` 成功时删除原实例的锁文件，`isOwnerAlive()` 不删除任何文件。`lockDirectory` 在打开时按当前工作目录解析为绝对路径，与 `SQL-1` 相同按文件路径解释，`file:` 开头的也是普通目录名。
+存活标记：可写实例在 `lockDirectory`（不存在时创建）中建立 `<instance>.lock`，用 `node:sqlite` 保持一个独占事务，`close()` 时释放并删除这个文件。判活时以只读、零等待读取该文件：因持有者的锁而忙即存活；读得到，或确认文件不存在（`ENOENT`），即已退出；无权访问、不是 SQLite 库等其余错误原样抛出，`takeOver()` 随之不改写记录。读取只取共享锁，多个进程同时判活互不影响。`takeOver()` 成功时删除原实例的锁文件，`isOwnerAlive()` 不删除任何文件。`lockDirectory` 在打开时按当前工作目录解析为绝对路径，与 `SQL-1` 相同按文件路径解释，`file:` 开头的也是普通目录名。锁文件路径为该目录加上 42 字节（分隔符、36 位实例标识与 `.lock`）。SQLite 打不开超过 504 字节的路径：`sqlite/sqlite@version-3.54.1:src/os_unix.c:180` 把 `MAX_PATHNAME` 定为 512，`sqlite/sqlite@version-3.54.1:src/pager.c:4864` 在 `nPathname+8 > mxPathname` 时返回 `SQLITE_CANTOPEN`，8 字节留给 `-journal` 后缀。所以目录的绝对路径最长 462 字节。
 
 已知限制：只支持本机文件系统，不支持网络盘。锁文件被外部删除（例如定期清理临时目录）时，仍在运行的实例会被判为已退出；记录被接管后，它的提交得到 `stale`（`JRN-2`）。被强制终止的实例的锁文件在它的记录被接管时删除，没有留下未结束记录的会留在目录中。清理后用同一个键重新创建的是新记录，代次与事件序号都从 1 开始：旧的持有者得到 `stale`，但读取方旧的游标只要不晚于新的最新序号，就不会得到 `reset`。
+
+锁文件路径的长度按调用方给的路径检查（按当前工作目录解析，不展开符号链接），SQLite 比较的是展开符号链接后的完整路径，两者可能不同。给的路径不超过 504 字节、展开后超长的，可写的 `openJournal` 在建表、建目录之后打开锁文件时失败，得到 SQLite 的“无法打开”错误（错误码 14）；给的路径超过 504 字节、真实路径较短的，也在入口被拒绝，调用方可以改传真实路径。
 
 ## 6 工程约定
 

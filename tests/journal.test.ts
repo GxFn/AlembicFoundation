@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -850,7 +851,7 @@ describe('journal', () => {
     expect(taken(other.takeOver('job')).record.epoch).toBe(2);
   });
 
-  test('JRN-14 键或宿主种类不是非空的良构字符串时抛 TypeError，数值参数不合法时抛 RangeError，都不写入', () => {
+  test('JRN-14 键、宿主种类不是非空的良构字符串或锁目录为空串时抛 TypeError，数值不合法或锁文件路径过长时抛 RangeError，都不写入', () => {
     const connection = connect();
     const options = { connection, host: 'daemon', lockDirectory: locks, maxEvents: 1 };
     for (const host of ['', '\uD800', 'a\uDFFFb']) {
@@ -859,9 +860,26 @@ describe('journal', () => {
     for (const maxEvents of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
       expect(() => openJournal({ ...options, maxEvents })).toThrow(RangeError);
     }
+    expect(() => openJournal({ ...options, lockDirectory: '' })).toThrow(TypeError);
+    // 锁目录取不含符号链接的真实路径，锁文件路径（目录 + '/' + 36 位标识 + '.lock'）为给定的字节数。
+    // 最后一级用两字节的“é”：上限按字节而不是字符计算。
+    const deep = (length: number) => {
+      let path = realpathSync(dir);
+      while (length - 42 - Buffer.byteLength(path) > 102) {
+        path += `/${'d'.repeat(100)}`;
+      }
+      const rest = length - 42 - Buffer.byteLength(path) - 1;
+      return `${path}/${'é'.repeat(Math.floor(rest / 2))}${'e'.repeat(rest % 2)}`;
+    };
+    expect(() => openJournal({ ...options, lockDirectory: deep(505) })).toThrow(RangeError);
     // 校验在任何写入之前：既没有建表，也没有建锁目录。
     expect(connection.prepare('SELECT count(*) AS n FROM sqlite_schema').get()).toEqual({ n: 0 });
     expect(existsSync(locks)).toBe(false);
+    expect(existsSync(deep(505))).toBe(false);
+    // 504 字节是 SQLite 能打开的上限。
+    const edge = open('daemon', { connection, lockDirectory: deep(504) });
+    edge.create('edge', { phase: 'running' });
+    expect(edge.isOwnerAlive(edge.get('edge')!)).toBe(true);
 
     const journal = open('daemon', { connection });
     // node:sqlite 会把孤立代理项换成 U+FFFD：不拒绝的话，这些键都会落到这条记录上。
@@ -884,7 +902,11 @@ describe('journal', () => {
     for (const after of [-1, 0.5, Number.NaN]) {
       expect(() => journal.events('�', { after, limit: 1 })).toThrow(RangeError);
     }
-    expect(journal.list({ limit: 10 }).map((r) => r.key)).toEqual(['�']);
+    // NaN 会让 prune 什么都不删也不报错，Infinity 会删掉全部已结束的。
+    for (const finishedBefore of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(() => journal.prune({ finishedBefore, limit: 10 })).toThrow(RangeError);
+    }
+    expect(journal.list({ limit: 10 }).map((r) => r.key)).toEqual(['�', 'edge']);
   });
 
   test('JRN-15 可写连接已在事务中时 openJournal 抛 TypeError，不建表、不建锁文件；只读连接不受限制', () => {

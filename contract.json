@@ -261,7 +261,7 @@
     "journal": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/journal",
-      "maxLines": 373,
+      "maxLines": 382,
       "imports": [
         "node:sqlite",
         "node:crypto",
@@ -284,7 +284,7 @@
         "JRN-11": "只读连接且尚无任务表时读取结果为空，不创建任何文件或表；只读连接不建锁文件，create、takeOver、prune 抛 TypeError",
         "JRN-12": "多个 commit 放进同一个外层 atomic 时一起提交或一起回滚",
         "JRN-13": "close 释放存活标记，不修改记录，不关闭宿主传入的连接，之后的调用（含持有者的 commit）得到 CLOSED",
-        "JRN-14": "key、host 不是非空的良构字符串时抛 TypeError，maxEvents、limit 不是正的安全整数或 after 不是非负安全整数时抛 RangeError，都不写入",
+        "JRN-14": "key、host 不是非空的良构字符串或 lockDirectory 为空串时抛 TypeError，maxEvents、limit 不是正的安全整数、after 不是非负安全整数、finishedBefore 不是有限数或锁文件路径超过 504 字节时抛 RangeError，都不写入",
         "JRN-15": "可写连接已在事务中时 openJournal 抛 TypeError，不建表、不建锁文件，只读连接不受限制"
       }
     }

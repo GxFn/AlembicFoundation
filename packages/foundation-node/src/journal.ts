@@ -120,6 +120,10 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
   const { connection, host, maxEvents } = options;
   named(host, 'host');
   counted(maxEvents, 'maxEvents');
+  // JRN-14：空串会落到当前工作目录。
+  if (options.lockDirectory === '') {
+    throw new TypeError('journal lockDirectory must not be empty');
+  }
   const { readOnly } = connection;
   // JRN-15：建表要随本次打开生效。在宿主的事务中打开，外层回滚后表消失，journal 却已返回。
   if (!readOnly && connection.inTransaction) {
@@ -129,6 +133,12 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
   const directory = resolve(options.lockDirectory);
   const lockPath = (of: string) => join(directory, `${of}.lock`);
   const instance = randomUUID();
+  // JRN-14：sqlite/sqlite@version-3.54.1:src/os_unix.c:180 定 MAX_PATHNAME 为 512，
+  // sqlite/sqlite@version-3.54.1:src/pager.c:4864 在 nPathname+8 > mxPathname 时返回 SQLITE_CANTOPEN
+  // （8 字节留给 -journal 后缀），所以超过 504 字节的路径打不开。在建表、建目录之前拒绝。
+  if (Buffer.byteLength(lockPath(instance)) > 504) {
+    throw new RangeError('journal lock file path is too long for SQLite');
+  }
   let lock: DatabaseSync | undefined;
   if (!readOnly) {
     connection.atomic(() => connection.exec(SCHEMA));
@@ -381,6 +391,10 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
     prune({ finishedBefore, limit }) {
       writable();
       counted(limit, 'limit');
+      // JRN-14：NaN 让比较永远为假，什么都不删也不报错。
+      if (!Number.isFinite(finishedBefore)) {
+        throw new RangeError('journal finishedBefore must be a finite number');
+      }
       // JRN-10：只删本宿主种类、已结束且早于 finishedBefore 的，从最早结束的开始，事件随记录删除。
       const doomed = `SELECT id FROM foundation_journal WHERE host = ? AND finished = 1
         AND updated_at < ? ORDER BY updated_at, id LIMIT ?`;
