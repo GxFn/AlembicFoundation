@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isFault } from '@alembic/foundation/fault';
@@ -525,6 +533,39 @@ describe('journal', () => {
       prober.call('probe', live, 200);
     }
     expect(await Promise.all(probers.map((p) => p.reply()))).toEqual([200, 200, 200, 200]);
+  });
+
+  test('JRN-6 锁目录无权访问、锁文件不可读或不是 SQLite 库时，判活与接管原样抛出错误，不当作已退出或存活', async () => {
+    const journal = open();
+    journal.create('job', { phase: 'running' });
+    const record = journal.get('job')!;
+    const reader = open('plugin', { connection: connect('read') });
+    const other = open();
+    if (process.getuid?.() !== 0) {
+      chmodSync(locks, 0o600);
+      try {
+        expect(() => reader.isOwnerAlive(record)).toThrow(
+          expect.objectContaining({ code: 'EACCES' })
+        );
+        expect(() => other.takeOver('job')).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      } finally {
+        chmodSync(locks, 0o755);
+      }
+      expect(journal.get('job')).toEqual(record);
+      expect(reader.isOwnerAlive(record)).toBe(true);
+    }
+    // 实例已退出，锁文件的位置上却有一个文件：不可读时得到“无法打开”，不是 SQLite 库时得到
+    // “不是数据库”，都原样抛出。持有者在本进程时，SQLite 会复用本进程已打开的描述符，所以先关闭。
+    await journal.close();
+    writeFileSync(lockFile(record), '', { mode: 0 });
+    if (process.getuid?.() !== 0) {
+      expect(sqliteErrorCode(thrown(() => reader.isOwnerAlive(record)))).toBe(14);
+      expect(sqliteErrorCode(thrown(() => other.takeOver('job')))).toBe(14);
+      expect(other.get('job')).toEqual(record);
+    }
+    chmodSync(lockFile(record), 0o644);
+    writeFileSync(lockFile(record), 'not a lock file\n'.repeat(64));
+    expect(sqliteErrorCode(thrown(() => reader.isOwnerAlive(record)))).toBe(26);
   });
 
   test('JRN-6 锁目录在打开时按工作目录解析为文件路径，file: 开头的也是普通目录名', async () => {

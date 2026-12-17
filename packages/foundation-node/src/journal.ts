@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Fault } from '@alembic/foundation/fault';
@@ -97,6 +97,19 @@ function counted(value: number, what: string, least = 1) {
 }
 const busy = (error: unknown) =>
   (((error as { errcode?: number } | null)?.errcode ?? 0) & 0xff) === 5;
+// JRN-6：只有 ENOENT 说明锁文件不存在；无权访问等其余错误原样抛出。
+function exists(path: string) {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    // JRN-6：同上，无法确认不存在时不能判为已退出。
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
 
 export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
   connection: SqliteConnection;
@@ -130,8 +143,8 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
     try {
       probe = new DatabaseSync(path, { readOnly: true, timeout: 0 });
     } catch (error) {
-      // JRN-6：实例标识从不复用，锁文件不存在说明实例已退出；文件还在却打不开时原样抛出。
-      if (existsSync(path)) {
+      // JRN-6：实例标识从不复用，确认锁文件不存在即已退出；文件在却打不开时原样抛出。
+      if (exists(path)) {
         throw error;
       }
       return false;

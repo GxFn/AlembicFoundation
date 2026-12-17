@@ -724,7 +724,7 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 
 `version` 从 1 开始，每次提交加一，得到 `stale` 的不加。接管只改变 `instance` 与 `epoch`。`createdAt`、`updatedAt` 与事件的 `at` 都是 `Date.now()` 毫秒数，`prune()` 拿结束那次提交的 `updatedAt` 与 `finishedBefore` 比较，从最早结束的开始删。`list()` 按创建先后从新到旧返回。`create()` 遇到已存在的键（包括已结束的记录）时抛 SQLite 的唯一约束错误（扩展错误码 2067），不写入任何内容。
 
-存活标记：可写实例在 `lockDirectory`（不存在时创建）中建立 `<instance>.lock`，用 `node:sqlite` 保持一个独占事务，`close()` 时释放并删除这个文件。判活时以零等待读取该文件：读不到即存活，读得到或文件不存在即已退出。读取只取共享锁，多个进程同时判活互不影响。`takeOver()` 成功时删除原实例的锁文件，`isOwnerAlive()` 不删除任何文件。`lockDirectory` 在打开时按当前工作目录解析为绝对路径，与 `SQL-1` 相同按文件路径解释，`file:` 开头的也是普通目录名。
+存活标记：可写实例在 `lockDirectory`（不存在时创建）中建立 `<instance>.lock`，用 `node:sqlite` 保持一个独占事务，`close()` 时释放并删除这个文件。判活时以只读、零等待读取该文件：因持有者的锁而忙即存活；读得到，或确认文件不存在（`ENOENT`），即已退出；无权访问、不是 SQLite 库等其余错误原样抛出，`takeOver()` 随之不改写记录。读取只取共享锁，多个进程同时判活互不影响。`takeOver()` 成功时删除原实例的锁文件，`isOwnerAlive()` 不删除任何文件。`lockDirectory` 在打开时按当前工作目录解析为绝对路径，与 `SQL-1` 相同按文件路径解释，`file:` 开头的也是普通目录名。
 
 已知限制：只支持本机文件系统，不支持网络盘。锁文件被外部删除（例如定期清理临时目录）时，仍在运行的实例会被判为已退出；记录被接管后，它的提交得到 `stale`（`JRN-2`）。被强制终止的实例的锁文件在它的记录被接管时删除，没有留下未结束记录的会留在目录中。清理后用同一个键重新创建的是新记录，代次与事件序号都从 1 开始：旧的持有者得到 `stale`，但读取方旧的游标只要不晚于新的最新序号，就不会得到 `reset`。
 

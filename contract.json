@@ -261,7 +261,7 @@
     "journal": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/journal",
-      "maxLines": 359,
+      "maxLines": 370,
       "imports": [
         "node:sqlite",
         "node:crypto",
