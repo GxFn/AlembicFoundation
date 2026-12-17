@@ -65,7 +65,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 
 2026-12-16，macOS arm64，Node 26.13.1，typescript 5.9.3。实验脚本与逐条明细留在实施时的实验目录，不签入。
 
-**做法。** 语料是 879 条关系与 244 个目标，来自四个仓库的快照：Alembic@a4c5919、AlembicAgent@83c1f4d、AlembicCore@949c76d、AlembicPlugin@2d5e8e1（Dashboard 没有关系）。每仓一次 `analyze()`：`root` 是快照目录；`files` 是原实验索引范围中的 TypeScript 文件，加上 `package.json` 与 `tsconfig.json`（原实验的范围同样包括这两个文件，`package.json` 决定 NodeNext 下的模块格式）；`readRoots` 是该快照的 `node_modules`，Plugin 另加 Core 快照的 `node_modules`（Plugin 的 `paths` 经 `@alembic/core` 的链接指向那里；不加时 Plugin 的分类结果相同）；变体是 `tsconfig.json`。不为 Core、Agent 快照生成 `dist/`（裁定见 `plan.md` 第 6 节）。分类用语料附带的规则：现场的出现覆盖被调名字的起点，目标声明的文件、名字与行对得上为命中。四仓在同一个适配器中依次分析，各用 2.3 至 4.3 秒。
+**做法。** 语料是 879 条关系与 244 个目标，来自四个仓库的快照：Alembic@a4c5919、AlembicAgent@83c1f4d、AlembicCore@949c76d、AlembicPlugin@2d5e8e1（Dashboard 没有关系）。每仓一次 `analyze()`：`root` 是快照目录；`files` 是原实验索引范围中的 TypeScript 文件，加上 `package.json` 与 `tsconfig.json`（原实验的范围同样包括这两个文件，`package.json` 决定 NodeNext 下的模块格式）；`readRoots` 是该快照的 `node_modules`，Plugin 另加 Core 快照的 `node_modules`（Plugin 的 `paths` 经 `@alembic/core` 的链接指向那里；不加时 Plugin 的分类结果相同）；变体是 `tsconfig.json`。不为 Core、Agent 快照生成 `dist/`（裁定见 `plan.md` 第 6 节）。分类用语料附带的规则：现场的出现覆盖被调名字的起点，目标声明的文件、名字与行对得上为命中。四仓在同一个适配器中依次分析，各用 2.3 至 4.5 秒。按裁定修改之后（`LANG-4` 部分目标在输入之外时也标 `outside-input`，身份计入缺口与运行代码摘要）在最终代码上重跑，879 条的分类与下表相同；记录只有一处变化：Alembic `lib/http/express.d.ts` 中模块扩充的 `import 'express-serve-static-core'` 有目标（本文件里的 `declare module`），同时带 `outside-input`（包自身的声明在 `node_modules`）。
 
 | 仓库 | 命中 | 工具判定不同 | 缺失 | 合计 |
 |---|---:|---:|---:|---:|
@@ -115,8 +115,19 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 | PLG-020 | `AlembicPlugin@2d5e8e1:lib/host-runtime/mcp/handlers/guard.ts:209` | 接收者来自 `McpServiceContainer.get(name: string): any`，没有类型：`untyped-receiver` |
 | PLG-021 | `AlembicPlugin@2d5e8e1:lib/host-runtime/mcp/handlers/guard.ts:211` | 同上 |
 
-**宿主内存。** 分析 AlembicCore 全仓（640 个文件）。宿主基线 RSS 63 MB。首次分析（冷启动子进程，4.4 秒）后 RSS 增加 75 MB，其中结果本身在堆上占 17 MB；放下结果后堆回到基线，RSS 仍为 +74 MB。同一适配器连续分析五次（之后每次 2.5 至 3.0 秒），持有结果时 RSS 增量为 +75 至 +97 MB，最高 +100 MB；另一次同样的测量最高 +109 MB。macOS 的物理占用（`footprint`）与 RSS 相近。回复按行编码之前，首次分析的增量是 101 MB。对照：在宿主内直接 `JSON.parse` 同一份结果，RSS 增加 26 至 43 MB。结论：首次分析满足“不超过 100 MB”；连续分析时在阈值附近波动，超出的部分不是存活的对象，而是 V8 与 malloc 没有归还给系统的内存。
+**宿主内存。** 分析 AlembicCore 全仓（640 个文件）。三个新的宿主进程各测一轮：同一个适配器分析 11 次（首次，加连续 10 次），每次分析后强制 GC，再分别记录持有结果与放下结果时相对基线的增量。宿主基线 RSS 63 MB。
 
-**子进程与关闭。** 子进程 RSS 为 0.7 至 1.4 GB，随 GC 时机变化；每次分析后强制 GC，堆稳定在 276 MB，连续八次不增长。`close()` 之后没有子进程残留。
+| 进程 | 首次分析的 RSS 增量峰值 | 连续 10 次，持有结果时的 RSS 增量 | `close()` 后的 RSS 增量与堆增量 |
+|---|---:|---|---|
+| 1 | +71 MB | 107、98、103、105、98、94、101、102、103、94 | +94 MB，+0.9 MB |
+| 2 | +71 MB | 90、88、89、89、92、100、103、101、98、101 | +100 MB，+0.9 MB |
+| 3 | +75 MB | 93、98、102、88、90、92、98、94、94、86 | +61 MB，+0.9 MB |
+
+- **首次分析**（新宿主，冷启动子进程）用 4.1 至 5.7 秒，RSS 增量峰值不超过 +75 MB，满足“不超过 100 MB”。结果本身在堆上占 16.9 MB；放下结果后堆回到基线（+0.3 MB），RSS 仍为 +70 至 +74 MB。macOS 的物理占用（`footprint`）为 +76 MB。
+- **连续分析**每次 2.5 至 3.9 秒。持有结果时的 RSS 增量在 +86 至 +107 MB 之间波动（峰值最高 +108 MB），不随次数上升：三轮连续分析的最后一次分别为 +94、+101、+86 MB。堆的增量逐次相同：持有结果时 17.3 至 17.5 MB，放下后 0.3 至 0.5 MB，没有对象累积。
+- **关闭后**堆回到基线、RSS 不回落：这是 V8 与 malloc 没有把释放的内存归还系统，不是存活的对象。`close()` 之后没有子进程残留。
+- **对照。** 回复按行编码之前，首次分析的增量是 101 MB；在宿主内直接 `JSON.parse` 同一份结果，RSS 增加 26 至 43 MB。
+
+**子进程。** RSS 为 0.7 至 1.6 GB，随 GC 时机变化；此前另测过每次分析后在子进程内强制 GC，堆稳定在 276 MB，连续八次不增长。
 
 **增量样例。** 在 Core 源码的副本上冷分析用 3.2 秒；改动两个文件（新增一个导出函数并在另一个文件中调用）后，常驻子进程用 2.3 秒，结果与新启动的子进程完全相同，新调用解析到新函数；改回后结果与最初完全相同。契约测试套件中有一条 `LANG-6` 测试固定这一点。
