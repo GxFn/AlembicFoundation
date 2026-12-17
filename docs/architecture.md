@@ -837,15 +837,15 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 - `LANG-2` 没有 `project-code` 授权时，不启动项目内的解释器，不加载项目 `node_modules` 里的编译器，不求值构建清单。
 - `LANG-3` `files` 中每个文件在 `coverage` 中恰好出现一次。`roles` 中没有列出的角色表示未知，不表示没有。给出 `scope` 时只输出 `scope` 中文件的声明与出现，`scope` 之外的文件在 `coverage` 中 `declarations` 为假、`roles` 为空。
 - `LANG-4` `targets` 是工具给出的目标中位于 `files` 之内的部分，不按可信度过滤，不去重。为空时必须带 `unresolved`；非空时带 `unresolved`（只可能是 `outside-input`）表示工具还给了 `files` 之外的目标。`targets` 中的键可能不在本结果的 `declarations` 中，例如 `scope` 之外文件的声明不输出。
-- `LANG-5` 行从 1 起，列从 0 起按 UTF-16 码元。出现的 `span` 是工具解析的名字所在的范围：调用与构造为被调名字，导入为模块说明符，基类为类型名。文件内容与摘要不一致时，该文件记为 `input-changed`，不输出它的记录。
-- `LANG-6` `identity` 由适配器版本与代码摘要、工具链、`variant`、`files` 与 `reads` 的摘要、`scope`，以及各文件的缺口（`path` 与 `gap`，按路径排序）计算。身份相同则结果相同。各数组按固定顺序排列。
+- `LANG-5` 行从 1 起，列从 0 起按 UTF-16 码元。出现的 `span` 是工具解析的名字所在的范围：调用与构造为被调名字，导入为模块说明符，基类为类型名。文件读不到、不是普通文件或内容与摘要不一致时，该文件记为 `input-changed`，不输出它的记录。
+- `LANG-6` `identity` 由适配器版本与代码摘要、工具链、`variant`、`files` 与 `reads` 的摘要、`scope`，以及各文件的缺口（`path` 与 `gap`，按路径排序）计算。身份相同则结果相同。输入在调用时复制，调用之后修改输入不影响这次的结果与身份。各数组按固定顺序排列。
 - `LANG-7` 编译索引只使用与 `variant` 匹配的单元。单元比源文件旧，或索引记录的位置上不是该符号的名称时，该文件记为 `index-stale`，不输出它的记录。
 - `LANG-8` `signal` 触发后以 `signal.reason` 拒绝，不返回部分结果，返回前相关子进程已经退出。
 - `LANG-9` `close()` 可重复调用，结束全部常驻子进程。之后的 `analyze` 得到 `CLOSED`。
 - `LANG-10` `probe()` 不执行 `allow` 以外级别的操作。需要更高级别时写入 `missing[].needs`。
 - `LANG-11` `analyze()` 与 `probe()` 返回的对象，以及其中的适配器、工具链、读取摘要、声明、出现、范围、覆盖、变体与缺失项，都是原型为 `Object.prototype`、只含签名字段的普通对象，列表是普通数组。每次调用返回调用方拥有的新对象，修改它们不影响适配器以后的结果。`analyze()` 结果内的数组可以共用（如各文件的 `coverage[].roles`），这些数组的类型都是 `readonly`。
 
-路径越出 `root`、摘要不是 `sha256:` 加 64 位小写十六进制等输入错误以 `TypeError` 拒绝。工具缺失、崩溃、文件过大写入 `coverage[].gap`，仍返回其余结果。
+路径越出 `root`、含 NUL 或不是良构字符串，`files` 或 `scope` 中的路径重复，`scope` 中的路径不在 `files` 中，摘要不是 `sha256:` 加 64 位小写十六进制，这些输入错误以 `TypeError` 拒绝。`analyze()` 在调用时复制输入，只取签名中的字段，校验与分析都基于副本。工具缺失、崩溃、文件过大写入 `coverage[].gap`，仍返回其余结果。
 
 `LANG-7` 中的名称核对用来弥补索引没有内容摘要的缺陷：切换分支后文件时间可能回退，仅比较时间会漏判。没有编译索引的适配器（如 TypeScript）中，`LANG-7` 指只按所选变体决定参与分析的文件与名字解析，不产生 `index-stale`、`index-missing`。
 
@@ -856,7 +856,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 - **工具链。** 编译器是本包的运行依赖 `typescript`，精确版本 5.9.3：与本仓库的开发依赖、五仓快照安装的版本相同。`probe()` 只报告这一个工具链（`id` 为 `typescript`），不报告项目里安装的版本；`analyze()` 收到别的工具链时全部文件记 `toolchain-missing`。TypeScript 7 的原生实现不在范围内。
 - **探测（`LANG-10`）。** `probe()` 总是给出本包的工具链，这一步不读项目。变体是 root 下名为 `tsconfig*.json` 的文件，跳过 `node_modules` 与以 `.` 开头的目录；一个都没有时 `missing` 为 `variant-mismatch`。列目录属于 `read` 级别：`allow` 不含 `read` 时不列目录，变体为空，`missing` 为 `variant-mismatch` 并写明 `needs: 'read'`（`Gap` 中没有更贴切的原因）。
 - **进程。** 分析在子进程中进行：用 `process.execPath` 运行包内的 `typescript-service.js`，不经 shell，环境变量为空（不继承 `NODE_OPTIONS`），请求与结果经 IPC 传递。一个适配器至多常驻一个空闲子进程，保留上次的语法树供下次复用；并发的 `analyze()` 各自启动子进程，结束后多出的终止。`signal` 触发或 `close()` 时以 SIGKILL 终止子进程，等它退出后才拒绝，下次 `analyze()` 重新启动。子进程意外退出（崩溃或被终止）时，这次分析的全部文件记 `tool-failed`。
-- **读取范围（`LANG-1`、`LANG-2`）。** `files` 中的文件各读一次，与摘要核对后使用；摘要不符或读不到的记 `input-changed`，此后对编译器视为不存在。`files` 之外只读三类：所选 tsconfig 及其 `extends` 链（在 root 或 `readRoots` 内）；路径与真实路径都在 `readRoots` 内的文件；本包 `typescript` 自带的 `lib.*.d.ts`。前两类实际读到的文件记入 `reads`，路径相对 root，`readRoots` 在 root 之外时以 `../` 开头；自带的 lib 属于工具链，不记。tsconfig 的 `include`、`exclude` 只在 `files` 构成的目录树上匹配。只建 `Program`、不建语言服务，tsconfig 的 `plugins` 不会被加载；编译器总是本包的 `typescript`。分析不写任何文件。
+- **读取范围（`LANG-1`、`LANG-2`）。** `files` 中的文件经 `/input` 各读一次，与摘要核对后使用；读不到、不是普通文件或摘要不符的记 `input-changed`，此后对编译器视为不存在。`files` 之外只读三类：所选 tsconfig 及其 `extends` 链（在 root 或 `readRoots` 内）；路径与真实路径都在 `readRoots` 内的文件；本包 `typescript` 自带的 `lib.*.d.ts`。前两类实际读到的文件记入 `reads`，路径相对 root，`readRoots` 在 root 之外时以 `../` 开头；自带的 lib 属于工具链，不记。tsconfig 的 `include`、`exclude` 只在 `files` 构成的目录树上匹配。只建 `Program`、不建语言服务，tsconfig 的 `plugins` 不会被加载；编译器总是本包的 `typescript`。分析不写任何文件。
 - **哪些文件有记录（`LANG-3`）。** `.ts`、`.tsx`、`.mts`、`.cts`（含声明文件）输出记录，这些文件的 `declarations` 为真，`roles` 为全部四种。`.js`、`.jsx`、`.mjs`、`.cjs`、`.json` 按 tsconfig 照常作为编译器的输入，但记 `unsupported-language`，其他扩展名同样如此。不在所选 tsconfig 的程序中的文件记 `variant-mismatch`；tsconfig 或 `extends` 链中的配置读不到时全部文件记 `variant-mismatch`，其余配置错误（如未知选项）不影响分析。文件超过 V8 的字符串长度上限（`buffer.constants.MAX_STRING_LENGTH`）记 `too-large`；解析抛错（如嵌套过深）记 `parse-failed`；遍历某个文件时编译器抛错只把这个文件记 `tool-failed`；建程序或检查器时抛错全部记 `tool-failed`。`scope` 只限制输出哪些文件的记录，`coverage` 仍列出全部 `files`，范围外的文件 `declarations` 为假、`roles` 为空。
 - **声明与键。** 文件本身是 `module`，键与名字都是路径，`span` 是整个文件。文件、模块与命名空间层的声明及其成员（类、接口与类型字面量的成员，构造参数属性，以对象字面量为初值的变量的成员）是结构声明，键为 `路径#限定名`，限定名以 `.` 连接；同一限定名重复出现（重载、`get` 与 `set`、声明合并）时，按源码顺序从第二个起加 `~2`、`~3`；匿名的默认导出名为 `default`。其他声明（函数体内的声明、参数、无法归属的匿名函数）只在作为本次输出的某个出现的目标时才输出，键为 `路径#名字@行:列`，行列是名字的起点，规则同 `LANG-5`，没有名字的为 `<anonymous>`。匿名函数、类表达式、函数类型与调用签名归属于直接以它为初值或类型的声明。`container` 是外层结构声明的键；`exported` 只对模块文件与命名空间中的声明给出；`signature` 只对函数、方法与构造函数给出，是源码中从类型参数或参数表到返回类型的文字，空白合并为一个空格；`body` 对函数、方法、构造函数与访问器看有没有函数体；带 `declare` 的声明、声明文件与 `declare` 命名空间中的声明、抽象成员、接口、类型别名，以及接口与类型字面量的成员为假；其余为真。按需输出的声明用同一规则。
 - **出现。** `call`：调用（含 `super(...)`）、标签模板、不带调用的装饰器、非内置的 JSX 元素（首字母大写或带点）；`construct`：`new`；`import`：`import`、`export ... from`、`import x = require(...)`、动态 `import()` 与 `import('...')` 类型；`base`：`extends` 与 `implements` 中的每个类型。`span` 按 `LANG-5`：`a.b.c()` 为 `c`，`new X()` 为 `X`，模块说明符不含引号，`extends a.B` 为 `B`；被调表达式没有名字时（如 `f()()`）为整个被调表达式。`from` 是外层结构声明的键。成员调用的 `receiver` 是接收者类型的文字（`typeToString`）。TypeScript 不标动态派发，不输出 `dynamic`。

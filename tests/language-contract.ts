@@ -8,6 +8,7 @@ import {
   cpSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -182,13 +183,23 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(snapshot(root)).toEqual(before);
     });
 
-    test('LANG-1 越出 root 的路径、写法不对的摘要是输入错误：抛 TypeError，不分析任何文件', async () => {
-      const outside = { path: '../outside.ts', digest: digestOf('') };
-      await expect(adapter.analyze(input({ files: [...files, outside] }))).rejects.toThrow(
-        TypeError
-      );
-      // 摘要与 /input 写法相同：sha256: 加 64 位小写十六进制。
+    test('LANG-1 越出 root、含 NUL 或不良构的路径，重复的路径，写法不对的摘要都是输入错误：抛 TypeError，不分析任何文件', async () => {
       const [first, ...rest] = files as [FileDigest, ...FileDigest[]];
+      const file = (path: string) => ({ path, digest: first.digest });
+      const wrong: Partial<AnalysisInput<V>>[] = [
+        { files: [...files, file('../outside.ts')] },
+        { files: [...files, file('x\0.ts')] },
+        { files: [...files, file('\uD800.ts')] },
+        { files: [...files, first] },
+        { scope: [first.path, first.path] },
+        { readRoots: [join(root, 'x\0')] },
+      ];
+      for (const patch of wrong) {
+        await expect(adapter.analyze(input(patch)), JSON.stringify(patch)).rejects.toThrow(
+          TypeError
+        );
+      }
+      // 摘要与 /input 写法相同：sha256: 加 64 位小写十六进制。
       const hex = first.digest.slice('sha256:'.length);
       for (const digest of [hex, `sha256:${hex.toUpperCase()}`, `sha256:${hex.slice(1)}`]) {
         const bad = [{ path: first.path, digest } as unknown as FileDigest, ...rest];
@@ -303,20 +314,38 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-5 内容与摘要不符的文件记 input-changed，没有记录', async () => {
-      const file = subject.sites.union.file;
+    test('LANG-5 读不到、不是普通文件或内容与摘要不符的文件记 input-changed，没有记录', async () => {
+      const copy = copyProject();
+      const mismatch = subject.sites.union.file;
+      const unreadable = subject.change.file;
+      const directory = subject.sites.switched.main;
+      chmodSync(join(copy, unreadable), 0o000);
+      rmSync(join(copy, directory));
+      mkdirSync(join(copy, directory));
       const changed = files.map((f) =>
-        f.path === file ? { path: f.path, digest: digestOf('x') } : f
+        f.path === mismatch ? { path: f.path, digest: digestOf('x') } : f
       );
-      const result = await adapter.analyze(input({ files: changed }));
-      expect(result.coverage.find((c) => c.path === file)).toEqual({
-        path: file,
-        declarations: false,
-        roles: [],
-        gap: 'input-changed',
-      });
-      expect(result.declarations.filter((d) => d.file === file)).toEqual([]);
-      expect(result.occurrences.filter((o) => o.file === file)).toEqual([]);
+      try {
+        const result = await adapter.analyze(
+          input({
+            root: copy,
+            files: changed,
+            readRoots: subject.readRoots.map((r) => join(copy, r)),
+          })
+        );
+        for (const file of [mismatch, unreadable, directory]) {
+          expect(result.coverage.find((c) => c.path === file)).toEqual({
+            path: file,
+            declarations: false,
+            roles: [],
+            gap: 'input-changed',
+          });
+          expect(result.declarations.filter((d) => d.file === file)).toEqual([]);
+          expect(result.occurrences.filter((o) => o.file === file)).toEqual([]);
+        }
+      } finally {
+        chmodSync(join(copy, unreadable), 0o644);
+      }
     });
 
     test('LANG-6 摘要不变而读到的内容已变（input-changed）时，身份与正常结果不同', async () => {
@@ -336,6 +365,24 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       // 读到的 files 之外的文件相同，身份只可能因缺口而不同。
       expect(changed.reads).toEqual(normal.reads);
       expect(changed.identity).not.toBe(normal.identity);
+    });
+
+    test('LANG-6 输入在调用时复制：调用之后修改 files、scope、variant、toolchain 不影响这次的结果与身份', async () => {
+      const scope = [subject.sites.union.file];
+      const mutable = {
+        ...input({ scope }),
+        files: files.map((f) => ({ ...f })),
+        scope: [...scope],
+        variant: structuredClone(subject.variant),
+        toolchain: { ...toolchain },
+      };
+      const pending = adapter.analyze(mutable);
+      (mutable.files[0] as FileDigest).digest = digestOf('changed');
+      mutable.files.reverse().pop();
+      mutable.scope.push(subject.change.file);
+      Object.assign(mutable.variant as object, subject.otherVariant);
+      mutable.toolchain.version = `${toolchain.version}-changed`;
+      expect(await pending).toEqual(await adapter.analyze(input({ scope })));
     });
 
     test('LANG-6 相同输入得到相同结果，数组顺序固定', async () => {

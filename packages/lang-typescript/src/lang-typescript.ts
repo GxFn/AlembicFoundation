@@ -42,6 +42,27 @@ function runtimeDigest() {
   return hash(JSON.stringify(names.sort().map((n) => [n, hash(readFileSync(join(dir, n)))])));
 }
 
+// 5.17：调用时复制输入，只取签名中的字段（files 只取 path 与 digest）。校验、请求与身份都
+// 基于副本，调用之后修改输入不影响这次分析（LANG-6）。
+function copy(input: AnalysisInput<TypeScriptVariant>) {
+  const { id, version, executable, digest } = input.toolchain;
+  // LANG-11：结果中的工具链也是这份副本，不放进宿主传入的对象。
+  const toolchain: Toolchain = {
+    id,
+    version,
+    ...(executable === undefined ? {} : { executable }),
+    ...(digest === undefined ? {} : { digest }),
+  };
+  const request: Request = {
+    root: input.root,
+    files: input.files.map((f) => ({ path: f.path, digest: f.digest })),
+    readRoots: [...input.readRoots],
+    tsconfig: input.variant.tsconfig,
+    scope: input.scope === undefined ? null : [...input.scope],
+  };
+  return { request, toolchain };
+}
+
 // 5.17：路径越出 root 等输入错误以 TypeError 拒绝。
 function relative(path: string, what: string) {
   const parts = path.split('/');
@@ -53,28 +74,30 @@ function relative(path: string, what: string) {
   }
 }
 
-function check(input: AnalysisInput<TypeScriptVariant>) {
-  if (!isAbsolute(input.root) || !input.readRoots.every((r) => isAbsolute(r))) {
+function check({ root, files, readRoots, tsconfig, scope }: Request, toolchain: Toolchain) {
+  const all = [root, ...readRoots, tsconfig, ...files.map((f) => f.path), ...(scope ?? [])];
+  if (!all.every((path) => path.isWellFormed() && !path.includes('\0'))) {
+    throw new TypeError('paths must be well-formed strings without NUL');
+  }
+  if (!isAbsolute(root) || !readRoots.every((r) => isAbsolute(r))) {
     throw new TypeError('root and readRoots must be absolute paths');
   }
   // 5.17：摘要写法与 /input 相同。
-  const digests = input.files.map((f) => f.digest).concat(input.toolchain.digest ?? []);
+  const digests = files.map((f) => f.digest).concat(toolchain.digest ?? []);
   if (!digests.every((d) => /^sha256:[0-9a-f]{64}$/.test(d))) {
     throw new TypeError('digests must be sha256: followed by 64 lowercase hex digits');
   }
-  const paths = new Set<string>();
-  for (const { path } of input.files) {
+  for (const { path } of files) {
     relative(path, 'file');
-    if (paths.has(path)) {
-      throw new TypeError(`duplicate file: ${path}`);
-    }
-    paths.add(path);
   }
-  relative(input.variant.tsconfig, 'variant.tsconfig');
-  for (const path of input.scope ?? []) {
-    if (!paths.has(path)) {
-      throw new TypeError(`scope path is not in files: ${path}`);
-    }
+  relative(tsconfig, 'variant.tsconfig');
+  const paths = new Set(files.map((f) => f.path));
+  const scoped = scope ?? [];
+  if (paths.size < files.length || new Set(scoped).size < scoped.length) {
+    throw new TypeError('files and scope must not repeat a path');
+  }
+  if (!scoped.every((path) => paths.has(path))) {
+    throw new TypeError('scope paths must be in files');
   }
 }
 
@@ -83,20 +106,21 @@ function check(input: AnalysisInput<TypeScriptVariant>) {
 // 各文件的缺口也计入：input-changed、too-large、tool-failed 取决于读取时的文件与工具是否出错，
 // 不由摘要决定。
 function identity(
-  input: AnalysisInput<TypeScriptVariant>,
+  request: Request,
+  toolchain: Toolchain,
   self: readonly string[], // 适配器 id、版本、运行代码的摘要
   reads: readonly FileDigest[],
   coverage: readonly FileCoverage[]
 ) {
   const digests = (list: readonly FileDigest[]) =>
     [...list].sort(byPath).map((f) => [f.path, f.digest]);
-  const { id, version, executable = null, digest: tool = null } = input.toolchain;
-  const scope = input.scope ? [...input.scope].sort() : null;
+  const { id, version, executable = null, digest = null } = toolchain;
+  const scope = request.scope ? [...request.scope].sort() : null;
   const gaps = coverage.flatMap((c) => (c.gap === undefined ? [] : [[c.path, c.gap]]));
   const parts = [
     self,
-    [id, version, executable, tool],
-    [input.variant.tsconfig, digests(input.files), digests(reads), scope, gaps],
+    [id, version, executable, digest],
+    [request.tsconfig, digests(request.files), digests(reads), scope, gaps],
   ];
   return hash(JSON.stringify(parts));
 }
@@ -135,8 +159,8 @@ function decode({ strings, declarations, occurrences }: Reply) {
   };
 }
 
-const everyFile = (input: AnalysisInput<TypeScriptVariant>, gap: Gap): FileCoverage[] =>
-  [...input.files].sort(byPath).map(({ path }) => ({ path, declarations: false, roles: [], gap }));
+const everyFile = (files: readonly FileDigest[], gap: Gap): FileCoverage[] =>
+  [...files].sort(byPath).map(({ path }) => ({ path, declarations: false, roles: [], gap }));
 
 interface Child {
   process: ChildProcess;
@@ -215,21 +239,20 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       throw new Fault('CLOSED');
     }
     input.signal.throwIfAborted();
-    check(input);
+    const { request, toolchain } = copy(input);
+    check(request, toolchain);
     const adapter = { id: 'typescript', version: release };
-    // LANG-11：结果中的工具链只取签名中的字段，不放进宿主传入的对象。
-    const { id, version, executable, digest } = input.toolchain;
-    const toolchain: Toolchain = {
-      id,
-      version,
-      ...(executable === undefined ? {} : { executable }),
-      ...(digest === undefined ? {} : { digest }),
-    };
     const result = (
       reads: readonly FileDigest[],
       records: Pick<AnalysisResult, 'declarations' | 'occurrences' | 'coverage'>
     ): AnalysisResult => ({
-      identity: identity(input, ['typescript', release, code], reads, records.coverage),
+      identity: identity(
+        request,
+        toolchain,
+        ['typescript', release, code],
+        reads,
+        records.coverage
+      ),
       adapter,
       toolchain,
       reads,
@@ -238,26 +261,16 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       coverage: records.coverage,
     });
     const own = bundled();
-    if (input.toolchain.id !== own.id || input.toolchain.version !== own.version) {
-      const coverage = everyFile(input, 'toolchain-missing');
+    if (toolchain.id !== own.id || toolchain.version !== own.version) {
+      const coverage = everyFile(request.files, 'toolchain-missing');
       return result([], { declarations: [], occurrences: [], coverage });
     }
     const child = idle ?? start();
     idle = undefined;
-    const reply = await exchange(
-      child,
-      {
-        root: input.root,
-        files: input.files,
-        readRoots: input.readRoots,
-        tsconfig: input.variant.tsconfig,
-        scope: input.scope ?? null,
-      },
-      input.signal
-    );
+    const reply = await exchange(child, request, input.signal);
     if (reply === undefined) {
       // LANG-3：子进程崩溃（包括内存耗尽）时没有任何记录，全部文件记 tool-failed。
-      const coverage = everyFile(input, 'tool-failed');
+      const coverage = everyFile(request.files, 'tool-failed');
       return result([], { declarations: [], occurrences: [], coverage });
     }
     // 关闭途中收到的回复照常返回，子进程已由 close() 终止。
