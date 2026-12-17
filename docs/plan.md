@@ -287,7 +287,7 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-16 | language | 验收的输入怎样取 | 认可实现的取法，写进验收记录（`design/language.md` 第 7 节） |
 | 2026-12-16 | language | 行为修正没有改版本号时身份不变 | 身份计入适配器自身运行代码的摘要（本包 `dist` 下各 `.js` 文件），创建适配器时计算一次，写入 `LANG-6`（裁定修改：扩大到传递导入的本仓库模块，见下方） |
 | 2026-12-16 | language | 契约测试的标题用中文还是英文 | 中文，与仓库其余模块一致 |
-| 2026-12-16 | language | 接收者类型中的模块类型写成 root 下的绝对路径，结果随 root 的位置变化（评审 p01、p01b；Core 快照 220 处） | `LANG-6` 补写：结果不随 root 的位置变化，不含 root 与 readRoots 的绝对路径。裁定的写法是 `typeToString(type, 出现所在的节点, flags)`；实施时实测这样 Core 快照仍有 27 处、Alembic 2 处，且名字会加上限定。实现改用 `typeToTypeNode` 未公开的第 4 个参数（内部标志 `DoNotIncludeSymbolChain`），在出现的位置生成，模块写成相对出现位置的导入路径，四仓为 0；写进 5.17 已知限制。偏离裁定的写法，待复核 |
+| 2026-12-16 | language | 接收者类型中的模块类型写成 root 下的绝对路径，结果随 root 的位置变化（评审 p01、p01b；Core 快照 220 处） | `LANG-6` 补写：结果不随 root 的位置变化，不含 root 与 readRoots 的绝对路径。裁定的写法是 `typeToString(type, 出现所在的节点, flags)`；实施时实测这样 Core 快照仍有 27 处、Alembic 2 处，且名字会加上限定。实现改用 `typeToTypeNode` 未公开的第 4 个参数（内部标志 `DoNotIncludeSymbolChain`），在出现的位置生成，模块写成相对出现位置的导入路径，四仓为 0；写进 5.17 已知限制。复核：有条件认可，条件是去掉这个参数时有测试失败（实测两条失败），注释写明它在 typescript 5.9.3 中是内部枚举 `InternalNodeBuilderFlags.DoNotIncludeSymbolChain`（4）；名字加限定只在公开写法下出现 |
 | 2026-12-16 | language | 结果随 `files`、`scope` 的顺序变化（评审 p02、p03） | 复制输入时按路径排序 `files` 与 `scope`，子进程按这个顺序遍历，`targets` 按键排序；`LANG-6` 写明与顺序无关。只分析 `scope` 时联合成员的写法顺序可能与全量分析不同，写进 5.17 已知限制 |
 | 2026-12-16 | language | 调用之后修改输入会影响正在进行的分析 | 调用时复制输入（`LANG-6`） |
 | 2026-12-16 | language | 摘要的写法与 `/input` 不同，照搬 `/input` 的摘要时每个文件都记 `input-changed`（评审 p09） | `FileDigest` 的字段改为 `digest`，与 `/input` 同为 `sha256:` 加 64 位小写十六进制；`Toolchain.digest` 同；写法不对抛 `TypeError` |
@@ -309,3 +309,6 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-16 | language | 运行代码的摘要不含子进程加载的其他包（`/input` 的实现） | 扩大到本包 `dist` 下各 `.js` 文件经相对路径与 `@alembic` 包名传递导入的模块；只取内容摘要并排序，与安装位置无关（`LANG-6`、5.17）。同时认可：`LANG-6` 保留 `scope` 与固定顺序；契约套件对 subject 的两项新要求；多次启动子进程的测试时限 60 秒 |
 | 2026-12-16 | language | 评审中存活的改坏实验 | 补测试（角色、`declare` 的 `body`、`extends` 出错、越界读取、遍历失败、语法树缓存与编译设置）；移到当前代码后，除只影响内存的 ast-cache-not-pruned 外都被杀 |
 | 2026-12-16 | language | 子进程的回复是否校验 | 不校验：子进程是本包自己的代码（AGENTS.md 第 3 条） |
+| 2026-12-16 | language | 常驻子进程上每次分析都在退出 Promise 上留下回调，宿主内存随分析次数增长（验收重测时发现） | 认可修正：每个子进程只登记一次退出处理，分析结束时清掉 |
+| 2026-12-16 | language | `name` 中可能有孤立代理项（键已按上面转义） | `name` 与 `receiver` 必须是良构字符串，孤立代理项换成 U+FFFD（`toWellFormed()`）；需要区分原样的名字时用键；`signature` 与位置来自解码后的文字，不必处理。写进 5.17 共用部分，`lang-apple` 同样遵守 |
+| 2026-12-16 | language | tsconfig 的 `extends` 链极深时全部文件记 `tool-failed`、`reads` 为空 | TypeScript 自身溢出，写进 5.17 已知限制，注明实测层数 |
