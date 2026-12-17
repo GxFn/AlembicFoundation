@@ -127,7 +127,7 @@ const sorted = <T>(list: readonly T[], compare: (a: T, b: T) => number) =>
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 export function languageContract<V>(subject: ContractSubject<V>) {
-  describe(`${subject.name} language contract`, () => {
+  describe(`${subject.name} 语言适配器契约`, () => {
     let root: string;
     let before: string[];
     let privateDir: string;
@@ -173,13 +173,13 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-1 probe and analyze leave the project byte-for-byte unchanged', async () => {
+    test('LANG-1 probe 与 analyze 前后项目逐字节不变', async () => {
       await adapter.analyze(input({ variant: subject.otherVariant }));
       await subject.probe({ root, allow: ['read'], env: {}, signal: AbortSignal.timeout(60_000) });
       expect(snapshot(root)).toEqual(before);
     });
 
-    test('LANG-1 paths that leave root are input errors: TypeError, nothing analyzed', async () => {
+    test('LANG-1 越出 root 的路径是输入错误：抛 TypeError，不分析任何文件', async () => {
       const outside = { path: '../outside.ts', sha256: sha256('') };
       await expect(adapter.analyze(input({ files: [...files, outside] }))).rejects.toThrow(
         TypeError
@@ -187,7 +187,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(snapshot(root)).toEqual(before);
     });
 
-    test('LANG-2 without project-code nothing from the project is loaded or executed', async () => {
+    test('LANG-2 没有 project-code 授权时不加载、不执行项目中的任何内容', async () => {
       const env = Object.fromEntries(
         Object.entries(subject.traps.env).map(([n, v]) => [n, v.replaceAll('{root}', root)])
       );
@@ -215,7 +215,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-3 every file appears exactly once in coverage; files with a gap have no records', () => {
+    test('LANG-3 每个文件在 coverage 中恰好出现一次，有缺口的文件没有记录', () => {
       expect(main.coverage.map((c) => c.path)).toEqual(files.map((f) => f.path));
       const gaps = new Map(main.coverage.map((c) => [c.path, c.gap]));
       expect(gaps.get(subject.unsupported)).toBe('unsupported-language');
@@ -229,7 +229,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(reported.length).toBeGreaterThan(0);
     });
 
-    test('LANG-3 a toolchain the adapter does not have marks every file toolchain-missing', async () => {
+    test('LANG-3 收到适配器没有的工具链时全部文件记 toolchain-missing', async () => {
       const other = { ...toolchain, version: `${toolchain.version}-absent` };
       const result = await adapter.analyze(input({ toolchain: other }));
       expect(result.toolchain).toEqual(other);
@@ -238,7 +238,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(result.occurrences).toEqual([]);
     });
 
-    test('LANG-4 targets are the raw tool answer; empty targets always carry unresolved', () => {
+    test('LANG-4 目标是工具的原始回答，目标为空时总带 unresolved', () => {
       expect(at(main, subject.sites.union).targets.length).toBeGreaterThanOrEqual(2);
       expect(at(main, subject.sites.union).unresolved).toBeUndefined();
       expect(at(main, subject.sites.untyped)).toMatchObject({
@@ -258,7 +258,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-5 spans: 1-based lines, UTF-16 columns, covering the name the tool resolved', () => {
+    test('LANG-5 范围：行从 1 起，列按 UTF-16 码元，覆盖工具解析的名字', () => {
       for (const s of subject.spans) {
         expect(at(main, s, s.role).span).toEqual({
           startLine: s.line,
@@ -269,7 +269,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-5 a file whose content does not match its digest is input-changed with no records', async () => {
+    test('LANG-5 内容与摘要不符的文件记 input-changed，没有记录', async () => {
       const file = subject.sites.union.file;
       const changed = files.map((f) =>
         f.path === file ? { path: f.path, sha256: sha256('x') } : f
@@ -285,7 +285,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(result.occurrences.filter((o) => o.file === file)).toEqual([]);
     });
 
-    test('LANG-6 the same input gives the same result, arrays in a fixed order', async () => {
+    test('LANG-6 相同输入得到相同结果，数组顺序固定', async () => {
       expect(await adapter.analyze(input())).toEqual(main);
       const fresh = subject.createAdapter();
       try {
@@ -304,7 +304,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(new Set(main.declarations.map((d) => d.key)).size).toBe(main.declarations.length);
     });
 
-    test('LANG-6 identity follows the digests of files and reads, the variant and the scope', async () => {
+    test('LANG-6 身份随 files 与 reads 的摘要、变体和 scope 改变', async () => {
       const identities = new Set([main.identity]);
       const changed = files.map((f, i) => (i === 0 ? { ...f, sha256: sha256('other') } : f));
       identities.add((await adapter.analyze(input({ files: changed }))).identity);
@@ -331,7 +331,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(moved.identity).not.toBe(main.identity);
     });
 
-    test('LANG-6 after a file changes, the resident tool process gives the same result as a fresh one', async () => {
+    test('LANG-6 文件改动后，常驻子进程与新启动的子进程结果相同', async () => {
       const copy = copyProject();
       const at = () =>
         input({
@@ -352,7 +352,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-7 only the chosen variant decides which files are analyzed and how names resolve', async () => {
+    test('LANG-7 只由所选变体决定分析哪些文件、名字怎样解析', async () => {
       const other = await adapter.analyze(input({ variant: subject.otherVariant }));
       expect(other.coverage.find((c) => c.path === subject.excluded)?.gap).toBeUndefined();
       const { switched } = subject.sites;
@@ -368,7 +368,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
     const started = (before: string[]) =>
       toolProcesses(subject.tool).filter((pid) => !before.includes(pid));
 
-    test('LANG-8 an already aborted signal rejects with its reason and starts nothing', async () => {
+    test('LANG-8 已取消的 signal 以其 reason 拒绝，不启动任何进程', async () => {
       const before = toolProcesses(subject.tool);
       const fresh = subject.createAdapter();
       const reason = new Error('stop');
@@ -382,7 +382,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-8 aborting mid-analysis rejects with the reason after the tool process exited', async () => {
+    test('LANG-8 分析途中取消时，等工具进程退出后以 reason 拒绝', async () => {
       const before = toolProcesses(subject.tool);
       const fresh = subject.createAdapter();
       try {
@@ -400,7 +400,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
     });
 
-    test('LANG-9 close ends every tool process, can repeat, and later analyze gets CLOSED', async () => {
+    test('LANG-9 close 结束全部工具进程，可重复调用，之后的 analyze 得到 CLOSED', async () => {
       const before = toolProcesses(subject.tool);
       const fresh = subject.createAdapter();
       await fresh.analyze(input());
@@ -416,7 +416,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       await fresh.close();
     });
 
-    test('LANG-10 probe without read does not touch the project and asks for read', async () => {
+    test('LANG-10 没有 read 授权时 probe 不接触项目，并在 missing 中要求 read', async () => {
       const locked = copyProject();
       chmodSync(locked, 0o000);
       try {
@@ -433,7 +433,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(found.variants).toContainEqual(subject.otherVariant);
     });
 
-    test('LANG-11 returned objects are plain objects with only the fields of their signature', async () => {
+    test('LANG-11 返回的对象都是只含签名字段的普通对象，列表是普通数组', async () => {
       // 原型为 Object.prototype；自有键都是签名中的字段，必填的都在。
       const plain = (value: object, required: string[], optional: string[] = []) => {
         expect(Object.getPrototypeOf(value)).toBe(Object.prototype);

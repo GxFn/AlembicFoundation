@@ -67,7 +67,7 @@ languageContract<TypeScriptVariant>({
   },
 });
 
-describe('@alembic/lang-typescript specifics', () => {
+describe('lang-typescript 专有约定', () => {
   let root: string;
   let privateDir: string;
   let files: FileDigest[];
@@ -123,7 +123,7 @@ describe('@alembic/lang-typescript specifics', () => {
     }
   });
 
-  test('LANG-11 a probed variant is a plain object with only tsconfig', async () => {
+  test('LANG-11 探测得到的变体是只含 tsconfig 的普通对象', async () => {
     const signal = AbortSignal.timeout(60_000);
     const found = await probe({ root, allow: ['read'], env: {}, signal });
     expect(found.variants.length).toBeGreaterThan(0);
@@ -133,7 +133,7 @@ describe('@alembic/lang-typescript specifics', () => {
     }
   });
 
-  test('LANG-10 variants are the tsconfig*.json under root, skipping node_modules and dot directories', async () => {
+  test('LANG-10 变体是 root 下的 tsconfig*.json，跳过 node_modules 与点目录', async () => {
     const dir = copy();
     mkdirSync(join(dir, 'packages/app'), { recursive: true });
     writeFileSync(join(dir, 'packages/app/tsconfig.build.json'), '{}');
@@ -153,13 +153,13 @@ describe('@alembic/lang-typescript specifics', () => {
     expect(none.missing).toEqual([{ reason: 'variant-mismatch' }]);
   });
 
-  test('LANG-1 a variant tsconfig outside root is an input error', async () => {
+  test('LANG-1 变体的 tsconfig 在 root 之外是输入错误', async () => {
     await expect(
       adapter.analyze(input({ variant: { tsconfig: '../tsconfig.json' } }))
     ).rejects.toThrow(TypeError);
   });
 
-  test('LANG-3 over the string limit is too-large, nesting too deep to parse is parse-failed', async () => {
+  test('LANG-3 超过字符串长度上限记 too-large，嵌套过深无法解析记 parse-failed', async () => {
     const dir = copy();
     const depth = 20_000;
     writeFileSync(
@@ -182,7 +182,7 @@ describe('@alembic/lang-typescript specifics', () => {
     expect(big.declarations.some((d) => d.file === 'src/main.ts')).toBe(true);
   });
 
-  test('LANG-3 a tool process that dies mid-analysis leaves every file tool-failed', async () => {
+  test('LANG-3 工具进程在分析途中退出时全部文件记 tool-failed', async () => {
     const before = toolProcesses(tool);
     const fresh = createTypeScriptAdapter();
     try {
@@ -203,7 +203,7 @@ describe('@alembic/lang-typescript specifics', () => {
     }
   });
 
-  test('LANG-3 a variant whose tsconfig cannot be read marks every file variant-mismatch', async () => {
+  test('LANG-3 变体的 tsconfig 读不到时全部文件记 variant-mismatch', async () => {
     const missing = await adapter.analyze(input({ variant: { tsconfig: 'tsconfig.absent.json' } }));
     const gaps = new Map(missing.coverage.map((c) => [c.path, c.gap]));
     expect(gaps.get('src/main.ts')).toBe('variant-mismatch');
@@ -211,7 +211,7 @@ describe('@alembic/lang-typescript specifics', () => {
     expect(missing.declarations).toEqual([]);
   });
 
-  test('LANG-3 scope limits the records; every file stays in coverage', async () => {
+  test('LANG-3 scope 只限制记录，全部文件仍在 coverage 中', async () => {
     const scoped = await adapter.analyze(input({ scope: ['src/main.ts'] }));
     expect(scoped.coverage.map((c) => c.path)).toEqual(files.map((f) => f.path));
     expect(scoped.coverage.filter((c) => c.declarations).map((c) => c.path)).toEqual([
@@ -221,14 +221,14 @@ describe('@alembic/lang-typescript specifics', () => {
     expect(scoped.occurrences).toEqual(result.occurrences.filter((o) => o.file === 'src/main.ts'));
   });
 
-  test('LANG-4 an overloaded call targets only the overload signature the tool resolved', () => {
+  test('LANG-4 重载调用的目标只有工具解析出的那个重载签名', () => {
     expect(occurrence(19, 11)?.targets).toEqual(['src/shapes.ts#total']);
     expect(occurrence(20, 9)?.targets).toEqual(['src/shapes.ts#total~2']);
     const implementation = result.declarations.find((d) => d.key === 'src/shapes.ts#total~3');
     expect(implementation).toMatchObject({ name: 'total', kind: 'function', body: true });
   });
 
-  test('LANG-4 a target inside a function body is declared with its position in the key', () => {
+  test('LANG-4 函数体内的目标按需输出，键含名字的位置', () => {
     expect(occurrence(16, 2)?.targets).toEqual(['src/main.ts#local@13:11']);
     expect(result.declarations.find((d) => d.key === 'src/main.ts#local@13:11')).toMatchObject({
       name: 'local',
@@ -239,7 +239,7 @@ describe('@alembic/lang-typescript specifics', () => {
     });
   });
 
-  test('LANG-4 a member declared only as a type, or as abstract, has no body even inside a function', () => {
+  test('LANG-4 只作为类型声明或为抽象的成员，在函数内也没有实现体', () => {
     expect(occurrence(30, 16)?.targets).toEqual(['src/main.ts#emit@23:32']);
     expect(occurrence(27, 18)?.targets).toEqual(['src/main.ts#read@25:13']);
     for (const key of ['src/main.ts#emit@23:32', 'src/main.ts#read@25:13']) {
@@ -251,7 +251,7 @@ describe('@alembic/lang-typescript specifics', () => {
     }
   });
 
-  test('LANG-4 an occurrence carries its enclosing declaration and a member call its receiver type', () => {
+  test('LANG-4 出现带外层声明，成员调用带接收者类型', () => {
     expect(occurrence(9, 8)).toMatchObject({
       from: 'src/main.ts#main',
       receiver: 'Circle | Square',
@@ -265,7 +265,7 @@ describe('@alembic/lang-typescript specifics', () => {
     }
   });
 
-  test('LANG-6 keys: the path for a file, path#qualified name, ~N for repeated names', () => {
+  test('LANG-6 键：文件为路径，声明为 路径#限定名，同名依次加 ~N', () => {
     const keys = result.declarations.map((d) => d.key);
     for (const key of [
       'src/shapes.ts',
@@ -296,7 +296,7 @@ describe('@alembic/lang-typescript specifics', () => {
     expect(exported('src/main.ts#local@13:11')).toBeUndefined();
   });
 
-  test('LANG-6 a root reached through a symlink gives the same result', async () => {
+  test('LANG-6 经符号链接到达的 root 得到相同结果', async () => {
     const link = join(temp(), 'link');
     symlinkSync(root, link);
     const linked = await adapter.analyze(
@@ -305,7 +305,7 @@ describe('@alembic/lang-typescript specifics', () => {
     expect(linked).toEqual(result);
   });
 
-  test('LANG-6 a tsconfig outside files is read under root and recorded in reads', async () => {
+  test('LANG-6 files 之外的 tsconfig 在 root 内读取并记入 reads', async () => {
     const withoutConfig = files.filter((f) => f.path !== 'tsconfig.json');
     const read = await adapter.analyze(input({ files: withoutConfig }));
     expect(read.reads.map((r) => r.path)).toContain('tsconfig.json');
