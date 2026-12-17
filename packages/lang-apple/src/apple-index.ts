@@ -279,14 +279,15 @@ export function plan(
 // 编译器的位置（行、UTF-8 字节列）换成 LANG-5 的位置。clang 把 LF、CRLF、单独的 CR 都算作换行；
 // Swift 只按 LF 计行。开头的 BOM 计入编译器第一行的列，不计入 LANG-5 的列。
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-const TOKEN = /^(?:`[^`\n\r]*`|[\p{L}\p{N}_$]+|[-+*/%<>=!&|^~?.\p{Sm}\p{So}]+|.)/u;
 
 interface Text {
   bytes: Uint8Array;
   starts: number[]; // 编译器各行起点的字节偏移
   lines: number[]; // LANG-5 各行起点的字节偏移（只按 LF 分行，第一行跳过 BOM）
 }
-function textOf(bytes: Uint8Array, swift: boolean): Text {
+// Swift 文件中有单独的 CR 时得到 undefined：索引在它之后从头计列、行号却不加一，位置有歧义（LANG-5），
+// 整个文件记 index-stale。
+function textOf(bytes: Uint8Array, swift: boolean): Text | undefined {
   const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
   const starts = [0];
   const lines = [bom];
@@ -295,80 +296,149 @@ function textOf(bytes: Uint8Array, swift: boolean): Text {
     if (b === 0x0a) {
       starts.push(i + 1);
       lines.push(i + 1);
-    } else if (!swift && b === 0x0d && bytes[i + 1] !== 0x0a) {
+    } else if (b === 0x0d && bytes[i + 1] !== 0x0a) {
+      if (swift) {
+        return undefined;
+      }
       starts.push(i + 1);
     }
   }
   return { bytes, starts, lines };
 }
-// 起点不晚于 offset 的最后一行（二分查找）。
-function lineAt(lines: readonly number[], offset: number) {
-  let low = 0;
-  let high = lines.length - 1;
-  while (low < high) {
-    const middle = (low + high + 1) >> 1;
-    if ((lines[middle] as number) <= offset) {
-      low = middle;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return low;
+// 出现在 LANG-5 中的行与列，以及所在行的文字（核对名字用）。
+interface Place {
+  row: number;
+  column: number;
+  line: string;
 }
-function locateIn(text: Text, line: number, column: number) {
-  const begin = text.starts[line - 1];
-  const offset = begin === undefined ? -1 : begin + column - 1;
-  const end = text.starts[line] ?? text.bytes.length + 1;
-  if (begin === undefined || offset < begin || offset >= end - 1) {
-    return undefined;
+// list 按位置排好序：行号只增不减，每行只解码一次，列从本行上一个出现处往后累加，总耗时与文件长度成线性
+// （裁定 32）。位置越出行尾或落在 BOM 中的出现没有结果。
+function placesOf(text: Text, list: readonly Mention[]) {
+  const places = new Map<Mention, Place>();
+  let index = 0; // LANG-5 的行，从 0 起
+  let byte = -1; // 本行已经解码到的字节偏移，-1 表示本行还没有解码
+  let line = '';
+  let column = 0;
+  for (const m of list) {
+    const begin = text.starts[m.line - 1];
+    const offset = begin === undefined ? -1 : begin + m.column - 1;
+    const end = text.starts[m.line] ?? text.bytes.length + 1;
+    if (
+      begin === undefined ||
+      offset < begin ||
+      offset >= end - 1 ||
+      offset < (text.lines[0] as number)
+    ) {
+      continue;
+    }
+    while ((text.lines[index + 1] ?? Number.POSITIVE_INFINITY) <= offset) {
+      index++;
+      byte = -1;
+    }
+    if (byte < 0) {
+      byte = text.lines[index] as number;
+      const next = text.bytes.indexOf(0x0a, byte);
+      line = decoder.decode(text.bytes.subarray(byte, next < 0 ? undefined : next));
+      column = 0;
+    }
+    column += decoder.decode(text.bytes.subarray(byte, offset)).length;
+    byte = offset;
+    places.set(m, { row: index + 1, column, line });
   }
-  const index = lineAt(text.lines, offset);
-  const row = index + 1;
-  const start = text.lines[index] as number;
-  if (offset < start) {
-    return undefined; // 位置落在 BOM 中
-  }
-  const lineEnd = text.bytes.indexOf(0x0a, offset);
-  const token = TOKEN.exec(
-    decoder.decode(text.bytes.subarray(offset, lineEnd < 0 ? text.bytes.length : lineEnd))
-  )?.[0];
-  if (token === undefined) {
-    return undefined;
-  }
-  const startColumn = decoder.decode(text.bytes.subarray(start, offset)).length;
-  const span: Span = {
-    startLine: row,
-    startColumn,
-    endLine: row,
-    endColumn: startColumn + token.length,
-  };
-  return { span, token };
+  return places;
 }
 
-// 名字核对（LANG-7）：记录位置上的文字须是该符号的名字。Swift 名字取 ( 之前，Objective-C 选择子取第一段。
-// colocated 是同一位置上被引用的类型的名字；泛型参数与局部类型在使用处没有记录，这时构造接受任何标识符。
-function named(m: Mention, token: string, colocated: readonly string[]) {
+// 标识符字符：C11 附录 D.1 的范围（与 Swift 的标识符字符相同）加 ASCII 字母、数字、_ 与 $。
+// 两个字符类都只用来逐个检查码位，组合附加符号本身就是其中的字符。
+const IDENTIFIER =
+  // biome-ignore lint/suspicious/noMisleadingCharacterClass: 逐个码位检查，见上
+  /[\w$\u00A8\u00AA\u00AD\u00AF\u00B2-\u00B5\u00B7-\u00BA\u00BC-\u00BE\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u167F\u1681-\u180D\u180F-\u1FFF\u200B-\u200D\u202A-\u202E\u203F\u2040\u2054\u2060-\u206F\u2070-\u218F\u2460-\u24FF\u2776-\u2793\u2C00-\u2DFF\u2E80-\u2FFF\u3004-\u3007\u3021-\u302F\u3031-\u303F\u3040-\uD7FF\uF900-\uFD3D\uFD40-\uFDCF\uFDF0-\uFE44\uFE47-\uFFFD\u{10000}-\u{EFFFD}]/u;
+// Swift 的运算符字符（运算符首字符与后续字符），不含 .：. 只出现在以 . 开头的运算符中。
+const OPERATOR =
+  // biome-ignore lint/suspicious/noMisleadingCharacterClass: 逐个码位检查，见上
+  /[-/=+!*%<>&|^~?\u00A1-\u00A7\u00A9\u00AB\u00AC\u00AE\u00B0\u00B1\u00B6\u00BB\u00BF\u00D7\u00F7\u2016\u2017\u2020-\u2027\u2030-\u203E\u2041-\u2053\u2055-\u205E\u2190-\u23FF\u2500-\u2775\u2794-\u2BFF\u2E00-\u2E7F\u3001-\u3003\u3008-\u3020\u3030\u0300-\u036F\u1DC0-\u1DFF\u20D0-\u20FF\uFE00-\uFE0F\uFE20-\uFE2F\u{E0100}-\u{E01EF}]/u;
+const WORD = new RegExp(`${IDENTIFIER.source}+`, 'uy');
+const RAW = /`([^`]*)`/y;
+const PARAMETERS = /^(?:\((?:[^():]*:)*\))?$/; // 空，或者 Swift 符号名末尾的参数表
+
+// line 中 column 处是不是 name，是则返回文字的长度（含反引号），否则为 0。原样出现时，标识符后面不能紧接
+// 标识符字符，运算符后面不能紧接运算符字符（以 . 开头的运算符后面也不能接 .）。
+function lengthOf(line: string, column: number, name: string) {
+  if (name === '') {
+    return 0;
+  }
+  if (line.startsWith(`\`${name}\``, column)) {
+    return name.length + 2;
+  }
+  if (!line.startsWith(name, column)) {
+    return 0;
+  }
+  const last = [...name].at(-1) as string;
+  const next = String.fromCodePoint(line.codePointAt(column + name.length) ?? 0x20);
+  const joined = IDENTIFIER.test(last)
+    ? IDENTIFIER.test(next)
+    : (OPERATOR.test(last) || last === '.') &&
+      (OPERATOR.test(next) || (next === '.' && name.startsWith('.')));
+  return joined ? 0 : name.length;
+}
+
+// 名字核对（LANG-7）：记录位置上的文字须是该符号的名字。不加反引号的名字不含 ( 与 :，取符号名中第一个
+// ( 或 : 之前的部分；Swift 中反引号括起的名字可含任何字符，与去掉末尾参数表的符号名比较。types 是同一
+// 位置上被引用的类型，macros 是同一位置上被引用的宏（宏展开产生的声明与出现，位置是宏名）。
+// 相符时返回位置上文字的长度，否则为 0。
+function matchOf(
+  m: Mention,
+  place: Place,
+  types: readonly string[],
+  macros: readonly string[],
+  swift: boolean
+) {
   const { symbol } = m;
+  const { line, column } = place;
   const declaring = (m.roles & (DECLARATION | DEFINITION)) !== 0;
-  const text = token.startsWith('`') ? token.slice(1, -1) : token;
-  const base = symbol.name.split(/[(:]/)[0];
-  if (symbol.kind === CONSTRUCTOR) {
-    const typeName = colocated.length === 0 ? /^[\p{L}_]/u.test(text) : colocated.includes(text);
-    return text === 'init' || (!declaring && (text === 'Self' || text === '[' || typeName));
+  const base = symbol.name.split(/[(:]/)[0] as string;
+  const setter = symbol.language === OBJC ? /^set(.)([^:]*):$/.exec(symbol.name) : null;
+  const names =
+    symbol.kind === CONSTRUCTOR
+      ? declaring
+        ? ['init']
+        : ['init', 'Self', '[', ...types]
+      : symbol.kind === DESTRUCTOR
+        ? ['deinit']
+        : symbol.subkind === SUBSCRIPT
+          ? [declaring ? 'subscript' : '[']
+          : symbol.kind === EXTENSION
+            ? [symbol.name, ...types]
+            : base === 'callAsFunction' && symbol.language === SWIFT
+              ? [base, '(']
+              : setter // Objective-C 点语法的赋值：位置上是属性名，首字母大小写不定
+                ? [
+                    base,
+                    `${setter[1]?.toLowerCase()}${setter[2]}`,
+                    `${setter[1]?.toUpperCase()}${setter[2]}`,
+                  ]
+                : [base];
+  for (const name of [...names, ...macros]) {
+    const length = lengthOf(line, column, name);
+    if (length > 0) {
+      return length;
+    }
   }
-  if (symbol.kind === DESTRUCTOR) {
-    return text === 'deinit';
+  RAW.lastIndex = column;
+  const raw = swift ? RAW.exec(line)?.[1] : undefined;
+  if (
+    raw !== undefined &&
+    symbol.name.startsWith(raw) &&
+    PARAMETERS.test(symbol.name.slice(raw.length))
+  ) {
+    return raw.length + 2;
   }
-  if (symbol.subkind === SUBSCRIPT) {
-    return text === (declaring ? 'subscript' : '[');
+  // 泛型参数与局部类型在使用处没有记录：构造接受任何标识符。
+  if (symbol.kind === CONSTRUCTOR && !declaring && types.length === 0) {
+    WORD.lastIndex = column;
+    return WORD.exec(line)?.[0].length ?? 0;
   }
-  if (symbol.kind === EXTENSION) {
-    return text === symbol.name || colocated.includes(text);
-  }
-  if (base === 'callAsFunction' && symbol.language === SWIFT) {
-    return text === base || text === '(';
-  }
-  return text === base;
+  return 0;
 }
 
 // 键（5.17 共用部分）：名字中的 % # . ~ @ 与孤立代理项转义，路径中的 % # 转义。
@@ -386,7 +456,7 @@ const byPosition = (a: Mention, b: Mention) => a.line - b.line || a.column - b.c
 const sortedOf = (list: readonly Mention[] | undefined) => [...(list ?? [])].sort(byPosition);
 
 // 同一位置上某些种类的符号的名字：类型用于构造器与 Objective-C 类扩展的名字核对与命名，
-// 宏用于宏展开中的出现（位置是宏名）。
+// 宏用于宏展开产生的声明与出现（位置是宏名）。
 function namesOf(list: readonly Mention[], kinds: ReadonlySet<number>) {
   const names = new Map<string, string[]>();
   for (const m of list) {
@@ -514,20 +584,22 @@ export function interpret(
     uses: { mention: Mention; role: Role; span: Span }[];
   }[] = [];
   for (const [path, record] of plan.output) {
-    const text = textOf((sources.get(path) as Source).bytes as Uint8Array, path.endsWith('.swift'));
+    const swift = path.endsWith('.swift');
+    const text = textOf((sources.get(path) as Source).bytes as Uint8Array, swift);
     const list = sortedOf(record === undefined ? undefined : mentions.get(record));
+    const places = text === undefined ? new Map<Mention, Place>() : placesOf(text, list);
     const types = namesOf(list, TYPES);
     const macros = namesOf(list, MACROS);
-    let ok = true;
-    const spanOf = (m: Mention) => {
-      const at = locateIn(text, m.line, m.column);
-      const expanded =
-        !(m.roles & (DECLARATION | DEFINITION)) && macros(m).includes(at?.token ?? '');
-      if (at === undefined || !(named(m, at.token, types(m)) || expanded)) {
+    let ok = text !== undefined;
+    const spanOf = (m: Mention): Span => {
+      const place = places.get(m);
+      const length = place === undefined ? 0 : matchOf(m, place, types(m), macros(m), swift);
+      if (place === undefined || length === 0) {
         ok = false;
         return ZERO;
       }
-      return at.span;
+      const { row, column } = place;
+      return { startLine: row, startColumn: column, endLine: row, endColumn: column + length };
     };
     const found = declarationsOf(path, list, types, spanOf);
     const uses = list.flatMap((mention) => {

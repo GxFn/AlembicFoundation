@@ -6,7 +6,6 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -563,6 +562,11 @@ if (onMacOS()) {
       );
       const lone = 'int lone(void) { return 1; }\rint useLone(void) { return lone(); }\n';
       writeFileSync(join(dir, 'Extra/Lone.m'), lone);
+      // clang 把 CRLF 算作一次换行；末行不以换行结束、含补充平面字符时，module 的末列按 UTF-16。
+      writeFileSync(
+        join(dir, 'Extra/Crlf.m'),
+        'int crlf(void) { return 1; }\r\nint useCrlf(void) { return crlf(); }\r\n// é\u{1F642}'
+      );
       writeFileSync(
         join(dir, 'Extra/Odd#%.swift'),
         'infix operator .%~\nstruct Odd {\n    static func .%~ (lhs: Odd, rhs: Odd) -> Odd { lhs }\n}\nfunc useOdd() -> Odd { Odd() .%~ Odd() }\n'
@@ -573,7 +577,11 @@ if (onMacOS()) {
           variants: ['device'],
           swift: ['Extra/Marks.swift', 'Extra/Odd#%.swift'],
         },
-        { module: 'Extra', variants: ['device'], clang: [{ file: 'Extra/Lone.m' }] },
+        {
+          module: 'Extra',
+          variants: ['device'],
+          clang: [{ file: 'Extra/Lone.m' }, { file: 'Extra/Crlf.m' }],
+        },
       ];
       buildIndex(dir, work, targets);
       const result = await adapter.analyze(input({ root: dir }));
@@ -596,6 +604,17 @@ if (onMacOS()) {
         span: span(1, column, column + 4),
         targets: ['Extra/Lone.m#lone'],
       });
+      expect(at(result, 'Extra/Crlf.m', 2, 27)[0]).toMatchObject({
+        role: 'call',
+        span: span(2, 27, 31),
+        targets: ['Extra/Crlf.m#crlf'],
+      });
+      expect(declared('Extra/Crlf.m')).toEqual({
+        startLine: 1,
+        startColumn: 0,
+        endLine: 3,
+        endColumn: 6,
+      });
       expect(result.declarations.map((d) => d.key)).toContain('Extra/Odd%23%25.swift');
       const operator = 'Extra/Odd%23%25.swift#Odd.%2E%25%7E(_:_:)';
       expect(declared(operator)).toEqual(span(3, 16, 19));
@@ -603,6 +622,190 @@ if (onMacOS()) {
         role: 'call',
         targets: [operator],
       });
+    }, 60_000);
+
+    // 名字的文字：span 在源码中对应的那一段。
+    const textAt = (
+      dir: string,
+      file: string,
+      span: { startLine: number; startColumn: number; endColumn: number }
+    ) =>
+      readFileSync(join(dir, file), 'utf8')
+        .split('\n')
+        [span.startLine - 1]?.slice(span.startColumn, span.endColumn);
+    // 本文件中的声明与指向本文件的出现：[文件, 名字的文字]。
+    const named = (result: AnalysisResult, dir: string) => [
+      ...result.declarations
+        .filter((d) => d.kind !== 'module' && !d.name.startsWith('use'))
+        .map((d) => [d.file, textAt(dir, d.file, d.span)]),
+      ...result.occurrences
+        .filter((o) => o.targets.some((t) => t.startsWith(`${o.file}#`)))
+        .map((o) => [o.file, textAt(dir, o.file, o.span)]),
+    ];
+
+    test('LANG-7 名字核对接受编译器接受的标识符与运算符：组合附加符号、表情符号、天城文、泰文、U+30FB、€、原始标识符', async () => {
+      // 同一模块中各文件的调用方名字不同；以 use 开头的声明不计入 named。
+      const swift = (name: string, i: number) =>
+        `func ${name}() -> Int { 1 }\nfunc use${i}() -> Int { ${name}() }\n`;
+      const c = (name: string) =>
+        `int ${name}(void) { return 1; }\nint useIt(void) { return ${name}(); }\n`;
+      const names: Record<string, string> = {
+        'I/Nfd.swift': 'cafe\u0301',
+        'I/Emoji.swift': 'a\u{1F642}b',
+        'I/Devanagari.swift': 'नमस्ते',
+        'I/Thai.swift': 'สวัสดี',
+        'I/Katakana.swift': 'a\u30FBb',
+        'I/Euro.swift': 'price€',
+        'I/Raw.swift': '`a(b:c`',
+      };
+      const sources: Record<string, string> = {
+        ...Object.fromEntries(
+          Object.entries(names).map(([file, name], i) => [file, swift(name, i)])
+        ),
+        'I/Operator.swift':
+          'infix operator <•>\nfunc <•> (a: Int, b: Int) -> Int { a }\nfunc useIt() -> Int { 1 <•> 2 }\n',
+        'C/Nfd.m': c('cafe\u0301'),
+        'C/Devanagari.m': c('नमस्ते'),
+      };
+      const dir = project(sources, [
+        {
+          module: 'I',
+          variants: ['device'],
+          swift: Object.keys(sources).filter((f) => f.endsWith('.swift')),
+        },
+        {
+          module: 'C',
+          variants: ['device'],
+          clang: [{ file: 'C/Nfd.m' }, { file: 'C/Devanagari.m' }],
+        },
+      ]);
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(new Set(Object.values(gaps(result)))).toEqual(new Set([null]));
+      const expected = [
+        ['C/Devanagari.m', 'नमस्ते'],
+        ['C/Nfd.m', 'cafe\u0301'],
+        ...Object.entries({ ...names, 'I/Operator.swift': '<•>' }).sort(([a], [b]) =>
+          a < b ? -1 : 1
+        ),
+      ];
+      const found = named(result, dir).sort(([a], [b]) => ((a as string) < (b as string) ? -1 : 1));
+      expect(found).toEqual(expected.flatMap((pair) => [pair, pair]));
+    }, 60_000);
+
+    test('LANG-7 运算符中的 . 只在以 . 开头的运算符里：-.pi 的运算符是 -，..< 与 ... 照常', async () => {
+      const dir = project(
+        {
+          'P/Dots.swift':
+            'func angle() -> Double { -.pi }\nfunc scaled(_ a: Double) -> Double { a * -.pi }\nfunc half() -> Range<Int> { 0..<2 }\nfunc closed() -> ClosedRange<Int> { 0...2 }\n',
+        },
+        [{ module: 'P', variants: ['device'], swift: ['P/Dots.swift'] }]
+      );
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({ 'P/Dots.swift': null });
+      expect(
+        result.occurrences.map((o) => [o.span.startLine, textAt(dir, o.file, o.span)])
+      ).toEqual([
+        [1, '-'],
+        [2, '*'],
+        [2, '-'],
+        [3, '..<'],
+        [4, '...'],
+      ]);
+    }, 60_000);
+
+    test('LANG-7 宏展开产生的声明与出现按宏名核对；Objective-C 点语法的赋值按属性名核对 setter', async () => {
+      const dir = project(
+        {
+          'M/Paste.m':
+            '#define DECLARE_GETTER(x) int get_##x(void);\n#define DEFINE_GETTER(x) int get_##x(void) { return 1; }\nDECLARE_GETTER(alpha)\nDEFINE_GETTER(alpha)\nint useIt(void) { return get_alpha(); }\n',
+          'M/Body.h':
+            '#import <Foundation/Foundation.h>\n#define UNAVAILABLE_INIT - (instancetype)init NS_UNAVAILABLE;\n@interface Thing : NSObject\nUNAVAILABLE_INIT\n- (instancetype)initWithName:(NSString *)name;\n@end\n',
+          'M/Body.m':
+            '#import "Body.h"\n@implementation Thing\n- (instancetype)initWithName:(NSString *)name { return [super init]; }\n@end\n',
+          'M/Single.m':
+            '#import <Foundation/Foundation.h>\n#define SHARED + (instancetype)shared { return nil; }\n@interface Single : NSObject\n+ (instancetype)shared;\n@end\n@implementation Single\nSHARED\n@end\nid useSingle(void) { return [Single shared]; }\n',
+          'M/Setter.m':
+            '#import <Foundation/Foundation.h>\n@interface Bag : NSObject\n- (int)size;\n- (void)setSize:(int)v;\n@end\n@implementation Bag\n- (int)size { return 1; }\n- (void)setSize:(int)v { }\n@end\nvoid useBag(Bag *b) { b.size = 2; }\n',
+        },
+        [
+          {
+            module: 'M',
+            variants: ['device'],
+            clang: [
+              { file: 'M/Paste.m' },
+              { file: 'M/Body.m' },
+              { file: 'M/Single.m' },
+              { file: 'M/Setter.m' },
+            ],
+          },
+        ]
+      );
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(new Set(Object.values(gaps(result)))).toEqual(new Set([null]));
+      const declared = (file: string) =>
+        result.declarations
+          .filter((d) => d.file === file && d.kind !== 'module')
+          .map((d) => `${d.key} ${textAt(dir, file, d.span)}`);
+      expect(declared('M/Paste.m')).toEqual([
+        'M/Paste.m#get_alpha DECLARE_GETTER',
+        'M/Paste.m#get_alpha~2 DEFINE_GETTER',
+        'M/Paste.m#useIt useIt',
+      ]);
+      expect(declared('M/Body.h')).toContain('M/Body.h#Thing.init UNAVAILABLE_INIT');
+      expect(declared('M/Single.m')).toContain('M/Single.m#Single.shared~2 SHARED');
+      const calls = (file: string) =>
+        result.occurrences
+          .filter((o) => o.file === file && o.role === 'call')
+          .map((o) => `${textAt(dir, file, o.span)} ${o.targets.join(' ')}`);
+      expect(calls('M/Paste.m')).toEqual(['get_alpha M/Paste.m#get_alpha M/Paste.m#get_alpha~2']);
+      expect(calls('M/Single.m')).toEqual([
+        'shared M/Single.m#Single.shared M/Single.m#Single.shared~2',
+      ]);
+      expect(calls('M/Setter.m')).toEqual([
+        'size M/Setter.m#Bag.setSize: M/Setter.m#Bag.setSize:~2',
+      ]);
+    }, 60_000);
+
+    test('LANG-7 位置上的文字不是名字时记 index-stale：析构器不是 deinit，名字后面紧接标识符或运算符字符；Swift 文件中有单独的 CR 时也记 index-stale', async () => {
+      const dir = project(
+        {
+          'S/Gone.swift': 'class Gone {\n    deinit { }\n}\n',
+          'S/Word.swift': 'func foo() -> Int { 1 }\nfunc useFoo() -> Int { foo() }\n',
+          'S/Op.swift':
+            'infix operator <•>\nfunc <•> (a: Int, b: Int) -> Int { a }\nfunc useOp() -> Int { 1 <•> 2 }\n',
+          'S/Cr.swift': 'func cr() -> Int { 1 }\nfunc useCr() {\n_ = cr()\r_ = cr()\n}\n',
+        },
+        [
+          {
+            module: 'S',
+            variants: ['device'],
+            swift: ['S/Gone.swift', 'S/Word.swift', 'S/Op.swift', 'S/Cr.swift'],
+          },
+        ]
+      );
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({
+        'S/Cr.swift': 'index-stale',
+        'S/Gone.swift': null,
+        'S/Op.swift': null,
+        'S/Word.swift': null,
+      });
+      expect(result.declarations.map((d) => d.key)).toContain('S/Gone.swift#Gone.deinit');
+      // 改动之后修改时间不变（同 Git 切换分支），只有名字核对能发现。
+      for (const [file, from, to] of [
+        ['S/Gone.swift', 'deinit', 'deinix'],
+        ['S/Word.swift', 'foo() }', 'fooé() }'],
+        ['S/Op.swift', '1 <•> 2', '1 <•>• 2'],
+      ] as const) {
+        const path = join(dir, file);
+        const { atime, mtime } = statSync(path);
+        const original = readFileSync(path, 'utf8');
+        writeFileSync(path, original.replace(from, to));
+        utimesSync(path, atime, mtime);
+        expect(gaps(await adapter.analyze(input({ root: dir })))[file]).toBe('index-stale');
+        writeFileSync(path, original);
+        utimesSync(path, atime, mtime);
+      }
     }, 60_000);
 
     test('LANG-7 切换 Git 分支后不输出过期的位置，修改时间回退也一样', async () => {
