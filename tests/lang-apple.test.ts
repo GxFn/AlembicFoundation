@@ -513,14 +513,18 @@ if (onMacOS()) {
       const dir = copy();
       const path = join(dir, 'App/Shapes.swift');
       utimesSync(path, new Date(), new Date());
+      // 头文件比依赖它的全部单元都新。
+      utimesSync(join(dir, 'App/Stores.h'), new Date(), new Date());
       const stale = await adapter.analyze(input({ root: dir }));
       expect(gaps(stale)['App/Shapes.swift']).toBe('index-stale');
+      expect(gaps(stale)['App/Stores.h']).toBe('index-stale');
       expect(at(stale, 'App/Main.swift', 5, 17)[0]?.targets).toEqual([
         'App/Shapes.swift#Circle.init(radius:)',
       ]);
       buildIndex(dir, work);
       const rebuilt = await adapter.analyze(input({ root: dir }));
       expect(gaps(rebuilt)['App/Shapes.swift']).toBeNull();
+      expect(gaps(rebuilt)['App/Stores.h']).toBeNull();
     }, 60_000);
 
     test('LANG-7 记录损坏、缺失或换成 FIFO 时，用到它的文件记 index-stale，读取不阻塞', async () => {
@@ -548,6 +552,78 @@ if (onMacOS()) {
           rmSync(path, { force: true });
           writeFileSync(path, original);
         }
+      }
+    }, 60_000);
+
+    test('LANG-7 单元的目标三元组与配置都要与变体相同：Release、x86_64 模拟器的单元不参与，macosx 记作 macos；.m 编进两个目标记 variant-mismatch；索引库不存在时记 index-missing', async () => {
+      const dir = project(
+        {
+          'V/Both.swift': 'func both() {}\n',
+          'V/Mac.swift': 'func mac() {}\n',
+          'V/Native.m': 'int mac(void) { return 1; }\n',
+          'V/Twice.m': 'int twice(void) { return 2; }\n',
+        },
+        [
+          {
+            module: 'V',
+            variants: ['device', 'release', 'simulator', 'intel-simulator'],
+            swift: ['V/Both.swift'],
+          },
+          // clang 把 macos 写成 macosx。
+          {
+            module: 'M',
+            variants: ['mac'],
+            swift: ['V/Mac.swift'],
+            clang: [{ file: 'V/Native.m' }],
+          },
+          { module: 'X', variants: ['device'], clang: [{ file: 'V/Twice.m' }] },
+          { module: 'Y', variants: ['device'], clang: [{ file: 'V/Twice.m' }] },
+        ]
+      );
+      const variant = (v: { target: string; configuration: string }, store = STORE) => ({
+        variant: { indexStore: join(dir, store), ...v },
+      });
+      const cases: [Partial<AnalysisInput<AppleVariant>>, Record<string, string | null>][] = [
+        [
+          variant(DEVICE),
+          {
+            'V/Both.swift': null,
+            'V/Native.m': 'index-missing',
+            'V/Mac.swift': 'index-missing',
+            'V/Twice.m': 'variant-mismatch',
+          },
+        ],
+        [
+          variant(SIMULATOR),
+          {
+            'V/Both.swift': null,
+            'V/Native.m': 'index-missing',
+            'V/Mac.swift': 'index-missing',
+            'V/Twice.m': 'index-missing',
+          },
+        ],
+        [
+          variant({ target: 'arm64-apple-macos', configuration: 'Debug' }),
+          {
+            'V/Both.swift': 'index-missing',
+            'V/Native.m': null,
+            'V/Mac.swift': null,
+            'V/Twice.m': 'index-missing',
+          },
+        ],
+        // 读取程序打不开索引库时以 3 退出。
+        [
+          variant(DEVICE, 'home/absent'),
+          {
+            'V/Both.swift': 'index-missing',
+            'V/Native.m': 'index-missing',
+            'V/Mac.swift': 'index-missing',
+            'V/Twice.m': 'index-missing',
+          },
+        ],
+      ];
+      for (const [patch, expected] of cases) {
+        expect(gaps(await adapter.analyze(input({ root: dir, ...patch })))).toEqual(expected);
       }
     }, 60_000);
 

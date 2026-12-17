@@ -1,5 +1,5 @@
 // lang-apple 测试用的编译索引：用 swiftc 与 clang 为样例项目生成，放在项目 home/ 下模仿 Xcode 的派生目录。
-// 单元的输出路径与 Xcode 改写后的一样：/<工程>.build/<配置>/<目标>.build/Objects-normal/arm64/<文件>.o。
+// 单元的输出路径与 Xcode 改写后的一样：/<工程>.build/<配置>/<目标>.build/Objects-normal/<架构>/<文件>.o。
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -35,6 +35,8 @@ const VARIANTS = {
   device: ['arm64-apple-ios17.0', 'iphoneos', DEVICE.configuration],
   simulator: ['arm64-apple-ios17.0-simulator', 'iphonesimulator', SIMULATOR.configuration],
   release: ['arm64-apple-ios17.0', 'iphoneos', 'Release-iphoneos'],
+  'intel-simulator': ['x86_64-apple-ios17.0-simulator', 'iphonesimulator', SIMULATOR.configuration],
+  mac: ['arm64-apple-macos14.0', 'macosx', 'Debug'],
 } as const;
 type Variant = keyof typeof VARIANTS;
 export interface IndexTarget {
@@ -106,8 +108,9 @@ export function buildIndex(root: string, work: string, targets: readonly IndexTa
       const [triple, sdkName, config] = VARIANTS[variant];
       const sdk = sdkOf(sdkName);
       const out = mkdtempSync(join(work, 'out-'));
+      const arch = triple.split('-')[0];
       const unit = (file: string) =>
-        `/Fixture.build/${config}/${t.module}.build/Objects-normal/arm64/${basename(file).replace(/\.\w+$/, '')}.o`;
+        `/Fixture.build/${config}/${t.module}.build/Objects-normal/${arch}/${basename(file).replace(/\.\w+$/, '')}.o`;
       if (t.swift) {
         const map = Object.fromEntries(
           t.swift.map((f) => [
