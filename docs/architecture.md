@@ -896,7 +896,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 - **身份（`LANG-6`）。** `identity` 是以下内容的 JSON 的 sha256：适配器 `id`、版本与包内运行时文件（`dist/lang-apple.js`、`dist/apple-index.js`、读取程序）的摘要，工具链，变体（`indexStore` 取相对 `root` 的路径），按路径排序的 `files` 与 `reads` 摘要，按路径排序的各文件缺口，排序后的 `scope`（未给时为 `null`）。其中没有 `root` 与 `readRoots` 的绝对路径。
 - **Xcode 同时写索引。** Xcode 写单元与记录都是先写临时文件再改名。读取程序对每个单元与记录依次打开、`fstat`、读取并计算摘要、交给 libIndexStore 解析，最后按路径再 `stat` 一次，inode、大小或修改时间变了即视为读取途中被替换。被替换的单元不参与选择，它的主文件记 `index-stale`；记录被替换、缺失或 libIndexStore 拒绝解析时，用到它的文件记 `index-stale`。
 
-已知限制：只支持默认的派生目录位置，自定义 DerivedData 位置与工程设置中的 Build Location 不支持；同一变体中一个文件编进多个目标时只记 `variant-mismatch`，不能按目标选择；索引没有内容摘要，名字核对只能发现位置与名字对不上的过期，文件时间回退且改动没有移动已有符号的位置（如只在末尾追加）时发现不了；过期只比较修改时间，Swift 的单元不记录同一模块的其他文件，其他文件改动后，本文件中指向它们的目标可能过期，直到重新编译；Swift 文件中有单独的 CR 时，索引的行号只按 LF 计、列却从 CR 之后算，位置有歧义，核对不通过的记 `index-stale`；构造器在同一位置没有类型引用时，名字核对接受任意标识符；读取程序检查之后、libIndexStore 打开之前文件被换成 FIFO 时仍可能阻塞，窗口只有一次 `open`；Objective-C 的 `#import`、宏与 C++ 不报告；读取程序只在 macOS 上构建。
+已知限制：只支持默认的派生目录位置，自定义 DerivedData 位置与工程设置中的 Build Location 不支持；Xcode 打开工程用的路径（派生目录 `info.plist` 中的 `WorkspacePath`，单元中的路径都以它为准）须是 `root` 或 `root` 的真实路径之下，从别的符号链接打开工程编译时，探测找不到索引库，分析时文件记 `index-missing`；同一变体中一个文件编进多个目标时只记 `variant-mismatch`，不能按目标选择；索引没有内容摘要，名字核对只能发现位置与名字对不上的过期，文件时间回退且改动没有移动已有符号的位置（如只在末尾追加）时发现不了；过期只比较修改时间，Swift 的单元不记录同一模块的其他文件，其他文件改动后，本文件中指向它们的目标可能过期，直到重新编译；Swift 文件中有单独的 CR 时，索引的行号只按 LF 计、列却从 CR 之后算，位置有歧义，核对不通过的记 `index-stale`；构造器在同一位置没有类型引用时，名字核对接受任意标识符；读取程序检查之后、libIndexStore 打开之前文件被换成 FIFO 时仍可能阻塞，窗口只有一次 `open`；Objective-C 的 `#import`、宏与 C++ 不报告；读取程序只在 macOS 上构建。
 
 ## 6 工程约定
 

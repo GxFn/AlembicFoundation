@@ -89,6 +89,7 @@ npm run api:update             # 公开接口有意变化时更新快照，提�
 | `@alembic/foundation-node/search` | 全文与向量检索，按身份区分索引 | `node:crypto`（只引用 sqlite 的类型） | 无 |
 | `@alembic/foundation-node/journal` | 带持有者的任务记录与可续读事件 | fault、`node:sqlite`、`node:crypto`、`node:path`、`node:fs`（只引用 sqlite、receipts 的类型） | CLOSED |
 | `@alembic/lang-typescript` | TypeScript 适配器与 `probe()`，分析在包内子进程脚本 `typescript-service` 中进行 | fault、input、`node:child_process`、`node:crypto`、`node:fs`、`node:path`；子进程脚本另有 map、`typescript`、`node:buffer` | CLOSED |
+| `@alembic/lang-apple` | Swift、Objective-C 适配器与 `probe()`，读取 Xcode 已有的编译索引；索引由 C 读取程序 `native/apple-index-reader.c` 读出，解释在包内模块 `apple-index` 中进行 | fault、input、`node:buffer`、`node:child_process`、`node:crypto`、`node:fs/promises`、`node:path` | CLOSED |
 
 脚本都在 `scripts/`，接受可选的仓库根目录参数；`tests/scripts.test.ts` 在临时副本上注入违规，
 证明每个检查确实会失败。新增检查时同样补一条自检。

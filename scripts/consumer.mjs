@@ -81,6 +81,12 @@ const probed = await probe({ root: process.cwd(), allow: ['read'], env: {}, sign
 await adapter.close();
 export { probed };
 `,
+  apple: `import { type AppleVariant, createAppleAdapter, probe as probeApple } from '@alembic/lang-apple';
+const apple: LanguageAdapter<AppleVariant> = createAppleAdapter();
+const variants: readonly AppleVariant[] = (await probeApple({ root: process.cwd(), allow: [], env: {}, signal: AbortSignal.timeout(5000) })).variants;
+await apple.close();
+export { variants };
+`,
 };
 
 // 运行时探针：公开入口可导入且无副作用，只有类型的入口没有运行时导出；根路径与内部路径不可导入。
@@ -120,12 +126,44 @@ await adapter.close();
 if (result.occurrences.map((o) => o.targets.join()).join() !== 'a.ts#f') throw new Error('analysis: ' + JSON.stringify(result));
 `;
 
+// macOS 上现场编译一个 Swift 文件的索引，放在模仿 Xcode 默认派生目录的位置；
+// 适配器从安装位置找到读取程序，探测出变体并完成一次分析。
+const appleAnalysis = `
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { createAppleAdapter, probe as find } from '@alembic/lang-apple';
+const root = process.cwd() + '/apple';
+const derived = root + '/user/Library/Developer/Xcode/DerivedData/A-abcdefghijklmnopqrstuvwxyzab';
+mkdirSync(derived + '/Index.noindex', { recursive: true });
+writeFileSync(derived + '/info.plist', '<plist><dict><key>WorkspacePath</key><string>' + root + '/A.xcodeproj</string></dict></plist>');
+const text = 'func f() {}\\nfunc g() { f() }\\n';
+writeFileSync(root + '/a.swift', text);
+const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+const map = { [root + '/a.swift']: { object: root + '/a.o', 'index-unit-output-path': '/A.build/Debug/A.build/Objects-normal/' + arch + '/a.o' } };
+writeFileSync(root + '/map.json', JSON.stringify(map));
+execFileSync('xcrun', ['swiftc', '-c', '-module-name', 'A', '-target', arch + '-apple-macos14', '-output-file-map', root + '/map.json', '-index-store-path', derived + '/Index.noindex/DataStore', '-index-ignore-system-modules', root + '/a.swift'], { stdio: 'pipe' });
+const signal = AbortSignal.timeout(60000);
+const found = await find({ root, allow: ['read', 'tool'], env: { HOME: root + '/user' }, signal });
+const adapter = createAppleAdapter();
+const files = [{ path: 'a.swift', digest: 'sha256:' + createHash('sha256').update(text).digest('hex') }];
+const result = await adapter.analyze({ root, files, readRoots: [root + '/user'], variant: found.variants[0], toolchain: found.toolchains[0], privateDir: root, signal });
+await adapter.close();
+const calls = result.occurrences.filter((o) => o.role === 'call').map((o) => o.targets.join());
+if (calls.join() !== 'a.swift#f()') throw new Error('analysis: ' + JSON.stringify(result));
+`;
+
 try {
   const tarballs = {};
   for (const [name, { dir }] of Object.entries(contract.packages)) {
     const [info] = JSON.parse(npm(['pack', '--json', '--pack-destination', temp], join(root, dir)));
     for (const file of info.files) {
-      if (!/^(package\.json|README\.md|LICENSE|dist\/[a-z-]+\.(js|d\.ts))$/.test(file.path)) {
+      // lang-apple 的读取程序是构建时编译的本机程序，随包发布。
+      if (
+        !/^(package\.json|README\.md|LICENSE|dist\/[a-z-]+\.(js|d\.ts)|dist\/apple-index-reader)$/.test(
+          file.path
+        )
+      ) {
         problems.push(`${name}: unexpected packed file ${file.path}`);
       }
     }
@@ -186,6 +224,10 @@ try {
       writeFileSync(join(dest, 'analysis.mjs'), analysis);
       checks.push('analysis.mjs');
     }
+    if (packages.includes('@alembic/lang-apple') && process.platform === 'darwin') {
+      writeFileSync(join(dest, 'apple-analysis.mjs'), appleAnalysis);
+      checks.push('apple-analysis.mjs');
+    }
     for (const check of checks) {
       try {
         run(process.execPath, [check], dest);
@@ -198,7 +240,9 @@ try {
     const files = ['consumer.ts'];
     writeFileSync(
       join(dest, 'consumer.ts'),
-      label === 'base' ? consumers.base : consumers.base + consumers.node + consumers.typescript
+      label === 'base'
+        ? consumers.base
+        : consumers.base + consumers.node + consumers.typescript + consumers.apple
     );
     const options = [
       '--strict',

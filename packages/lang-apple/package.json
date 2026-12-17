@@ -1,0 +1,32 @@
+{
+  "name": "@alembic/lang-apple",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Swift 与 Objective-C 语言适配器：读取 Xcode 已有的编译索引，报告声明与出现。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GxFn/AlembicFoundation.git",
+    "directory": "packages/lang-apple"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts",
+    "dist/apple-index-reader"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/lang-apple.d.ts",
+      "import": "./dist/lang-apple.js"
+    }
+  },
+  "dependencies": {
+    "@alembic/foundation": "0.1.0",
+    "@alembic/foundation-node": "0.1.0"
+  },
+  "engines": {
+    "node": ">=26.13.1"
+  }
+}

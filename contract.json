@@ -12,6 +12,10 @@
     "@alembic/lang-typescript": {
       "dir": "packages/lang-typescript",
       "dependencies": ["@alembic/foundation", "@alembic/foundation-node", "typescript"]
+    },
+    "@alembic/lang-apple": {
+      "dir": "packages/lang-apple",
+      "dependencies": ["@alembic/foundation", "@alembic/foundation-node"]
     }
   },
   "modules": {
@@ -344,6 +348,33 @@
         "@alembic/foundation-node/input",
         "typescript"
       ],
+      "faults": [],
+      "contracts": {}
+    },
+    "lang-apple": {
+      "package": "@alembic/lang-apple",
+      "entry": "@alembic/lang-apple",
+      "implements": "language",
+      "maxLines": 536,
+      "imports": [
+        "node:buffer",
+        "node:child_process",
+        "node:crypto",
+        "node:fs/promises",
+        "node:path",
+        "@alembic/foundation/fault",
+        "@alembic/foundation-node/input",
+        "./apple-index.js"
+      ],
+      "faults": ["CLOSED"],
+      "contracts": {}
+    },
+    "apple-index": {
+      "package": "@alembic/lang-apple",
+      "entry": null,
+      "implements": "language",
+      "maxLines": 543,
+      "imports": [],
       "faults": [],
       "contracts": {}
     }

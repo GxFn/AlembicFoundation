@@ -9,6 +9,7 @@ Alembic 的可嵌入技术运行库：保证技术操作正确执行、资源正
 | `@alembic/foundation`（不导入任何 `node:` 模块） | `/fault` `/logging` `/map` `/cache` `/observe` `/language` |
 | `@alembic/foundation-node`（只依赖上者与 Node 内置模块） | `/context` `/scope` `/gate` `/worker` `/sqlite` `/receipts` `/process` `/git` `/input` `/search` `/journal` |
 | `@alembic/lang-typescript`（另依赖 `typescript` 5.9.3） | 根入口：`createTypeScriptAdapter()`、`probe()` |
+| `@alembic/lang-apple`（读取 Xcode 的编译索引，只在 macOS 上可用） | 根入口：`createAppleAdapter()`、`probe()` |
 
 开发与运行要求 Node 26.13.1 及以上。
 

@@ -1,0 +1,553 @@
+// lang-apple 的测试：共用的契约套件，以及读取编译索引特有的规则（架构 5.17“lang-apple 的约定”）。
+// 样例索引用 Xcode 的 swiftc 与 clang 现场生成，只能在 macOS 上运行。
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type {
+  AnalysisInput,
+  AnalysisResult,
+  FileDigest,
+  Occurrence,
+  Toolchain,
+} from '@alembic/foundation/language';
+import { type AppleVariant, createAppleAdapter, probe } from '@alembic/lang-apple';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import {
+  buildIndex,
+  DEVICE,
+  type IndexTarget,
+  onMacOS,
+  pad,
+  SIMULATOR,
+  STORE,
+} from './lang-apple-index.ts';
+import { digestsOf, languageContract } from './language-contract.ts';
+
+const fixture = join(import.meta.dirname, 'fixtures/lang-apple');
+const sha256 = (data: Uint8Array | string) =>
+  `sha256:${createHash('sha256').update(data).digest('hex')}` as const;
+const place = (variant: AppleVariant, root: string) => ({
+  ...variant,
+  indexStore: join(root, STORE),
+});
+
+// LANG-5：Objective-C 文件开头有 BOM，有 CRLF，注释中有 U+2028、U+2029 与两个无效字节（各解码为一个
+// U+FFFD），一行中间有单独的 CR（clang 把它当作换行）。LINES 是按 LANG-5 解码、分行后的文字。
+const LINES = [
+  '#import "Stores.h"\r',
+  'int a(Store *s) { return [s readKey]; } // \u2028 \u2029',
+  'int b(Store *s) {\r return [s readKey]; } /* \uFFFD\uFFFD */ int c(Store *s) { return [s readKey]; }',
+];
+const LINE_BYTES = Buffer.concat([
+  Buffer.from([0xef, 0xbb, 0xbf]),
+  Buffer.from(`${LINES[0]}\n${LINES[1]}\n`),
+  Buffer.from((LINES[2] as string).split('\uFFFD\uFFFD')[0] as string),
+  Buffer.from([0xff, 0xfe]),
+  Buffer.from(`${(LINES[2] as string).split('\uFFFD\uFFFD')[1]}\n`),
+]);
+const readKeyAt = (line: number, column: number) => ({
+  file: 'App/Consumer.m',
+  line,
+  column,
+  endColumn: column + 'readKey'.length,
+  role: 'call' as const,
+});
+
+if (onMacOS()) {
+  // 各次构建共用的目标文件、模块缓存与填充用的单元，在项目之外。
+  const work = mkdtempSync(join(tmpdir(), 'alembic-apple-work-'));
+  afterAll(() => rmSync(work, { recursive: true, force: true }));
+
+  languageContract<AppleVariant>({
+    name: 'lang-apple',
+    createAdapter: createAppleAdapter,
+    probe,
+    project: fixture,
+    // 在项目的真实路径下编译，如同 Xcode 从真实路径打开工程：单元中的路径只与 root 及其真实路径
+    // 比较（5.17 已知限制），套件经符号链接进入项目时按真实路径找到单元。
+    prepare: (root) => {
+      buildIndex(realpathSync(root), work);
+      pad(root, work, 2000);
+    },
+    readRoots: ['home'],
+    variant: { indexStore: STORE, ...DEVICE },
+    otherVariant: { indexStore: STORE, ...SIMULATOR },
+    place,
+    discovery: { allow: ['read', 'tool'], env: { HOME: '{root}/home' } },
+    tool: 'apple-index-reader',
+    resident: false,
+    traps: {
+      // 读取程序继承这两个变量时，dyld 把加载的库写进 dyld-trap.txt；构建清单被求值时留下 manifest-evaluated。
+      env: {
+        HOME: '{root}/home',
+        DYLD_PRINT_TO_FILE: '{root}/dyld-trap.txt',
+        DYLD_PRINT_LIBRARIES: '1',
+      },
+      markers: ['dyld-trap.txt', 'manifest-evaluated'],
+    },
+    unsupported: 'Legacy/util.c',
+    excluded: 'App/SimulatorOnly.swift',
+    excludedGap: 'index-missing',
+    spans: [
+      { file: 'App/Main.swift', line: 4, column: 30, endColumn: 37, role: 'call' },
+      { file: 'App/Main.swift', line: 5, column: 17, endColumn: 23, role: 'construct' },
+      { file: 'App/Shapes.swift', line: 1, column: 7, endColumn: 12, role: 'import' },
+      { file: 'App/Shapes.swift', line: 8, column: 15, endColumn: 20, role: 'base' },
+    ],
+    lines: {
+      file: 'App/Consumer.m',
+      bytes: LINE_BYTES,
+      spans: [
+        readKeyAt(2, (LINES[1] as string).indexOf('readKey')),
+        readKeyAt(3, (LINES[2] as string).indexOf('readKey')),
+        readKeyAt(3, (LINES[2] as string).lastIndexOf('readKey')),
+      ],
+    },
+    change: {
+      file: 'App/Shapes.swift',
+      text: '\nfunc addedLater() -> Int { 1 }\n',
+      name: 'addedLater()',
+    },
+    sites: {
+      union: { file: 'App/Main.swift', line: 8, column: 8 },
+      outside: { file: 'App/Main.swift', line: 7, column: 4 },
+      switched: {
+        file: 'App/Main.swift',
+        line: 9,
+        column: 8,
+        main: 'App/DeviceOnly.swift',
+        other: 'App/SimulatorOnly.swift',
+      },
+    },
+  });
+
+  describe('lang-apple 的索引规则', () => {
+    let root: string;
+    let toolchain: Toolchain;
+    let main: AnalysisResult;
+    const adapter = createAppleAdapter();
+    const files = (at = root) => digestsOf(at, ['home', '.git']);
+    const input = (patch: Partial<AnalysisInput<AppleVariant>> = {}) => ({
+      root,
+      files: files(patch.root ?? root),
+      readRoots: [join(patch.root ?? root, 'home')],
+      variant: place({ indexStore: STORE, ...DEVICE }, patch.root ?? root),
+      toolchain,
+      privateDir: work,
+      signal: AbortSignal.timeout(60_000),
+      ...patch,
+    });
+    const copy = () => {
+      const dir = mkdtempSync(join(work, 'project-'));
+      cpSync(fixture, dir, { recursive: true });
+      buildIndex(dir, work);
+      return dir;
+    };
+    const gaps = (result: AnalysisResult) =>
+      Object.fromEntries(result.coverage.map((c) => [c.path, c.gap ?? null]));
+    const at = (result: AnalysisResult, file: string, line: number, column: number) =>
+      result.occurrences.filter(
+        (o) => o.file === file && o.span.startLine === line && o.span.startColumn === column
+      );
+    const keys = (result: AnalysisResult, file: string) =>
+      result.declarations.filter((d) => d.file === file).map((d) => `${d.key} ${d.kind} ${d.body}`);
+
+    beforeAll(async () => {
+      root = copy();
+      const found = await probe({
+        root,
+        allow: ['read'],
+        env: {},
+        signal: AbortSignal.timeout(60_000),
+      });
+      toolchain = found.toolchains[0] as Toolchain;
+      main = await adapter.analyze(input());
+    }, 60_000);
+    afterAll(() => adapter.close());
+
+    test('LANG-10 probe：read 级找到工具链与索引库，tool 级从单元列出变体', async () => {
+      const signal = AbortSignal.timeout(60_000);
+      const env = { HOME: join(root, 'home') };
+      const found = await probe({ root, allow: ['read', 'tool'], env, signal });
+      expect(found.toolchains).toEqual([toolchain]);
+      expect(toolchain).toMatchObject({
+        id: 'xcode',
+        version: expect.stringMatching(/^\d+(\.\d+)+ \(\w+\)$/),
+        executable: expect.stringMatching(
+          /\/Toolchains\/XcodeDefault\.xctoolchain\/usr\/lib\/libIndexStore\.dylib$/
+        ),
+        digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      });
+      expect(found.variants).toEqual([
+        place({ indexStore: STORE, ...DEVICE }, root),
+        place({ indexStore: STORE, ...SIMULATOR }, root),
+      ]);
+      expect(found.missing).toEqual([]);
+      const read = await probe({ root, allow: ['read'], env, signal });
+      expect(read).toEqual({
+        toolchains: [toolchain],
+        variants: [],
+        missing: [{ reason: 'variant-mismatch', needs: 'tool' }],
+      });
+      const homeless = await probe({ root, allow: ['read', 'tool'], env: {}, signal });
+      expect(homeless.missing).toEqual([{ reason: 'index-missing' }]);
+      const absent = await probe({
+        root,
+        allow: ['read', 'tool'],
+        env: { ...env, DEVELOPER_DIR: join(work, 'no-xcode') },
+        signal,
+      });
+      expect(absent).toEqual({
+        toolchains: [],
+        variants: [],
+        missing: [{ reason: 'toolchain-missing' }],
+      });
+    });
+
+    test('LANG-7 只用与变体匹配的单元：缺单元、多个目标、头文件的宏不同各记缺口', () => {
+      expect(gaps(main)).toEqual({
+        'App/Bridging.h': null,
+        'App/Consumer.m': null,
+        'App/DeviceOnly.swift': null,
+        'App/Main.swift': null,
+        'App/Shapes.swift': null,
+        'App/SimulatorOnly.swift': 'index-missing', // 只属于模拟器
+        'App/Stores.h': null,
+        'App/Stores.m': null,
+        'Flags/Flags.h': 'variant-mismatch', // 两个单元按不同的宏编译
+        'Flags/FlagsA.m': null,
+        'Flags/FlagsB.m': null,
+        'Legacy/util.c': 'unsupported-language',
+        'Package.swift': 'index-missing',
+        'README.md': 'unsupported-language',
+        'Shared/Shared.swift': 'variant-mismatch', // 同时编进 App 与 Widget
+        'Tests/AppTests.swift': 'index-missing',
+        'Widget/Widget.swift': null,
+      });
+      // 没有符号的桥接头只有 module 声明。
+      expect(keys(main, 'App/Bridging.h')).toEqual(['App/Bridging.h module false']);
+    });
+
+    test('LANG-4 声明与键：扩展、类别、类扩展、重复的限定名与实现体', () => {
+      expect(keys(main, 'App/Shapes.swift')).toEqual([
+        'App/Shapes.swift module true',
+        'App/Shapes.swift#Shape interface true',
+        'App/Shapes.swift#Shape.sides property false',
+        'App/Shapes.swift#Shape.area() method false',
+        'App/Shapes.swift#Square struct true',
+        'App/Shapes.swift#Square.side property true',
+        'App/Shapes.swift#Square.sides property true',
+        'App/Shapes.swift#Square.area() method true',
+        'App/Shapes.swift#Circle class true',
+        'App/Shapes.swift#Circle.radius property true',
+        'App/Shapes.swift#Circle.init(radius:) constructor true',
+        'App/Shapes.swift#Circle.sides property true',
+        'App/Shapes.swift#Circle.area() method true',
+        'App/Shapes.swift#Circle.subscript(_:) method true',
+        'App/Shapes.swift#Circle.+(_:_:) method true',
+        'App/Shapes.swift#Circle~2 class true',
+        'App/Shapes.swift#Circle.doubled() method true',
+        'App/Shapes.swift#Mode enum true',
+        'App/Shapes.swift#Mode.on property true',
+        'App/Shapes.swift#Mode.off(reason:) property true',
+        'App/Shapes.swift#Doubler struct true',
+        'App/Shapes.swift#Doubler.callAsFunction(_:) method true',
+        'App/Shapes.swift#default() function true',
+      ]);
+      expect(keys(main, 'App/Stores.m')).toEqual([
+        'App/Stores.m module true',
+        'App/Stores.m#Store class false', // 类扩展在索引中没有名字，取类名
+        'App/Stores.m#Store.hidden method false',
+        'App/Stores.m#Store~2 class true',
+        'App/Stores.m#Store.readKey method true',
+        'App/Stores.m#Store.saveKey:value: method true',
+        'App/Stores.m#Store.hidden~2 method true',
+        'App/Stores.m#Extra class true', // 类别取类别名
+        'App/Stores.m#Extra.extra method true',
+        'App/Stores.m#LocalStore class true',
+        'App/Stores.m#LocalStore.load method true',
+        'App/Stores.m#activeStore function true',
+      ]);
+      const extension = main.declarations.find(
+        (d) => d.key === 'App/Shapes.swift#Circle.doubled()'
+      );
+      expect(extension?.container).toBe('App/Shapes.swift#Circle~2');
+    });
+
+    test('LANG-4 出现：目标、隐式构造器、动态派发与接收者、包围的声明', () => {
+      const one = (file: string, line: number, column: number) =>
+        at(main, file, line, column)[0] as Occurrence;
+      // 成员逐一构造器是隐式声明，以所属的类型为目标。
+      expect(one('App/Main.swift', 11, 8)).toMatchObject({
+        role: 'construct',
+        targets: ['App/Shapes.swift#Square'],
+        from: 'App/Main.swift#run(shape:store:)',
+      });
+      expect(one('App/Main.swift', 13, 17)).toMatchObject({
+        role: 'call',
+        targets: ['App/Shapes.swift#Shape.area()'],
+        dynamic: true,
+        receiver: 'Shape',
+      });
+      // 对 id 发消息：动态派发，没有接收者类型。
+      const load = one('App/Consumer.m', 4, 13);
+      expect(load).toMatchObject({
+        role: 'call',
+        targets: ['App/Stores.h#Loader.load'],
+        dynamic: true,
+      });
+      expect(load.receiver).toBeUndefined();
+      expect(one('App/Main.swift', 7, 26)).toMatchObject({
+        role: 'call',
+        targets: ['App/Shapes.swift#Doubler.callAsFunction(_:)'],
+        span: { startLine: 7, startColumn: 26, endLine: 7, endColumn: 27 },
+      });
+      // 类的继承与协议的遵循都是 base。
+      expect(one('App/Stores.h', 16, 24)).toMatchObject({
+        role: 'base',
+        targets: ['App/Stores.h#Store', 'App/Stores.m#Store~2'],
+        from: 'App/Stores.h#LocalStore',
+      });
+      expect(one('App/Stores.h', 16, 31)).toMatchObject({
+        role: 'base',
+        targets: ['App/Stores.h#Loader'],
+        from: 'App/Stores.h#LocalStore',
+      });
+    });
+
+    test('LANG-4 只读 files 中文件的记录，看不到 files 之外同一 USR 的声明：targets 非空时不带 unresolved', async () => {
+      // 同一个 C 函数在 files 中的头文件与 files 之外（home/ 下）的头文件中各声明一次。
+      const dir = mkdtempSync(join(work, 'outside-'));
+      const outside = join('home', 'Vendor', 'Out.h');
+      const sources = {
+        'V/In.h': 'int shared(void);\n',
+        [outside]: 'int shared(void);\n',
+        'V/Use.m': `#import "In.h"\n#import "../${outside}"\nint use(void) { return shared(); }\n`,
+      };
+      for (const [path, text] of Object.entries(sources)) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), text);
+      }
+      buildIndex(dir, work, [{ module: 'V', variants: ['device'], clang: [{ file: 'V/Use.m' }] }]);
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({ 'V/In.h': null, 'V/Use.m': null });
+      const [call, ...rest] = at(result, 'V/Use.m', 3, 23);
+      expect(rest).toEqual([]);
+      expect(call).toMatchObject({ role: 'call', targets: ['V/In.h#shared'] });
+      expect(call?.unresolved).toBeUndefined();
+    }, 60_000);
+
+    test('LANG-7 位置上不是该符号的名字时记 index-stale，不输出记录', async () => {
+      // 改动保持长度并把修改时间改回原值，只有名字核对能发现（如切换分支后时间回退）。
+      const cases: [string, string, string][] = [
+        ['App/Shapes.swift', 'import Swift', 'import Swifx'], // 模块
+        ['App/Shapes.swift', 'protocol Shape {', 'protocol Shapx {'], // 协议
+        ['App/Shapes.swift', 'func area() -> Int { side', 'func aria() -> Int { side'], // 方法
+        ['App/Shapes.swift', 'init(radius: Int)', 'inix(radius: Int)'], // 构造器
+        ['App/Shapes.swift', 'subscript(scale', 'subscripx(scale'], // 下标的定义
+        ['App/Shapes.swift', 'static func + (', 'static func - ('], // 运算符
+        ['App/Shapes.swift', 'extension Circle {', 'extension Circlx {'], // 扩展
+        ['App/Shapes.swift', 'off(reason: Int)', 'oxf(reason: Int)'], // 枚举成员
+        ['App/Shapes.swift', 'func callAsFunction(', 'func callAsFunctiox('], // callAsFunction 的定义
+        ['App/Shapes.swift', '`default`', '`defaulx`'], // 反引号括起的名字
+        ['App/Main.swift', 'Circle(radius: 2)', 'Circlx(radius: 2)'], // 构造
+        ['App/Main.swift', 'Square(side: 1)', 'Squarx(side: 1)'], // 隐式构造器
+        ['App/Main.swift', 'twice(n)', 'twice[n]'], // callAsFunction 的调用
+        ['App/Stores.m', '@interface Store ()', '@interface Stxre ()'], // 类扩展
+        ['App/Stores.m', '- (int)readKey {', '- (int)readKex {'], // 选择子
+        ['App/Stores.m', '@implementation Store (Extra)', '@implementation Store (Extrx)'], // 类别
+        ['App/Consumer.m', '[unknown load]', '[unknown loax]'], // 消息
+      ];
+      for (const [file, from, to] of cases) {
+        const path = join(root, file);
+        const original = readFileSync(path);
+        const { atime, mtime } = statSync(path);
+        writeFileSync(path, original.toString('utf8').replace(from, to));
+        utimesSync(path, atime, mtime);
+        try {
+          const result = await adapter.analyze(input());
+          expect(gaps(result)[file], `${file}: ${to}`).toBe('index-stale');
+          expect(result.occurrences.filter((o) => o.file === file)).toEqual([]);
+        } finally {
+          writeFileSync(path, original);
+          utimesSync(path, atime, mtime);
+        }
+      }
+      expect(await adapter.analyze(input())).toEqual(main);
+    }, 60_000);
+
+    test('LANG-7 源文件比单元新时记 index-stale，重新编译之后恢复', async () => {
+      const dir = copy();
+      const path = join(dir, 'App/Shapes.swift');
+      utimesSync(path, new Date(), new Date());
+      const stale = await adapter.analyze(input({ root: dir }));
+      expect(gaps(stale)['App/Shapes.swift']).toBe('index-stale');
+      buildIndex(dir, work);
+      const rebuilt = await adapter.analyze(input({ root: dir }));
+      expect(gaps(rebuilt)['App/Shapes.swift']).toBeNull();
+    }, 60_000);
+
+    test('LANG-7 记录损坏、缺失或换成 FIFO 时，用到它的文件记 index-stale，读取不阻塞', async () => {
+      const record = main.reads.find((r) => /\/records\/..\/Main\.swift-/.test(r.path));
+      expect(record).toBeDefined();
+      const path = join(root, (record as FileDigest).path);
+      const original = readFileSync(path);
+      const variants: [string, () => void][] = [
+        ['corrupt', () => writeFileSync(path, original.subarray(0, original.length >> 1))],
+        ['missing', () => rmSync(path)],
+        [
+          'fifo',
+          () => {
+            rmSync(path);
+            execFileSync('mkfifo', [path]);
+          },
+        ],
+      ];
+      for (const [label, damage] of variants) {
+        damage();
+        try {
+          const result = await adapter.analyze(input());
+          expect(gaps(result)['App/Main.swift'], label).toBe('index-stale');
+        } finally {
+          rmSync(path, { force: true });
+          writeFileSync(path, original);
+        }
+      }
+    }, 60_000);
+
+    test('LANG-6 reads 只取决于索引与 files 的路径；files 与 scope 的顺序不影响结果', async () => {
+      const changed = files().map((f) =>
+        f.path === 'App/Main.swift' ? { path: f.path, digest: sha256('x') } : f
+      );
+      const result = await adapter.analyze(input({ files: changed }));
+      expect(gaps(result)['App/Main.swift']).toBe('input-changed');
+      expect(result.reads).toEqual(main.reads);
+      const scoped = await adapter.analyze(input({ scope: ['App/Main.swift', 'App/Stores.m'] }));
+      const shuffled = await adapter.analyze(
+        input({ files: files().reverse(), scope: ['App/Stores.m', 'App/Main.swift'] })
+      );
+      expect(shuffled).toEqual(scoped);
+    });
+
+    test('LANG-1 输入错误抛 TypeError：NUL、孤立代理项、重复的 scope、摘要格式、索引库不在 readRoots 中', async () => {
+      const digest = sha256('');
+      const bad: Partial<AnalysisInput<AppleVariant>>[] = [
+        { files: [...files(), { path: 'a\0.swift', digest }] },
+        { files: [...files(), { path: '\uD800.swift', digest }] },
+        { scope: ['App/Main.swift', 'App/Main.swift'] },
+        { files: [{ path: 'App/Main.swift', digest: 'XYZ' as `sha256:${string}` }] },
+        { readRoots: [] },
+      ];
+      for (const patch of bad) {
+        await expect(adapter.analyze(input(patch))).rejects.toThrow(TypeError);
+      }
+    });
+
+    test('LANG-5 列按 UTF-16 码元，行只按 LF 分，开头的 BOM 不计；LANG-4 键中的名字与路径转义', async () => {
+      const dir = mkdtempSync(join(work, 'extra-'));
+      mkdirSync(join(dir, 'Extra'));
+      // BOM 与 CRLF；clang 把单独的 CR 算作换行，LANG-5 不算。
+      writeFileSync(
+        join(dir, 'Extra/Marks.swift'),
+        '﻿func marked() -> Int { 1 }\r\nfunc useMarked() -> Int { marked() }\r\n'
+      );
+      const lone = 'int lone(void) { return 1; }\rint useLone(void) { return lone(); }\n';
+      writeFileSync(join(dir, 'Extra/Lone.m'), lone);
+      writeFileSync(
+        join(dir, 'Extra/Odd#%.swift'),
+        'infix operator .%~\nstruct Odd {\n    static func .%~ (lhs: Odd, rhs: Odd) -> Odd { lhs }\n}\nfunc useOdd() -> Odd { Odd() .%~ Odd() }\n'
+      );
+      const targets: IndexTarget[] = [
+        {
+          module: 'Extra',
+          variants: ['device'],
+          swift: ['Extra/Marks.swift', 'Extra/Odd#%.swift'],
+        },
+        { module: 'Extra', variants: ['device'], clang: [{ file: 'Extra/Lone.m' }] },
+      ];
+      buildIndex(dir, work, targets);
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(new Set(result.coverage.map((c) => c.gap))).toEqual(new Set([undefined]));
+      const span = (line: number, start: number, end: number) => ({
+        startLine: line,
+        startColumn: start,
+        endLine: line,
+        endColumn: end,
+      });
+      const declared = (key: string) => result.declarations.find((d) => d.key === key)?.span;
+      expect(declared('Extra/Marks.swift#marked()')).toEqual(span(1, 5, 11));
+      expect(at(result, 'Extra/Marks.swift', 2, 26)[0]?.span).toEqual(span(2, 26, 32));
+      const column = lone.indexOf('lone()');
+      expect(declared('Extra/Lone.m#useLone')).toEqual(
+        span(1, lone.indexOf('useLone'), lone.indexOf('useLone') + 7)
+      );
+      expect(at(result, 'Extra/Lone.m', 1, column)[0]).toMatchObject({
+        role: 'call',
+        span: span(1, column, column + 4),
+        targets: ['Extra/Lone.m#lone'],
+      });
+      expect(result.declarations.map((d) => d.key)).toContain('Extra/Odd%23%25.swift');
+      const operator = 'Extra/Odd%23%25.swift#Odd.%2E%25%7E(_:_:)';
+      expect(declared(operator)).toEqual(span(3, 16, 19));
+      expect(at(result, 'Extra/Odd#%.swift', 5, 29)[0]).toMatchObject({
+        role: 'call',
+        targets: [operator],
+      });
+    }, 60_000);
+
+    test('LANG-7 切换 Git 分支后不输出过期的位置，修改时间回退也一样', async () => {
+      const dir = copy();
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: dir,
+          stdio: 'pipe',
+          env: {
+            ...process.env,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_AUTHOR_NAME: 't',
+            GIT_AUTHOR_EMAIL: 't@localhost',
+            GIT_COMMITTER_NAME: 't',
+            GIT_COMMITTER_EMAIL: 't@localhost',
+          },
+        });
+      writeFileSync(join(dir, '.gitignore'), 'home/\n');
+      git('init', '-q', '-b', 'main');
+      git('add', '-A');
+      git('commit', '-q', '-m', 'main');
+      git('checkout', '-q', '-b', 'moved');
+      const shapes = join(dir, 'App/Shapes.swift');
+      writeFileSync(shapes, `// moved\n// moved\n${readFileSync(shapes, 'utf8')}`);
+      git('commit', '-q', '-am', 'moved');
+      const analyze = () => adapter.analyze(input({ root: dir }));
+      const fresh = await analyze();
+      expect(gaps(fresh)['App/Shapes.swift']).toBe('index-stale'); // 本分支改过之后还没有编译
+      buildIndex(dir, work);
+      const moved = await analyze();
+      expect(gaps(moved)['App/Shapes.swift']).toBeNull();
+      expect(
+        moved.declarations.find((d) => d.key === 'App/Shapes.swift#Circle')?.span.startLine
+      ).toBe(16);
+      git('checkout', '-q', 'main');
+      expect(gaps(await analyze())['App/Shapes.swift']).toBe('index-stale');
+      // 修改时间回退到单元之前：名字核对发现位置对不上。
+      const old = new Date(Date.now() - 86_400_000);
+      utimesSync(shapes, old, old);
+      const rolledBack = await analyze();
+      expect(gaps(rolledBack)['App/Shapes.swift']).toBe('index-stale');
+      expect(rolledBack.declarations.filter((d) => d.file === 'App/Shapes.swift')).toEqual([]);
+    }, 60_000);
+  });
+}
