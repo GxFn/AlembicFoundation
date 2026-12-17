@@ -1,11 +1,20 @@
 // lang-apple 的读取程序（架构 5.17“lang-apple 的约定”中的“进程”，含 LANG-8、LANG-9）：取消、关闭与崩溃时
 // 都先结束读取程序、等它退出再兑现或拒绝；宿主退出后读取程序自行退出。标题中的 LANG-8 只留给契约套件，
 // tests/scripts.test.ts 用它确认套件中的标题被计入。
-// 测试用 diagnostics_channel 截住读取程序的 ChildProcess，并可用 SIGSTOP 让它停住：不被结束就永远不会退出。
+// 测试用 diagnostics_channel 截住读取程序的 ChildProcess，并可用 SIGSTOP 让它停住：不被结束就永远不会退出；
+// 也可以在它输出到某处时替换索引文件（LANG-7 读取途中被替换）。
 import { type ChildProcess, spawn } from 'node:child_process';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -27,6 +36,24 @@ function nextChild(onCreate = () => {}) {
     };
     subscribe('child_process', listener);
   });
+}
+
+// 下一个读取程序的输出中出现 marker 时，把 path 换成内容相同的新文件。宿主从这个输出块返回之前不再读
+// 管道，读取程序最多再写满管道与自己的缓冲就停住；marker 之后的输出远多于此时，换文件必然发生在读取
+// 程序核对该文件之前。宿主先开始读输出，这里的 data 监听才挂上，不会抢走输出。
+async function replaceAt(marker: string, path: () => string) {
+  const child = await nextChild();
+  await once(child, 'spawn');
+  const stdout = child.stdout as NonNullable<ChildProcess['stdout']>;
+  const check = (chunk: string) => {
+    if (chunk.includes(marker)) {
+      stdout.off('data', check);
+      const target = path();
+      copyFileSync(target, `${target}.copy`);
+      renameSync(`${target}.copy`, target);
+    }
+  };
+  stdout.on('data', check);
 }
 
 // 超过时限时拒绝，避免读取程序没被结束时测试一直等下去。
@@ -177,6 +204,56 @@ if (onMacOS()) {
         await adapter.close();
       }
     });
+
+    test('LANG-7 读取途中被替换的单元与记录不可用：输出它们的依赖与出现时被替换，文件记 index-stale', async () => {
+      // 单元有约 1 MB 的依赖（root 之外的头文件，路径很长），记录有约 2 MB 的出现。
+      const big = join(work, 'big');
+      const headers = join(work, 'headers', 'h'.repeat(200), 'e'.repeat(200), 'a'.repeat(200));
+      mkdirSync(headers, { recursive: true });
+      mkdirSync(join(big, 'B'), { recursive: true });
+      const name = `f${'n'.repeat(200)}`;
+      const includes = Array.from({ length: 1500 }, (_, i) => {
+        writeFileSync(join(headers, `h${i}.h`), '');
+        return `#include "${join(headers, `h${i}.h`)}"\n`;
+      });
+      const calls = Array.from({ length: 2500 }, () => `  ${name}();\n`);
+      writeFileSync(
+        join(big, 'B/Big.m'),
+        `${includes.join('')}void ${name}(void) {}\nvoid c${name}(void) {\n${calls.join('')}}\n`
+      );
+      buildIndex(big, work, [{ module: 'B', variants: ['device'], clang: [{ file: 'B/Big.m' }] }]);
+      const store = join(big, STORE);
+      const only = (dir: string) => readdirSync(dir).filter((n) => !n.startsWith('.'));
+      const unit = () => join(store, 'v5/units', only(join(store, 'v5/units'))[0] as string);
+      const record = () => {
+        const records = join(store, 'v5/records');
+        const bucket = join(records, only(records)[0] as string);
+        return join(bucket, only(bucket)[0] as string);
+      };
+      const adapter = createAppleAdapter();
+      const analyze = () =>
+        adapter.analyze(
+          input({
+            root: big,
+            files: digestsOf(big, ['home']),
+            readRoots: [join(big, 'home')],
+            variant: { indexStore: store, ...DEVICE },
+          })
+        );
+      const gapOf = (r: AnalysisResult) => r.coverage.find((c) => c.path === 'B/Big.m')?.gap;
+      expect(gapOf(await analyze())).toBeUndefined();
+      for (const [marker, path] of [
+        ['["D"', unit],
+        ['["O"', record],
+      ] as const) {
+        const replaced = replaceAt(marker, path);
+        const result = await within(analyze(), 60_000);
+        await replaced;
+        expect(gapOf(result), marker).toBe('index-stale');
+      }
+      expect(gapOf(await analyze())).toBeUndefined();
+      await adapter.close();
+    }, 120_000);
 
     test('LANG-9 不启动读取程序的路径也检查 signal 与关闭：工具链不符、root 不存在、probe', async () => {
       const reason = new Error('early');
