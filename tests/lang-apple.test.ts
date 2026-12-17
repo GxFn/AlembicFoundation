@@ -3,6 +3,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -10,6 +11,8 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -142,7 +145,7 @@ if (onMacOS()) {
     const files = (at = root) => digestsOf(at, ['home', '.git']);
     const input = (patch: Partial<AnalysisInput<AppleVariant>> = {}) => ({
       root,
-      files: files(patch.root ?? root),
+      files: patch.files ?? files(patch.root ?? root),
       readRoots: [join(patch.root ?? root, 'home')],
       variant: place({ indexStore: STORE, ...DEVICE }, patch.root ?? root),
       toolchain,
@@ -541,19 +544,111 @@ if (onMacOS()) {
       expect(shuffled).toEqual(scoped);
     });
 
-    test('LANG-1 输入错误抛 TypeError：NUL、孤立代理项、重复的 scope、摘要格式、索引库不在 readRoots 中', async () => {
+    test('LANG-1 输入错误抛 TypeError：NUL、孤立代理项、重复的文件与 scope、scope 不在 files 中、摘要格式、索引库不规范或不在 readRoots 中', async () => {
       const digest = sha256('');
+      const store = join(root, STORE);
+      mkdirSync(join(root, 'elsewhere'), { recursive: true });
       const bad: Partial<AnalysisInput<AppleVariant>>[] = [
         { files: [...files(), { path: 'a\0.swift', digest }] },
         { files: [...files(), { path: '\uD800.swift', digest }] },
+        { files: [...files(), ...files().slice(0, 1)] },
         { scope: ['App/Main.swift', 'App/Main.swift'] },
+        { scope: ['App/Missing.swift'] },
         { files: [{ path: 'App/Main.swift', digest: 'XYZ' as `sha256:${string}` }] },
         { readRoots: [] },
+        // 字面上在 readRoots 之内，实际在它之外。
+        {
+          readRoots: [join(root, 'elsewhere')],
+          variant: { indexStore: `${root}/elsewhere/../${STORE}`, ...DEVICE },
+        },
+        // 不是 path.resolve 的结果，或以 / 结尾。
+        { variant: { indexStore: `${store}/`, ...DEVICE } },
+        { variant: { indexStore: store.replace('Library', './Library'), ...DEVICE } },
+        { readRoots: ['/'], variant: { indexStore: '/', ...DEVICE } },
+        { readRoots: [`${root}/ho`] },
       ];
       for (const patch of bad) {
         await expect(adapter.analyze(input(patch))).rejects.toThrow(TypeError);
       }
+      // readRoots 是 / 或带结尾的 / 时按整段比较。
+      for (const readRoots of [['/'], [`${root}/home/`]]) {
+        expect(gaps(await adapter.analyze(input({ readRoots })))['App/Main.swift']).toBeNull();
+      }
     });
+
+    test('LANG-5 读不到的文件记 input-changed：权限为 000 的文件、所在目录没有搜索权限；超过字符串上限的记 too-large', async () => {
+      const dir = project(
+        {
+          'P/Open.swift': 'func open() -> Int { 1 }\n',
+          'P/Locked.swift': 'func locked() -> Int { 1 }\n',
+          'P/Closed/Inner.swift': 'func inner() -> Int { 1 }\n',
+        },
+        [
+          {
+            module: 'P',
+            variants: ['device'],
+            swift: ['P/Open.swift', 'P/Locked.swift', 'P/Closed/Inner.swift'],
+          },
+        ]
+      );
+      const listed = files(dir);
+      // 稀疏文件：大小超过上限，读取之前就按大小拒绝，摘要不必相符。
+      writeFileSync(join(dir, 'P/Huge.swift'), '');
+      truncateSync(join(dir, 'P/Huge.swift'), 600 * 2 ** 20);
+      chmodSync(join(dir, 'P/Locked.swift'), 0o000);
+      chmodSync(join(dir, 'P/Closed'), 0o600);
+      try {
+        const result = await adapter.analyze(
+          input({ root: dir, files: [...listed, { path: 'P/Huge.swift', digest: sha256('') }] })
+        );
+        expect(gaps(result)).toEqual({
+          'P/Closed/Inner.swift': 'input-changed',
+          'P/Huge.swift': 'too-large',
+          'P/Locked.swift': 'input-changed',
+          'P/Open.swift': null,
+        });
+      } finally {
+        chmodSync(join(dir, 'P/Locked.swift'), 0o644);
+        chmodSync(join(dir, 'P/Closed'), 0o755);
+      }
+    }, 60_000);
+
+    test('LANG-7 磁盘与索引中是 NFD 的文件名、files 给出 NFC 写法时照常匹配单元，结果用 files 中的写法', async () => {
+      const nfd = 'N/Cafe\u0301.swift';
+      const nfc = nfd.normalize('NFC');
+      const dir = project(
+        { [nfd]: 'func cafe() -> Int { 1 }\nfunc useCafe() -> Int { cafe() }\n' },
+        [{ module: 'N', variants: ['device'], swift: [nfd] }]
+      );
+      const [listed] = files(dir);
+      expect(listed?.path).toBe(nfd);
+      const result = await adapter.analyze(
+        input({ root: dir, files: [{ path: nfc, digest: (listed as FileDigest).digest }] })
+      );
+      expect(gaps(result)).toEqual({ [nfc]: null });
+      expect(result.declarations.map((d) => d.key)).toEqual([
+        nfc,
+        `${nfc}#cafe()`,
+        `${nfc}#useCafe()`,
+      ]);
+      expect(result.occurrences.map((o) => [o.file, o.targets])).toEqual([
+        [nfc, [`${nfc}#cafe()`]],
+      ]);
+    }, 60_000);
+
+    test('LANG-7 root 是指向项目的符号链接时照常定位文件；LANG-6 身份不随 root 的位置改变', async () => {
+      // 索引中的路径是真实路径；调用方从符号链接进入项目。
+      const real = realpathSync(mkdtempSync(join(work, 'real-')));
+      cpSync(fixture, real, { recursive: true });
+      buildIndex(real, work);
+      const alias = join(mkdtempSync(join(work, 'alias-')), 'project');
+      symlinkSync(real, alias);
+      const viaAlias = await adapter.analyze(input({ root: alias }));
+      const viaReal = await adapter.analyze(input({ root: real }));
+      expect(gaps(viaAlias)).toEqual(gaps(main));
+      expect(viaAlias.identity).toBe(viaReal.identity);
+      expect(viaAlias.declarations).toEqual(viaReal.declarations);
+    }, 60_000);
 
     test('LANG-5 列按 UTF-16 码元，行只按 LF 分，开头的 BOM 不计；LANG-4 键中的名字与路径转义', async () => {
       const dir = mkdtempSync(join(work, 'extra-'));

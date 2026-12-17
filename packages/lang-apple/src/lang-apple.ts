@@ -4,7 +4,7 @@ import { constants as limits } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, open, readdir, readlink, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { Fault } from '@alembic/foundation/fault';
 import type {
   AnalysisInput,
@@ -35,7 +35,7 @@ import {
 } from './apple-index.js';
 
 export interface AppleVariant {
-  indexStore: string; // 派生目录中 Index.noindex/DataStore 的绝对路径，须在 readRoots 内
+  indexStore: string; // 派生目录中 Index.noindex/DataStore 的规范绝对路径，按整段在 readRoots 内
   target: string; // 去掉系统版本的目标三元组，如 arm64-apple-ios-simulator
   configuration: string; // 输出路径中 <工程>.build 之后的一段，如 Debug-iphonesimulator
 }
@@ -314,8 +314,13 @@ function copyOf(input: AnalysisInput<AppleVariant>) {
   }
   const readRoots = input.readRoots.map((r) => absolutePath(r, 'readRoots'));
   const indexStore = absolutePath(input.variant.indexStore, 'variant.indexStore');
-  if (!readRoots.some((r) => indexStore === r || indexStore.startsWith(`${r}/`))) {
-    throw new TypeError('variant.indexStore must be inside readRoots');
+  // 索引库是规范的绝对路径（没有 .、..、多余的 /），按整段落在某个 readRoots 之内。
+  const inside = (r: string) => {
+    const rest = relative(r, indexStore);
+    return rest === '' || !(rest === '..' || rest.startsWith('../') || isAbsolute(rest));
+  };
+  if (resolve(indexStore) !== indexStore || indexStore.endsWith('/') || !readRoots.some(inside)) {
+    throw new TypeError('variant.indexStore must be a normalized path inside readRoots');
   }
   const { id, version, executable, digest } = input.toolchain;
   return {
@@ -454,12 +459,14 @@ async function analyzeWith(
     }
     sources.set(path, {});
   }
-  const known = new Set(input.files.map((f) => f.path));
-  const prefixes = [...new Set([`${input.root}/`, `${root.path}/`])];
+  // 索引中的路径是编译时的写法，与 root、files 按 NFC 比较（APFS 保留文件创建时的规范化形式，
+  // 调用方可能给出另一种）；结果用 files 中的写法。
+  const known = new Map(input.files.map((f) => [f.path.normalize('NFC'), f.path]));
+  const prefixes = [`${input.root}/`, `${root.path}/`].map((p) => p.normalize('NFC'));
   const locate = (absolute: string) => {
-    const prefix = prefixes.find((p) => absolute.startsWith(p));
-    const path = prefix === undefined ? undefined : absolute.slice(prefix.length);
-    return path !== undefined && known.has(path) ? path : undefined;
+    const path = absolute.normalize('NFC');
+    const prefix = prefixes.find((p) => path.startsWith(p));
+    return prefix === undefined ? undefined : known.get(path.slice(prefix.length));
   };
   let chosen: ReturnType<typeof plan> | undefined;
   const reading = await runReader(
@@ -510,7 +517,7 @@ async function analyzeWith(
       chosen.output.delete(path);
     }
   }
-  const scope = new Set(input.scope ?? known);
+  const scope = new Set(input.scope ?? known.values());
   const found = interpret(chosen, sources, mentions, scope);
   for (const path of found.stale) {
     gaps.set(path, 'index-stale');
