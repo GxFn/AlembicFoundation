@@ -1,6 +1,14 @@
 // TypeScript 适配器：通用契约套件，加上只属于 TypeScript 的约定（架构 5.17）。
 import { constants } from 'node:buffer';
-import { cpSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -123,6 +131,26 @@ describe('@alembic/lang-typescript specifics', () => {
       expect(Object.getPrototypeOf(v)).toBe(Object.prototype);
       expect(Object.keys(v)).toEqual(['tsconfig']);
     }
+  });
+
+  test('LANG-10 variants are the tsconfig*.json under root, skipping node_modules and dot directories', async () => {
+    const dir = copy();
+    mkdirSync(join(dir, 'packages/app'), { recursive: true });
+    writeFileSync(join(dir, 'packages/app/tsconfig.build.json'), '{}');
+    writeFileSync(join(dir, 'node_modules/dep/tsconfig.json'), '{}');
+    mkdirSync(join(dir, '.cache'));
+    writeFileSync(join(dir, '.cache/tsconfig.json'), '{}');
+    const signal = AbortSignal.timeout(60_000);
+    const found = await probe({ root: dir, allow: ['read'], env: {}, signal });
+    expect(found.variants.map((v) => v.tsconfig).sort()).toEqual([
+      'packages/app/tsconfig.build.json',
+      'tsconfig.json',
+      'tsconfig.other.json',
+    ]);
+    expect(found.missing).toEqual([]);
+    const none = await probe({ root: temp(), allow: ['read'], env: {}, signal });
+    expect(none.variants).toEqual([]);
+    expect(none.missing).toEqual([{ reason: 'variant-mismatch' }]);
   });
 
   test('LANG-1 a variant tsconfig outside root is an input error', async () => {
