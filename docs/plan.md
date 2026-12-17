@@ -285,5 +285,27 @@ Core 可以导入两个包中的函数和类型，但不自行创建长寿命资
 | 2026-12-16 | language | `scope` 之外文件的声明是否输出 | 不输出。`LANG-3`、`LANG-4` 写明：出现的 `targets` 可以指向结果中没有的声明 |
 | 2026-12-16 | language | 用 TypeScript 未公开的 `ts.matchFiles` 求 `include`、`exclude` | 认可；升级 `typescript` 时须确认它仍在（5.17 已知限制、`design/language.md` 第 6 节） |
 | 2026-12-16 | language | 验收的输入怎样取 | 认可实现的取法，写进验收记录（`design/language.md` 第 7 节） |
-| 2026-12-16 | language | 行为修正没有改版本号时身份不变 | 身份计入适配器自身运行代码的摘要（本包 `dist` 下各 `.js` 文件），创建适配器时计算一次，写入 `LANG-6` |
+| 2026-12-16 | language | 行为修正没有改版本号时身份不变 | 身份计入适配器自身运行代码的摘要（本包 `dist` 下各 `.js` 文件），创建适配器时计算一次，写入 `LANG-6`（裁定修改：扩大到传递导入的本仓库模块，见下方） |
 | 2026-12-16 | language | 契约测试的标题用中文还是英文 | 中文，与仓库其余模块一致 |
+| 2026-12-16 | language | 接收者类型中的模块类型写成 root 下的绝对路径，结果随 root 的位置变化（评审 p01、p01b；Core 快照 220 处） | `LANG-6` 补写：结果不随 root 的位置变化，不含 root 与 readRoots 的绝对路径。裁定的写法是 `typeToString(type, 出现所在的节点, flags)`；实施时实测这样 Core 快照仍有 27 处、Alembic 2 处，且名字会加上限定。实现改用 `typeToTypeNode` 未公开的第 4 个参数（内部标志 `DoNotIncludeSymbolChain`），在出现的位置生成，模块写成相对出现位置的导入路径，四仓为 0；写进 5.17 已知限制。偏离裁定的写法，待复核 |
+| 2026-12-16 | language | 结果随 `files`、`scope` 的顺序变化（评审 p02、p03） | 复制输入时按路径排序 `files` 与 `scope`，子进程按这个顺序遍历，`targets` 按键排序；`LANG-6` 写明与顺序无关。只分析 `scope` 时联合成员的写法顺序可能与全量分析不同，写进 5.17 已知限制 |
+| 2026-12-16 | language | 调用之后修改输入会影响正在进行的分析 | 调用时复制输入（`LANG-6`） |
+| 2026-12-16 | language | 摘要的写法与 `/input` 不同，照搬 `/input` 的摘要时每个文件都记 `input-changed`（评审 p09） | `FileDigest` 的字段改为 `digest`，与 `/input` 同为 `sha256:` 加 64 位小写十六进制；`Toolchain.digest` 同；写法不对抛 `TypeError` |
+| 2026-12-16 | language | 拒绝或 `close()` 兑现时子进程可能还没退出（评审改坏实验 abort-no-wait、close-no-wait 存活） | 子进程退出后才移出集合；`LANG-8`、`LANG-9` 写明兑现时本适配器启动的子进程都已退出；契约套件按进程号检查，`ESRCH` 才算退出 |
+| 2026-12-16 | language | 同一轮里先 `close()` 再取消时得到 `CLOSED` 而不是取消的原因 | 取消优先：signal 已触发时一律以 `signal.reason` 拒绝（`LANG-8`） |
+| 2026-12-16 | language | 子进程无法启动（`EMFILE`）时以 `TypeError` 拒绝 | 以启动的错误原样拒绝 |
+| 2026-12-16 | language | 宿主被杀后正在分析的子进程还要运行数秒 | 子进程在读文件的回调里与文件之间查看 `process.ppid`，变了立即退出；Core 上宿主被 SIGKILL 后子进程 13 至 106 ms 内退出（不检查时 1.9 至 4.1 秒）。写进 5.17 |
+| 2026-12-16 | language | `files` 之外的 FIFO 使子进程永远阻塞（挑错） | `files` 之外的文件以 `O_NONBLOCK` 打开、`fstat` 之后再读，只读普通文件，其余视为不存在；tsconfig 因此记 `variant-mismatch`。写进 5.17 |
+| 2026-12-16 | language | 路径含 NUL 或不是良构字符串、`scope` 有重复时不报输入错误 | 抛 `TypeError`；读不到、不是普通文件或内容与摘要不符都记 `input-changed`（`LANG-5`） |
+| 2026-12-16 | language | 行列的定义（单独的 CR、U+2028、BOM、无效的 UTF-8） | `LANG-5` 写明：只有 LF 是换行（CRLF 的 CR 属于换行），开头的 BOM 不计，文件按 UTF-8 解码、无效字节换成 U+FFFD；TypeScript 适配器自己计算行列 |
+| 2026-12-16 | language | 下标不是字面量的调用给出了目标 | 按 5.17 原文：`targets` 为空，记 `no-target` |
+| 2026-12-16 | language | 递归遍历在长表达式上栈溢出；遍历失败的文件留下按需声明 | 遍历用显式的栈；按需声明遍历成功后才并入；5.17 写明 `targets` 可以指向结果中没有的声明的三种情形；不输出记录的文件中的目标照常有键、不记 `outside-input`；TypeScript 自身在极深嵌套上的溢出深度写进已知限制 |
+| 2026-12-16 | language | 没有返回类型时 `signature` 止于参数后注释里的右括号 | 用右括号记号的结束位置 |
+| 2026-12-16 | language | 名字含 `~`、`.`、`#` 等字符时键与重载、嵌套的键相同 | 名字中的 `%`、`#`、`.`、`~`、`@` 写成 `%25`、`%23`、`%2E`、`%7E`、`%40`，孤立代理项写成 `%uD800` 的形式；路径中的 `%`、`#` 同样转义。键的写法移到 5.17 的公共部分，`lang-apple` 同样适用 |
+| 2026-12-16 | language | `export =` 导出的实体 `exported` 为假 | 算导出 |
+| 2026-12-16 | language | 经 readRoots 中的工作区链接到达 `files` 中的文件时读不到（评审 O2） | 按 `files` 中的那个文件对待：用核对过摘要的内容，不记入 `reads`；monorepo 的跨包关系由此可用 |
+| 2026-12-16 | language | root 下有一个没有权限的目录时整个 `probe()` 失败 | 跳过 `EACCES`、`EPERM` 的目录，其他错误原样抛出：分析同样读不了其中的文件，跳过不会丢掉可用的变体。写进 5.17 |
+| 2026-12-16 | language | 空闲子进程被外部终止、tsconfig 的 `references`、构造的目标、子进程的资源与宿主要求没有写明 | 只改文档（5.17）：前者全部记 `tool-failed`；`references` 被忽略；构造的目标可能是基类的构造函数；子进程的堆与栈用 Node 默认值；宿主必须是 Node 本身，Electron、VS Code 扩展宿主、Node SEA 在 M7 改接时按宿主确认 |
+| 2026-12-16 | language | 运行代码的摘要不含子进程加载的其他包（`/input` 的实现） | 扩大到本包 `dist` 下各 `.js` 文件经相对路径与 `@alembic` 包名传递导入的模块；只取内容摘要并排序，与安装位置无关（`LANG-6`、5.17）。同时认可：`LANG-6` 保留 `scope` 与固定顺序；契约套件对 subject 的两项新要求；多次启动子进程的测试时限 60 秒 |
+| 2026-12-16 | language | 评审中存活的改坏实验 | 补测试（角色、`declare` 的 `body`、`extends` 出错、越界读取、遍历失败、语法树缓存与编译设置）；移到当前代码后，除只影响内存的 ast-cache-not-pruned 外都被杀 |
+| 2026-12-16 | language | 子进程的回复是否校验 | 不校验：子进程是本包自己的代码（AGENTS.md 第 3 条） |
