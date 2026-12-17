@@ -463,6 +463,7 @@ async function analyze(request: Request): Promise<Reply> {
   const used = new Set<string>();
   const parseFailed = new Set<string>();
   const programText = (path: string) => {
+    orphaned();
     if (texts.has(path) || listed.has(path)) {
       return texts.get(path);
     }
@@ -928,6 +929,7 @@ async function analyze(request: Request): Promise<Reply> {
   const emitted = request.scope ?? request.files.map((f) => f.path);
   for (const path of emitted) {
     const file = fileOf.get(path);
+    orphaned();
     if (file !== undefined) {
       try {
         walk(file, path);
@@ -954,6 +956,15 @@ async function analyze(request: Request): Promise<Reply> {
     (a, b) => order(a.file, b.file) || bySpan(a.span, b.span) || order(a.role, b.role)
   );
   return reply(declarations, occurrences, new Set(emitted));
+}
+
+// 5.17：宿主死亡后没有人接收结果。创建程序与遍历文件都是同步的，处理不了 IPC 断开的事件，
+// 所以在读文件的回调里与文件之间查看父进程是否变了（被系统收养），变了就立即退出。
+const parent = process.ppid;
+function orphaned() {
+  if (process.ppid !== parent) {
+    process.exit();
+  }
 }
 
 process.on('message', (request) => {
