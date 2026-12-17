@@ -366,7 +366,7 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 - `SQL-1` 只读打开时，文件不存在则失败且不创建任何文件，连接不会改动数据库文件（临时表不属于数据库文件）。可写打开且 `create` 为假时，文件不存在同样失败且不创建，判断与打开之间没有时间差。`readOnly` 表示打开时请求的模式。`path` 永远按文件路径解释，`file:` 开头的路径也按普通文件名处理，`':memory:'` 保持原义；`backup()` 的目标路径同样按文件路径解释。
 - `SQL-2` 打开成功后，外键约束、锁等待时间和日志模式均已生效。打开途中任一步失败，连接先关闭再抛错。`':memory:'` 的日志模式固定为 `memory`，`journalMode` 不起作用。
 - `SQL-3` `run()` 的 `lastInsertRowid` 总是 bigint，`changes` 总是 number。写入已生效时，`run()` 不因行号过大而抛错。
-- `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。
+- `SQL-4` 读取默认返回 number，超出安全整数时抛错。`bigints` 返回 bigint，`arrays` 按列顺序返回数组。不用 `arrays` 时，`get()` 与 `all()` 返回 node:sqlite 的行对象，不复制：原型为 `null`，键是结果列名。列名由调用方的 SQL 决定，可能与 `Object.prototype` 上的名字相同，例如 `constructor`、`hasOwnProperty`、`__proto__`；原型为 `null`，这样的列名不会与 `Object.prototype` 上的名字冲突，都能原样读出。
 - `SQL-5` `atomic()` 最外层使用 `BEGIN IMMEDIATE`，嵌套使用保存点。内层抛错只撤销内层，外层回滚撤销全部。在 `exec()` 自行开启的事务中调用最外层 `atomic()` 抛 `TypeError`：`atomic()` 是唯一的写事务入口，读快照用 `read()`。
 - `SQL-6` 回调返回 Promise 时回滚并抛 `TypeError`。签名在类型上拒绝这样的回调；被丢弃的 Promise 之后执行的语句不在事务内，属于调用方错误。
 - `SQL-7` 回调抛错且事务仍在时，回滚并原样抛出该错误；事务已被结束的，按 `SQL-9` 处理。

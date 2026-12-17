@@ -149,7 +149,7 @@
         "SQL-1": "只读或不创建时文件不存在则失败且不建文件，判断与打开无时间差，只读连接不改动数据库文件，readOnly 表示请求的模式，path 与备份目标永远按文件路径解释，file: 开头也按普通文件名，':memory:' 保持原义",
         "SQL-2": "打开后外键、锁等待和日志模式已生效，打开途中失败先关闭连接再抛错，:memory: 的日志模式固定为 memory",
         "SQL-3": "run 的 lastInsertRowid 总是 bigint、changes 总是 number，写入生效后不因行号过大抛错",
-        "SQL-4": "读取默认 number 且超出安全整数抛错，bigints 返回 bigint，arrays 按列顺序返回数组",
+        "SQL-4": "读取默认 number 且超出安全整数抛错，bigints 返回 bigint，arrays 按列顺序返回数组；不用 arrays 时 get 与 all 返回原型为 null、键为结果列名的 node:sqlite 行对象，与 Object.prototype 同名的列也原样读出",
         "SQL-5": "最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部，exec 开启的事务中调用最外层 atomic 抛 TypeError",
         "SQL-6": "回调返回 Promise 时回滚并抛 TypeError，签名在类型上拒绝这样的回调",
         "SQL-7": "回调抛错且事务仍在时回滚并原样抛出该错误，事务已被结束的按 SQL-9 处理",

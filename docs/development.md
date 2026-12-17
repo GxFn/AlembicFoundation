@@ -62,7 +62,7 @@ Claude Code 可直接使用 `.claude/agents/` 中的 `researcher`、`reviewer`�
 - 取消统一用 `signal`，超时也用它表达，不另设 `timeoutMs`。取消时以 `signal.reason` 拒绝。
 - 返回 Promise 的函数和方法不同步抛错，参数不合法也以拒绝报告。
 - 持有资源的对象都有 `close(): Promise<void>`，可等待、可重复调用。
-- 返回给调用方的对象是普通对象：原型为 `Object.prototype`，只含签名中的字段。node:sqlite 的行对象原型为 `null`，调用它的 `hasOwnProperty`、放进模板字符串、传给 `String()` 都会抛错，不能直接返回。
+- 字段由签名规定的返回对象是普通对象：原型为 `Object.prototype`，只含签名中的字段。键由调用方的 SQL 决定的行对象（`/sqlite` 的 `Statement`）保持原型为 `null`：列名是任意数据，可能是 `constructor`、`hasOwnProperty`、`__proto__`，原型为 `null` 才不会与 `Object.prototype` 上的名字冲突（`SQL-4`）。其他模块不得把这种行对象直接交给调用方：调用它的 `hasOwnProperty`、把它放进模板字符串、传给 `String()` 都会抛错。
 - 返回的 `Uint8Array` 独占自己的 `ArrayBuffer`，不引用 Buffer 池或更大的读取块：结构化克隆和长期保存时不会带出、占住别的数据。
 - 用作标识、键或词元并存入 SQLite 的字符串，在入口要求良构（`isWellFormed()`），否则抛 `TypeError`。node:sqlite 会把孤立代理项换成 U+FFFD，不同的值会变成同一个。经 `JSON.stringify` 保存的文本会被转义，不受影响。
 - 类型如实表达运行时的要求：必须同步的回调在类型上拒绝返回 Promise，经过 JSON 保存的值在类型上限定为 JSON 值。

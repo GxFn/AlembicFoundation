@@ -212,6 +212,23 @@ describe('sqlite', () => {
     expect(write.get('c')).toEqual({ id: 3 });
   });
 
+  test('SQL-4 get 与 all 返回原型为 null 的行对象，与 Object.prototype 同名的列原样读出', () => {
+    const connection = open();
+    const statement = connection.prepare(
+      'SELECT 1 AS "constructor", 2 AS "hasOwnProperty", 3 AS "__proto__", 4 AS "toString"'
+    );
+    for (const row of [statement.get()!, statement.all()[0]!]) {
+      expect(Object.getPrototypeOf(row)).toBeNull();
+      // 逐个赋值复制进普通对象（如 Object.assign）时，__proto__ 列会触发 Object.prototype 上的设置器而丢失。
+      expect(Object.entries(row)).toEqual([
+        ['constructor', 1],
+        ['hasOwnProperty', 2],
+        ['__proto__', 3],
+        ['toString', 4],
+      ]);
+    }
+  });
+
   test('SQL-5 最外层 BEGIN IMMEDIATE、嵌套用保存点，内层抛错只撤销内层，外层回滚撤销全部 OBS-1', () => {
     const facts: Fact[] = [];
     const a = table(open({ onFact: (f) => facts.push(f) }));
