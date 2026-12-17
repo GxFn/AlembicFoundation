@@ -98,7 +98,7 @@
         "LANG-5": "行从 1 起、列从 0 起按 UTF-16，出现取工具解析的名字范围；读不到、不是普通文件或内容与摘要不一致的文件记 input-changed 且不输出记录",
         "LANG-6": "identity 由适配器版本与代码摘要、工具链、variant、files 与 reads 的摘要、scope，以及各文件的缺口（path 与 gap，按路径排序）计算，身份相同则结果相同；输入在调用时复制，调用之后修改输入不影响这次的结果与身份；各数组顺序固定",
         "LANG-7": "编译索引只使用与 variant 匹配的单元，单元过期或位置上不是该符号的名称时记 index-stale 且不输出记录",
-        "LANG-8": "signal 触发后以 signal.reason 拒绝，不返回部分结果，返回前相关子进程已经退出",
+        "LANG-8": "signal 触发后以 signal.reason 拒绝，同时调用了 close 也如此；不返回部分结果，返回前相关子进程已经退出",
         "LANG-9": "close 可重复调用，兑现时本适配器启动的子进程都已退出，之后的 analyze 得到 CLOSED",
         "LANG-10": "probe 不执行 allow 以外级别的操作，需要更高级别时写入 missing[].needs",
         "LANG-11": "analyze 与 probe 返回的对象及其中的适配器、工具链、读取摘要、声明、出现、范围、覆盖、变体与缺失项都是原型为 Object.prototype、只含签名字段的普通对象，列表是普通数组；每次调用返回调用方拥有的新对象，修改它们不影响以后的结果；analyze 结果内的数组可以共用，类型都是 readonly"
@@ -318,7 +318,7 @@
       "package": "@alembic/lang-typescript",
       "entry": "@alembic/lang-typescript",
       "implements": "language",
-      "maxLines": 287,
+      "maxLines": 289,
       "imports": [
         "node:child_process",
         "node:crypto",

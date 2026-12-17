@@ -481,7 +481,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
     const started = (before: string[]) =>
       toolProcesses(subject.tool).filter((pid) => !before.includes(pid));
 
-    test('LANG-8 已取消的 signal 以其 reason 拒绝，不启动任何进程', async () => {
+    test('LANG-8 已取消的 signal 以其 reason 拒绝，不启动任何进程，适配器已关闭时也如此', async () => {
       const before = toolProcesses(subject.tool);
       const fresh = subject.createAdapter();
       const reason = new Error('stop');
@@ -493,7 +493,26 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       } finally {
         await fresh.close();
       }
+      await expect(fresh.analyze(input({ signal: AbortSignal.abort(reason) }))).rejects.toBe(
+        reason
+      );
     });
+
+    test('LANG-8 signal 的 abort 监听器里调用 close() 时仍以 reason 拒绝', async () => {
+      const before = toolProcesses(subject.tool);
+      const fresh = subject.createAdapter();
+      const control = new AbortController();
+      const reason = new Error('deadline');
+      // 先于 analyze 注册：派发到这个监听器时，适配器自己的监听器还没有运行。
+      control.signal.addEventListener('abort', () => void fresh.close());
+      const pending = fresh.analyze(input({ signal: control.signal }));
+      await until(() => started(before).length > 0);
+      const pids = started(before);
+      control.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      expect(present(pids)).toEqual([]);
+      await fresh.close();
+    }, 60_000);
 
     test('LANG-8 分析途中取消时，等工具进程退出后以 reason 拒绝', async () => {
       const before = toolProcesses(subject.tool);

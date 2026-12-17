@@ -164,7 +164,7 @@ const everyFile = (files: readonly FileDigest[], gap: Gap): FileCoverage[] =>
 
 interface Child {
   process: ChildProcess;
-  exited: Promise<void>;
+  exited: Promise<Error | undefined>; // 无法启动时为启动的错误
 }
 
 export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
@@ -183,12 +183,13 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       serialization: 'advanced',
     });
-    const exited = new Promise<void>((resolve) => {
-      child.once('exit', () => resolve());
-      // 无法启动时只有 error 事件；其余 error（信号送不到已退出的进程）之后仍有 exit。
-      child.on('error', () => {
+    const exited = new Promise<Error | undefined>((resolve) => {
+      child.once('exit', () => resolve(undefined));
+      // 无法启动（如 EMFILE）时没有进程号，只有 error 事件；其余 error（信号送不到已退出的
+      // 进程）之后仍有 exit。
+      child.on('error', (error) => {
         if (child.pid === undefined) {
-          resolve();
+          resolve(error);
         }
       });
     });
@@ -209,36 +210,41 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
     return child.exited;
   };
 
-  // 取消或关闭时终止子进程，等它退出后才拒绝（LANG-8、LANG-9）；子进程自行退出时得到 undefined。
+  // 取消或关闭时终止子进程，等它退出后才拒绝（LANG-8、LANG-9）；signal 已触发时总以
+  // signal.reason 拒绝，同时关闭也如此（LANG-8）。子进程自行退出时得到 undefined；无法启动时
+  // 以启动的错误拒绝（5.17）。
   const exchange = (child: Child, request: Request, signal: AbortSignal) =>
     new Promise<Reply | undefined>((resolve, reject) => {
       let done = false;
       const settle = (then: () => void) => {
         if (!done) {
           done = true;
-          signal.removeEventListener('abort', onAbort);
-          closed.signal.removeEventListener('abort', onClose);
+          signal.removeEventListener('abort', stop);
+          closed.signal.removeEventListener('abort', stop);
           child.process.off('message', onMessage);
           then();
         }
       };
-      const stop = (reason: unknown) => settle(() => void end(child).then(() => reject(reason)));
-      const onAbort = () => stop(signal.reason);
-      const onClose = () => stop(new Fault('CLOSED'));
+      const reason = () => (signal.aborted ? signal.reason : new Fault('CLOSED'));
+      const stop = () => settle(() => void end(child).then(() => reject(reason())));
       // 子进程只发送 Reply。
       const onMessage = (reply: unknown) => settle(() => resolve(reply as Reply));
-      signal.addEventListener('abort', onAbort);
-      closed.signal.addEventListener('abort', onClose);
+      signal.addEventListener('abort', stop);
+      closed.signal.addEventListener('abort', stop);
       child.process.on('message', onMessage);
-      void child.exited.then(() => settle(() => resolve(undefined)));
-      child.process.send(request);
+      void child.exited.then((failed) =>
+        settle(() => (failed ? reject(failed) : resolve(undefined)))
+      );
+      if (child.process.pid !== undefined) {
+        child.process.send(request);
+      }
     });
 
   async function analyze(input: AnalysisInput<TypeScriptVariant>): Promise<AnalysisResult> {
+    input.signal.throwIfAborted();
     if (closing) {
       throw new Fault('CLOSED');
     }
-    input.signal.throwIfAborted();
     const { request, toolchain } = copy(input);
     check(request, toolchain);
     const adapter = { id: 'typescript', version: release };

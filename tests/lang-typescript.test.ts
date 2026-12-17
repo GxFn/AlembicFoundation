@@ -1,5 +1,6 @@
 // TypeScript 适配器：通用契约套件，加上只属于 TypeScript 的约定（架构 5.17）。
 import { constants } from 'node:buffer';
+import { spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   cpSync,
@@ -25,6 +26,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { digestsOf, languageContract, toolProcesses, until } from './language-contract.ts';
 
 const project = join(import.meta.dirname, 'fixtures', 'lang-typescript');
+const built = join(import.meta.dirname, '..', 'packages', 'lang-typescript');
 const tool = 'typescript-service.js';
 
 languageContract<TypeScriptVariant>({
@@ -212,6 +214,41 @@ describe('lang-typescript 专有约定', () => {
     }
   }, 60_000);
 
+  test('LANG-3 子进程无法启动（EMFILE）时以启动的错误拒绝，不是 TypeError，也不记 tool-failed', () => {
+    // 子宿主降低描述符上限并占满，再空出 1 至 3 个：创建 IPC 通道要 2 个，空出 1 个时必然失败。
+    const entry = pathToFileURL(join(built, 'dist', 'lang-typescript.js')).href;
+    const shared = { root, files, readRoots: [join(root, 'node_modules')], toolchain, privateDir };
+    const code = `
+      import { closeSync, openSync } from 'node:fs';
+      import { createTypeScriptAdapter } from ${JSON.stringify(entry)};
+      const shared = ${JSON.stringify(shared)};
+      process.stdout;
+      const held = [];
+      try { for (;;) held.push(openSync('/dev/null', 'r')); } catch {}
+      const outcomes = [];
+      for (let free = 1; free <= 3; free++) {
+        for (let i = 0; i < free; i++) closeSync(held.pop());
+        const adapter = createTypeScriptAdapter();
+        const signal = AbortSignal.timeout(30000);
+        const input = { ...shared, variant: { tsconfig: 'tsconfig.json' }, signal };
+        outcomes.push(await adapter.analyze(input).then(() => 'result', (e) => e.code ?? e.name));
+        await adapter.close();
+        for (let i = 0; i < free; i++) held.push(openSync('/dev/null', 'r'));
+      }
+      for (const fd of held) closeSync(fd);
+      console.log(JSON.stringify(outcomes));`;
+    const run = spawnSync(
+      '/bin/sh',
+      ['-c', 'ulimit -n 128 && exec "$0" --input-type=module -e "$1"', process.execPath, code],
+      { encoding: 'utf8', timeout: 60_000 }
+    );
+    const outcomes: string[] = JSON.parse(run.stdout);
+    expect(outcomes[0]).toBe('EMFILE');
+    for (const outcome of outcomes) {
+      expect(['EMFILE', 'result']).toContain(outcome);
+    }
+  }, 60_000);
+
   test('LANG-3 变体的 tsconfig 读不到时全部文件记 variant-mismatch', async () => {
     const missing = await adapter.analyze(input({ variant: { tsconfig: 'tsconfig.absent.json' } }));
     const gaps = new Map(missing.coverage.map((c) => [c.path, c.gap]));
@@ -272,7 +309,6 @@ describe('lang-typescript 专有约定', () => {
     // 把构建好的包复制到临时目录，依赖经符号链接取本仓库的 node_modules。
     const dir = temp();
     const pkg = join(dir, 'lang-typescript');
-    const built = join(import.meta.dirname, '..', 'packages', 'lang-typescript');
     cpSync(join(built, 'dist'), join(pkg, 'dist'), { recursive: true });
     cpSync(join(built, 'package.json'), join(pkg, 'package.json'));
     symlinkSync(join(import.meta.dirname, '..', 'node_modules'), join(dir, 'node_modules'));
