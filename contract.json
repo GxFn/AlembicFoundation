@@ -317,7 +317,7 @@
       "package": "@alembic/lang-typescript",
       "entry": "@alembic/lang-typescript",
       "implements": "language",
-      "maxLines": 228,
+      "maxLines": 261,
       "imports": [
         "node:child_process",
         "node:crypto",
@@ -333,7 +333,7 @@
       "package": "@alembic/lang-typescript",
       "entry": null,
       "implements": "language",
-      "maxLines": 846,
+      "maxLines": 901,
       "imports": [
         "node:buffer",
         "node:crypto",

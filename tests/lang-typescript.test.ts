@@ -196,6 +196,20 @@ describe('@alembic/lang-typescript specifics', () => {
     });
   });
 
+  test('LANG-4 an occurrence carries its enclosing declaration and a member call its receiver type', () => {
+    expect(occurrence(9, 8)).toMatchObject({
+      from: 'src/main.ts#main',
+      receiver: 'Circle | Square',
+    });
+    expect(occurrence(17, 6)).toMatchObject({ receiver: '{ run(): string; }' });
+    expect(occurrence(16, 2)?.receiver).toBeUndefined();
+    const imports = result.occurrences.filter((o) => o.role === 'import');
+    expect(imports.length).toBeGreaterThan(0);
+    for (const o of imports) {
+      expect(o.from).toBeUndefined();
+    }
+  });
+
   test('LANG-6 keys: the path for a file, path#qualified name, ~N for repeated names', () => {
     const keys = result.declarations.map((d) => d.key);
     for (const key of [
@@ -219,6 +233,12 @@ describe('@alembic/lang-typescript specifics', () => {
       kind: 'module',
       body: true,
     });
+    // exported 只对模块文件与命名空间中的声明给出。
+    const exported = (key: string) => result.declarations.find((d) => d.key === key)?.exported;
+    expect(exported('src/shapes.ts#Circle')).toBe(true);
+    expect(exported('src/shapes.ts#Util.twice')).toBe(true);
+    expect(exported('src/shapes.ts#Circle.area')).toBeUndefined();
+    expect(exported('src/main.ts#local@13:11')).toBeUndefined();
   });
 
   test('LANG-6 a root reached through a symlink gives the same result', async () => {

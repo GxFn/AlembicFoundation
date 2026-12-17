@@ -8,10 +8,12 @@ import { Fault } from '@alembic/foundation/fault';
 import type {
   AnalysisInput,
   AnalysisResult,
+  Declaration,
   FileCoverage,
   FileDigest,
   Gap,
   LanguageAdapter,
+  Occurrence,
   ProbeInput,
   ProbeResult,
   Toolchain,
@@ -81,6 +83,40 @@ function identity(
   return createHash('sha256')
     .update(JSON.stringify([...parts, ...content]))
     .digest('hex');
+}
+
+// 子进程的回复按行编码（见 typescript-service 的 Reply），还原为契约中的对象，同一字符串共用。
+function decode({ strings, declarations, occurrences }: Reply) {
+  // 子进程只引用它放进字符串表的下标。
+  const text = (i: number) => strings[i] as string;
+  return {
+    declarations: declarations.map((row): Declaration => {
+      const [key, name, kind, file, sl, sc, el, ec, container, signature, exported, body] = row;
+      return {
+        key: text(key),
+        name: text(name),
+        kind,
+        file: text(file),
+        span: { startLine: sl, startColumn: sc, endLine: el, endColumn: ec },
+        ...(container === -1 ? {} : { container: text(container) }),
+        ...(signature === -1 ? {} : { signature: text(signature) }),
+        ...(exported === null ? {} : { exported }),
+        body,
+      };
+    }),
+    occurrences: occurrences.map((row): Occurrence => {
+      const [role, file, sl, sc, el, ec, from, targets, unresolved, receiver] = row;
+      return {
+        role,
+        file: text(file),
+        span: { startLine: sl, startColumn: sc, endLine: el, endColumn: ec },
+        ...(from === -1 ? {} : { from: text(from) }),
+        targets: targets.map(text),
+        ...(unresolved === null ? {} : { unresolved }),
+        ...(receiver === -1 ? {} : { receiver: text(receiver) }),
+      };
+    }),
+  };
 }
 
 const everyFile = (input: AnalysisInput<TypeScriptVariant>, gap: Gap): FileCoverage[] =>
@@ -206,7 +242,7 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
     } else if (!closing) {
       void end(child);
     }
-    return result(reply.reads, reply);
+    return result(reply.reads, { ...decode(reply), coverage: reply.coverage });
   }
 
   return {
