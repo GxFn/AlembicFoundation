@@ -35,6 +35,7 @@ export interface IndexTarget {
   module: string;
   variants: readonly Variant[];
   swift?: readonly string[]; // 相对项目根
+  swiftFlags?: readonly string[]; // 另加给 swiftc 的参数，如 -index-include-locals
   bridging?: string;
   clang?: readonly { file: string; defines?: readonly string[] }[];
 }
@@ -129,6 +130,7 @@ export function buildIndex(root: string, work: string, targets: readonly IndexTa
             store,
             '-index-ignore-system-modules',
             ...(t.bridging ? ['-import-objc-header', join(root, t.bridging)] : []),
+            ...(t.swiftFlags ?? []),
             ...t.swift.map((f) => join(root, f)),
           ],
           { env, stdio: 'pipe' }

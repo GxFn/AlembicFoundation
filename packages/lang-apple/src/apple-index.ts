@@ -409,15 +409,17 @@ function matchOf(
           ? [declaring ? 'subscript' : '[']
           : symbol.kind === EXTENSION
             ? [symbol.name, ...types]
-            : base === 'callAsFunction' && symbol.language === SWIFT
-              ? [base, '(']
-              : setter // Objective-C 点语法的赋值：位置上是属性名，首字母大小写不定
-                ? [
-                    base,
-                    `${setter[1]?.toLowerCase()}${setter[2]}`,
-                    `${setter[1]?.toUpperCase()}${setter[2]}`,
-                  ]
-                : [base];
+            : symbol.name === ''
+              ? ['struct', 'union', 'enum'] // typedef 命名的匿名类型，位置上是关键字
+              : base === 'callAsFunction' && symbol.language === SWIFT
+                ? [base, '(']
+                : setter // Objective-C 点语法的赋值：位置上是属性名，首字母大小写不定
+                  ? [
+                      base,
+                      `${setter[1]?.toLowerCase()}${setter[2]}`,
+                      `${setter[1]?.toUpperCase()}${setter[2]}`,
+                    ]
+                  : [base];
   for (const name of [...names, ...macros]) {
     const length = lengthOf(line, column, name);
     if (length > 0) {
@@ -474,28 +476,28 @@ interface Entry {
   declaration: Declaration;
 }
 
-// 一个记录中的声明：非隐式的声明与定义。容器是 CHILD_OF 关系指向的符号，访问器换成它所属的属性。
+// 没有名字的符号的名字（裁定 36）：typedef 命名的匿名结构、联合与枚举，clang 的 USR 以 @SA@X、@UA@X、
+// @EA@X 结尾，名字取 X；其他匿名类型没有名字。
+const nameOf = (s: IndexSymbol) => s.name || /@[SUE]A@([^@]+)$/.exec(s.usr)?.[1];
+
+// 一个记录中的声明：非隐式的声明与定义。容器是 CHILD_OF 关系指向的符号，访问器换成它所属的属性（owner）。
+// 没有名字的类型不输出，它的成员以外层为容器；Objective-C 的类扩展没有名字，取同一位置的类名。
 function declarationsOf(
   path: string,
   list: readonly Mention[],
+  owner: (usr: string) => string,
   types: (m: Mention) => string[],
   spanOf: (m: Mention) => Span
 ) {
-  const accessors = new Map<string, string>();
-  for (const m of list) {
-    const property = m.relations.find((r) => r.roles & ACCESSOR_OF);
-    if (property) {
-      accessors.set(m.symbol.usr, property.usr);
-    }
-  }
-  const owner = (usr: string) => accessors.get(usr) ?? usr;
   const byUsr = new Map<string, Entry[]>();
   const counts = new Map<string, number>();
   const entries: Entry[] = [];
   const implicit = new Map<string, string>(); // 隐式声明（成员逐一构造器等）到所属的类型
+  const lifted = new Map<string, Relation | undefined>(); // 不输出的匿名类型到它的容器
   for (const m of list) {
     const kind = kindOf(m.symbol);
-    const parent = m.relations.find((r) => r.roles & CHILD_OF);
+    const child = m.relations.find((r) => r.roles & CHILD_OF);
+    const parent = child && lifted.has(child.usr) ? lifted.get(child.usr) : child;
     if (!(m.roles & (DECLARATION | DEFINITION)) || kind === undefined) {
       continue;
     }
@@ -505,11 +507,16 @@ function declarationsOf(
       }
       continue;
     }
-    const name = m.symbol.name === '' ? (types(m)[0] ?? '') : m.symbol.name;
+    const name = m.symbol.kind === EXTENSION ? m.symbol.name || types(m)[0] : nameOf(m.symbol);
+    if (!name) {
+      lifted.set(m.symbol.usr, parent);
+      continue;
+    }
     const outer = parent ? byUsr.get(owner(parent.usr))?.at(-1) : undefined;
+    const label = parent && nameOf(parent);
     const prefix = outer
       ? `${outer.declaration.key.replace(/~\d+$/, '')}.`
-      : `${escapePath(path)}#${parent ? `${escapeName(parent.name)}.` : ''}`;
+      : `${escapePath(path)}#${label ? `${escapeName(label)}.` : ''}`;
     const base = `${prefix}${escapeName(name)}`;
     const count = (counts.get(base) ?? 0) + 1;
     counts.set(base, count);
@@ -526,7 +533,8 @@ function declarationsOf(
     push(byUsr, entry.usr, entry);
     entries.push(entry);
   }
-  // 出现所在的声明：关系指向的符号在本文件中、位置不晚于出现的最后一个声明。
+  // 出现所在的声明：关系指向的符号在本文件中位置不晚于出现的最后一个声明，没有时取它在本文件中的
+  // 第一个声明；本文件中没有它的声明时缺省。
   const enclosing = (usr: string | undefined, m: Mention) => {
     const own = usr === undefined ? [] : (byUsr.get(owner(usr)) ?? []);
     return (own.filter((e) => byPosition(e.mention, m) <= 0).at(-1) ?? own[0])?.declaration.key;
@@ -561,6 +569,18 @@ export function interpret(
   mentions: ReadonlyMap<string, readonly Mention[]>,
   scope: ReadonlySet<string>
 ): Interpretation {
+  // 访问器归属于它的属性（裁定 38）：任何记录中带 ACCESSOR_OF 关系的访问器，在所有记录中都换成属性。
+  // @synthesize 处属性的 ACCESSOR_OF 指向实例变量，属性不是访问器，不算。
+  const accessors = new Map<string, string>();
+  for (const list of mentions.values()) {
+    for (const m of list) {
+      const property = m.relations.find((r) => r.roles & ACCESSOR_OF);
+      if (property && ACCESSORS.has(m.symbol.subkind)) {
+        accessors.set(m.symbol.usr, property.usr);
+      }
+    }
+  }
+  const owner = (usr: string) => accessors.get(usr) ?? usr;
   const keys = new Map<string, Set<string>>();
   const implicit = new Map<string, string>();
   const learn = (found: ReturnType<typeof declarationsOf>) => {
@@ -574,7 +594,7 @@ export function interpret(
   for (const [path, records] of plan.keyed) {
     for (const record of plan.output.has(path) ? [] : records) {
       const list = sortedOf(mentions.get(record));
-      learn(declarationsOf(path, list, namesOf(list, TYPES), () => ZERO));
+      learn(declarationsOf(path, list, owner, namesOf(list, TYPES), () => ZERO));
     }
   }
   const stale: string[] = [];
@@ -601,7 +621,7 @@ export function interpret(
       const { row, column } = place;
       return { startLine: row, startColumn: column, endLine: row, endColumn: column + length };
     };
-    const found = declarationsOf(path, list, types, spanOf);
+    const found = declarationsOf(path, list, owner, types, spanOf);
     const uses = list.flatMap((mention) => {
       const role = roleOf(mention);
       return role === undefined ? [] : [{ mention, role, span: spanOf(mention) }];
@@ -613,10 +633,12 @@ export function interpret(
       stale.push(path);
     }
   }
-  // 目标是 USR 在 files 中的全部声明，按键排序；隐式声明（如成员逐一构造器）以所属类型为目标。
+  // 目标是 USR 在 files 中的全部声明，按键排序；访问器以属性为目标，隐式声明（如成员逐一构造器）
+  // 以所属类型为目标。
   const targetsOf = (usr: string) => {
-    const parent = implicit.get(usr);
-    return [...(keys.get(usr) ?? (parent === undefined ? [] : keys.get(parent)) ?? [])].sort();
+    const own = owner(usr);
+    const parent = implicit.get(own);
+    return [...(keys.get(own) ?? (parent === undefined ? [] : keys.get(parent)) ?? [])].sort();
   };
   const declarations: Declaration[] = [];
   const occurrences: Occurrence[] = [];

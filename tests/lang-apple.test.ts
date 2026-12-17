@@ -416,12 +416,15 @@ if (onMacOS()) {
       expect(await adapter.analyze(input())).toEqual(main);
     }, 60_000);
 
-    test('LANG-7 源文件比单元新时记 index-stale，重新编译之后恢复', async () => {
+    test('LANG-7 源文件比单元新时记 index-stale，重新编译之后恢复；LANG-4 有缺口的文件中的声明照常给目标取键', async () => {
       const dir = copy();
       const path = join(dir, 'App/Shapes.swift');
       utimesSync(path, new Date(), new Date());
       const stale = await adapter.analyze(input({ root: dir }));
       expect(gaps(stale)['App/Shapes.swift']).toBe('index-stale');
+      expect(at(stale, 'App/Main.swift', 5, 17)[0]?.targets).toEqual([
+        'App/Shapes.swift#Circle.init(radius:)',
+      ]);
       buildIndex(dir, work);
       const rebuilt = await adapter.analyze(input({ root: dir }));
       expect(gaps(rebuilt)['App/Shapes.swift']).toBeNull();
@@ -642,6 +645,120 @@ if (onMacOS()) {
         .filter((o) => o.targets.some((t) => t.startsWith(`${o.file}#`)))
         .map((o) => [o.file, textAt(dir, o.file, o.span)]),
     ];
+
+    test('LANG-4 匿名的结构、联合与枚举：typedef 命名的取 typedef 的名字，其余不输出，成员以外层为容器', async () => {
+      const dir = project(
+        {
+          'C/Types.h':
+            'typedef struct { int x; } Point2;\ntypedef enum { ModeA } Mode;\ntypedef union { int i; } Num;\nenum { kLimit = 10 };\nstruct S { union { int a; }; struct { int c; } inner; };\n',
+          'C/Types.m':
+            '#import "Types.h"\nint useTypes(Point2 p, struct S s) { return p.x + kLimit + ModeA + s.a; }\n',
+        },
+        [{ module: 'C', variants: ['device'], clang: [{ file: 'C/Types.m' }] }]
+      );
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({ 'C/Types.h': null, 'C/Types.m': null });
+      const header = result.declarations.filter(
+        (d) => d.file === 'C/Types.h' && d.kind !== 'module'
+      );
+      expect(
+        header.map((d) => [d.key, d.kind, d.container ?? null, textAt(dir, 'C/Types.h', d.span)])
+      ).toEqual([
+        ['C/Types.h#Point2', 'struct', null, 'struct'],
+        ['C/Types.h#Point2.x', 'property', 'C/Types.h#Point2', 'x'],
+        ['C/Types.h#Point2~2', 'type', null, 'Point2'],
+        ['C/Types.h#Mode', 'enum', null, 'enum'],
+        ['C/Types.h#Mode.ModeA', 'property', 'C/Types.h#Mode', 'ModeA'],
+        ['C/Types.h#Mode~2', 'type', null, 'Mode'],
+        ['C/Types.h#Num', 'struct', null, 'union'],
+        ['C/Types.h#Num.i', 'property', 'C/Types.h#Num', 'i'],
+        ['C/Types.h#Num~2', 'type', null, 'Num'],
+        ['C/Types.h#kLimit', 'property', null, 'kLimit'],
+        ['C/Types.h#S', 'struct', null, 'S'],
+        ['C/Types.h#S.a', 'property', 'C/Types.h#S', 'a'],
+        ['C/Types.h#S.c', 'property', 'C/Types.h#S', 'c'],
+        ['C/Types.h#S.inner', 'property', 'C/Types.h#S', 'inner'],
+      ]);
+    }, 60_000);
+
+    test('LANG-4 访问器归属于属性：对隐式声明、显式声明、在 .m 中显式定义的访问器的调用都以属性为目标', async () => {
+      const dir = project(
+        {
+          'B/Box.h':
+            '#import <Foundation/Foundation.h>\n@interface Box : NSObject\n@property (nonatomic) int count;\n@property (nonatomic) int size;\n- (int)size;\n@end\n',
+          'B/Box.m':
+            '#import "Box.h"\n@implementation Box\n- (void)setSize:(int)s { _size = s; }\n@end\n',
+          'B/Use.m':
+            '#import "Box.h"\nint use(Box *b) {\n  [b setCount:3];\n  [b setSize:2];\n  return [b count] + [b size];\n}\n',
+        },
+        [{ module: 'B', variants: ['device'], clang: [{ file: 'B/Box.m' }, { file: 'B/Use.m' }] }]
+      );
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({ 'B/Box.h': null, 'B/Box.m': null, 'B/Use.m': null });
+      expect(keys(result, 'B/Box.h')).toEqual([
+        'B/Box.h module false',
+        'B/Box.h#Box class false',
+        'B/Box.h#Box.count property false',
+        'B/Box.h#Box.size property false',
+      ]);
+      expect(keys(result, 'B/Box.m')).toEqual(['B/Box.m module true', 'B/Box.m#Box class true']);
+      const calls = result.occurrences.filter((o) => o.file === 'B/Use.m');
+      expect(
+        calls.map((o) => [textAt(dir, 'B/Use.m', o.span), o.targets, o.unresolved ?? null])
+      ).toEqual([
+        ['setCount', ['B/Box.h#Box.count'], null],
+        ['setSize', ['B/Box.h#Box.size'], null],
+        ['count', ['B/Box.h#Box.count'], null],
+        ['size', ['B/Box.h#Box.size'], null],
+      ]);
+    }, 60_000);
+
+    test('LANG-4 from 取本文件中不晚于出现的最后一个声明，没有时取第一个声明', async () => {
+      const dir = project(
+        {
+          'F/Wrapper.swift':
+            '@propertyWrapper\nstruct Clamped {\n    var wrappedValue: Int\n    init(wrappedValue: Int, limit: Int) { self.wrappedValue = min(wrappedValue, limit) }\n}\nfunc makeLimit() -> Int { 10 }\nstruct Settings {\n    @Clamped(limit: makeLimit()) var level: Int = 3\n}\n',
+          'F/Redecl.m':
+            'int g(void) { return 1; }\nint f(void);\nint f(void) { return g(); }\nint f(void);\n',
+        },
+        [
+          { module: 'F', variants: ['device'], swift: ['F/Wrapper.swift'] },
+          { module: 'F', variants: ['device'], clang: [{ file: 'F/Redecl.m' }] },
+        ]
+      );
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({ 'F/Redecl.m': null, 'F/Wrapper.swift': null });
+      // 属性包装器的参数在属性名之前：唯一的声明晚于出现。
+      expect(at(result, 'F/Wrapper.swift', 8, 20)[0]?.from).toBe('F/Wrapper.swift#Settings.level');
+      // f 有三个声明，调用在第二个（定义）之中。
+      expect(at(result, 'F/Redecl.m', 3, 21)[0]?.from).toBe('F/Redecl.m#f~2');
+    }, 60_000);
+
+    test('LANG-4 泛型参数与局部符号不是声明，对局部符号的调用不是出现', async () => {
+      const dir = project(
+        {
+          'G/G.swift':
+            'struct Box<Element> { var item: Element }\nfunc outer() -> Int {\n    let local = 1\n    func inner() -> Int { local }\n    return inner()\n}\n',
+        },
+        [
+          {
+            module: 'G',
+            variants: ['device'],
+            swift: ['G/G.swift'],
+            swiftFlags: ['-index-include-locals'],
+          },
+        ]
+      );
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({ 'G/G.swift': null });
+      expect(keys(result, 'G/G.swift')).toEqual([
+        'G/G.swift module true',
+        'G/G.swift#Box struct true',
+        'G/G.swift#Box.item property true',
+        'G/G.swift#outer() function true',
+      ]);
+      expect(result.occurrences.filter((o) => o.file === 'G/G.swift')).toEqual([]);
+    }, 60_000);
 
     test('LANG-7 名字核对接受编译器接受的标识符与运算符：组合附加符号、表情符号、天城文、泰文、U+30FB、€、原始标识符', async () => {
       // 同一模块中各文件的调用方名字不同；以 use 开头的声明不计入 named。
