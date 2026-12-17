@@ -400,13 +400,21 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(await pending).toEqual(await adapter.analyze(input({ scope })));
     });
 
-    test('LANG-6 相同输入得到相同结果，数组顺序固定', async () => {
+    test('LANG-6 相同输入得到相同结果，与 files、scope 的顺序无关，数组（含 targets）顺序固定', async () => {
       expect(await adapter.analyze(input())).toEqual(main);
       const fresh = subject.createAdapter();
       try {
         expect(await fresh.analyze(input())).toEqual(main);
+        expect(await fresh.analyze(input({ files: [...files].reverse() }))).toEqual(main);
+        const scope = [subject.sites.union.file, subject.change.file].sort();
+        expect(await fresh.analyze(input({ scope: [...scope].reverse() }))).toEqual(
+          await fresh.analyze(input({ scope }))
+        );
       } finally {
         await fresh.close();
+      }
+      for (const o of main.occurrences) {
+        expect(sorted(o.targets, byText), JSON.stringify(o)).toBe(true);
       }
       expect(
         sorted(main.declarations, (a, b) => byText(a.file, b.file) || compareSpan(a.span, b.span))

@@ -49,10 +49,10 @@ declare module 'typescript' {
 
 export interface Request {
   root: string;
-  files: readonly FileDigest[];
+  files: readonly FileDigest[]; // 按路径排序
   readRoots: readonly string[];
   tsconfig: string;
-  scope: readonly string[] | null;
+  scope: readonly string[] | null; // 按路径排序
 }
 // 回复中的声明与出现按行编码：键、路径与名字大量重复，放进字符串表只传一次，宿主解码后共用
 // 同一字符串；属性名也不再逐条传输。AlembicCore 全仓的回复由 17 MB 降到 6 MB，宿主分析后的
@@ -342,17 +342,15 @@ async function analyze(request: Request): Promise<Reply> {
   ): Reply => ({
     ...encode(declarations, occurrences),
     reads: [...reads].map(([path, digest]) => ({ path, digest })).sort(byPath),
-    coverage: request.files
-      .map(({ path }): FileCoverage => {
-        const gap = gaps.get(path);
-        if (gap !== undefined) {
-          return { path, declarations: false, roles: [], gap };
-        }
-        return emitted.has(path)
-          ? { path, declarations: true, roles }
-          : { path, declarations: false, roles: [] };
-      })
-      .sort(byPath),
+    coverage: request.files.map(({ path }): FileCoverage => {
+      const gap = gaps.get(path);
+      if (gap !== undefined) {
+        return { path, declarations: false, roles: [], gap };
+      }
+      return emitted.has(path)
+        ? { path, declarations: true, roles }
+        : { path, declarations: false, roles: [] };
+    }),
   });
   const everyFile = (gap: Gap) => {
     for (const { path } of request.files) {
@@ -828,6 +826,8 @@ async function analyze(request: Request): Promise<Reply> {
           targets.push(key);
         }
       }
+      // LANG-6：目标按键排序；联合类型的成员顺序取决于检查器创建类型的先后。
+      targets.sort(order);
       const from = enclosing(at, file, path);
       const occurrence: Occurrence = { role, file: path, span: nameSpan(file, name), targets };
       if (from) {

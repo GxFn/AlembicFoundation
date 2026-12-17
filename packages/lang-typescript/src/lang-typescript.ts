@@ -43,7 +43,8 @@ function runtimeDigest() {
 }
 
 // 5.17：调用时复制输入，只取签名中的字段（files 只取 path 与 digest）。校验、请求与身份都
-// 基于副本，调用之后修改输入不影响这次分析（LANG-6）。
+// 基于副本，调用之后修改输入不影响这次分析（LANG-6）。files 与 scope 按路径排序：子进程按这个
+// 顺序遍历，检查器创建类型的先后（决定联合类型成员的写法顺序）因此与输入的顺序无关。
 function copy(input: AnalysisInput<TypeScriptVariant>) {
   const { id, version, executable, digest } = input.toolchain;
   // LANG-11：结果中的工具链也是这份副本，不放进宿主传入的对象。
@@ -55,10 +56,10 @@ function copy(input: AnalysisInput<TypeScriptVariant>) {
   };
   const request: Request = {
     root: input.root,
-    files: input.files.map((f) => ({ path: f.path, digest: f.digest })),
+    files: input.files.map((f) => ({ path: f.path, digest: f.digest })).sort(byPath),
     readRoots: [...input.readRoots],
     tsconfig: input.variant.tsconfig,
-    scope: input.scope === undefined ? null : [...input.scope],
+    scope: input.scope === undefined ? null : [...input.scope].sort(),
   };
   return { request, toolchain };
 }
@@ -112,15 +113,14 @@ function identity(
   reads: readonly FileDigest[],
   coverage: readonly FileCoverage[]
 ) {
-  const digests = (list: readonly FileDigest[]) =>
-    [...list].sort(byPath).map((f) => [f.path, f.digest]);
+  // files、scope 由 copy 排序，reads 与 coverage 由子进程排序。
+  const digests = (list: readonly FileDigest[]) => list.map((f) => [f.path, f.digest]);
   const { id, version, executable = null, digest = null } = toolchain;
-  const scope = request.scope ? [...request.scope].sort() : null;
   const gaps = coverage.flatMap((c) => (c.gap === undefined ? [] : [[c.path, c.gap]]));
   const parts = [
     self,
     [id, version, executable, digest],
-    [request.tsconfig, digests(request.files), digests(reads), scope, gaps],
+    [request.tsconfig, digests(request.files), digests(reads), request.scope, gaps],
   ];
   return hash(JSON.stringify(parts));
 }
@@ -160,7 +160,7 @@ function decode({ strings, declarations, occurrences }: Reply) {
 }
 
 const everyFile = (files: readonly FileDigest[], gap: Gap): FileCoverage[] =>
-  [...files].sort(byPath).map(({ path }) => ({ path, declarations: false, roles: [], gap }));
+  files.map(({ path }) => ({ path, declarations: false, roles: [], gap }));
 
 interface Child {
   process: ChildProcess;
