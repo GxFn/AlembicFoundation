@@ -114,7 +114,7 @@ writeFileSync(root + '/tsconfig.json', '{}');
 const signal = AbortSignal.timeout(60000);
 const found = await find({ root, allow: ['read'], env: {}, signal });
 const adapter = createTypeScriptAdapter();
-const files = [{ path: 'a.ts', sha256: createHash('sha256').update(text).digest('hex') }];
+const files = [{ path: 'a.ts', digest: 'sha256:' + createHash('sha256').update(text).digest('hex') }];
 const result = await adapter.analyze({ root, files, readRoots: [], variant: found.variants[0], toolchain: found.toolchains[0], privateDir: root, signal });
 await adapter.close();
 if (result.occurrences.map((o) => o.targets.join()).join() !== 'a.ts#f') throw new Error('analysis: ' + JSON.stringify(result));

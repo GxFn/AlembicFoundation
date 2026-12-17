@@ -64,6 +64,7 @@ export interface ContractSubject<V> {
 }
 
 const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
+const digestOf = (data: Uint8Array | string): FileDigest['digest'] => `sha256:${sha256(data)}`;
 const temps: string[] = [];
 const temp = (prefix: string) => {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -87,7 +88,7 @@ export function digestsOf(root: string): FileDigest[] {
     .filter((path) => !path.split('/').includes('node_modules'))
     .filter((path) => lstatSync(join(root, path)).isFile())
     .sort()
-    .map((path) => ({ path, sha256: sha256(readFileSync(join(root, path))) }));
+    .map((path) => ({ path, digest: digestOf(readFileSync(join(root, path))) }));
 }
 
 // 本测试进程的子进程中，命令行含 marker 的那些（进程号）。
@@ -181,11 +182,18 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(snapshot(root)).toEqual(before);
     });
 
-    test('LANG-1 越出 root 的路径是输入错误：抛 TypeError，不分析任何文件', async () => {
-      const outside = { path: '../outside.ts', sha256: sha256('') };
+    test('LANG-1 越出 root 的路径、写法不对的摘要是输入错误：抛 TypeError，不分析任何文件', async () => {
+      const outside = { path: '../outside.ts', digest: digestOf('') };
       await expect(adapter.analyze(input({ files: [...files, outside] }))).rejects.toThrow(
         TypeError
       );
+      // 摘要与 /input 写法相同：sha256: 加 64 位小写十六进制。
+      const [first, ...rest] = files as [FileDigest, ...FileDigest[]];
+      const hex = first.digest.slice('sha256:'.length);
+      for (const digest of [hex, `sha256:${hex.toUpperCase()}`, `sha256:${hex.slice(1)}`]) {
+        const bad = [{ path: first.path, digest } as unknown as FileDigest, ...rest];
+        await expect(adapter.analyze(input({ files: bad }))).rejects.toThrow(TypeError);
+      }
       expect(snapshot(root)).toEqual(before);
     });
 
@@ -298,7 +306,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
     test('LANG-5 内容与摘要不符的文件记 input-changed，没有记录', async () => {
       const file = subject.sites.union.file;
       const changed = files.map((f) =>
-        f.path === file ? { path: f.path, sha256: sha256('x') } : f
+        f.path === file ? { path: f.path, digest: digestOf('x') } : f
       );
       const result = await adapter.analyze(input({ files: changed }));
       expect(result.coverage.find((c) => c.path === file)).toEqual({
@@ -351,7 +359,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
 
     test('LANG-6 身份随 files 与 reads 的摘要、变体和 scope 改变', async () => {
       const identities = new Set([main.identity]);
-      const changed = files.map((f, i) => (i === 0 ? { ...f, sha256: sha256('other') } : f));
+      const changed = files.map((f, i) => (i === 0 ? { ...f, digest: digestOf('other') } : f));
       identities.add((await adapter.analyze(input({ files: changed }))).identity);
       identities.add((await adapter.analyze(input({ variant: subject.otherVariant }))).identity);
       identities.add(
@@ -370,8 +378,8 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       const moved = await adapter.analyze(
         input({ root: copy, readRoots: subject.readRoots.map((r) => join(copy, r)) })
       );
-      expect(moved.reads.find((r) => r.path === read.path)?.sha256).toBe(
-        sha256(readFileSync(join(copy, read.path)))
+      expect(moved.reads.find((r) => r.path === read.path)?.digest).toBe(
+        digestOf(readFileSync(join(copy, read.path)))
       );
       expect(moved.identity).not.toBe(main.identity);
     });
@@ -507,9 +515,9 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         'coverage',
       ]);
       plain(result.adapter, ['id', 'version']);
-      plain(result.toolchain, ['id', 'version'], ['executable', 'sha256']);
+      plain(result.toolchain, ['id', 'version'], ['executable', 'digest']);
       for (const r of list(result.reads)) {
-        plain(r, ['path', 'sha256']);
+        plain(r, ['path', 'digest']);
       }
       for (const d of list(result.declarations)) {
         plain(
@@ -536,7 +544,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       const found = await subject.probe({ root, allow: ['read'], env: {}, signal });
       plain(found, ['toolchains', 'variants', 'missing']);
       for (const t of list(found.toolchains)) {
-        plain(t, ['id', 'version'], ['executable', 'sha256']);
+        plain(t, ['id', 'version'], ['executable', 'digest']);
       }
       // 变体的字段由适配器定义，这里只查原型；字段由各适配器的测试核对。
       for (const v of list(found.variants)) {

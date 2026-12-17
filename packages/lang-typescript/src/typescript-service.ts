@@ -303,11 +303,11 @@ async function analyze(request: Request): Promise<Reply> {
   const listed = new Set(request.files.map((f) => abs(f.path)));
   const gaps = new Map<string, Gap>();
   const texts = new Map<string, string>(); // 与摘要一致的 files 内容，按绝对路径
-  const reads = new Map<string, string>(); // files 之外读到的文件：相对 root 的路径 → sha256
+  const reads = new Map<string, FileDigest['digest']>(); // files 之外读到的文件：相对 root 的路径 → 摘要
 
   // LANG-5：根目录打不开时，没有文件能与摘要核对。
   const root = await openInputRoot(base).catch(() => undefined);
-  await mapBounded(request.files, 32, async ({ path, sha256: digest }) => {
+  await mapBounded(request.files, 32, async ({ path, digest }) => {
     if (!consumable.test(path)) {
       gaps.set(path, 'unsupported-language');
       return;
@@ -316,7 +316,7 @@ async function analyze(request: Request): Promise<Reply> {
     const read = await root
       ?.readFile(path, { maxBytes: constants.MAX_STRING_LENGTH })
       .catch(() => undefined);
-    if (read?.kind === 'file' && read.digest === `sha256:${digest}`) {
+    if (read?.kind === 'file' && read.digest === digest) {
       texts.set(abs(path), decode(read.bytes));
       if (!reportable.test(path)) {
         gaps.set(path, 'unsupported-language');
@@ -332,7 +332,7 @@ async function analyze(request: Request): Promise<Reply> {
     emitted: Set<string>
   ): Reply => ({
     ...encode(declarations, occurrences),
-    reads: [...reads].map(([path, sha256]) => ({ path, sha256 })).sort(byPath),
+    reads: [...reads].map(([path, digest]) => ({ path, digest })).sort(byPath),
     coverage: request.files
       .map(({ path }): FileCoverage => {
         const gap = gaps.get(path);
@@ -387,7 +387,7 @@ async function analyze(request: Request): Promise<Reply> {
       : attempt(() => {
           const bytes = readFileSync(real);
           const text = decode(bytes);
-          reads.set(relative(base, path), sha256(bytes));
+          reads.set(relative(base, path), `sha256:${sha256(bytes)}`);
           return text;
         }, undefined);
   };

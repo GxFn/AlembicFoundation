@@ -33,13 +33,13 @@ const bundled = (): Toolchain => ({
 });
 const byPath = (a: { path: string }, b: { path: string }) =>
   a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
 // LANG-6：本包运行代码（dist 下各 .js 文件）的摘要。行为修正即使没有改版本号，也改变身份。
 function runtimeDigest() {
   const dir = import.meta.dirname;
   const names = readdirSync(dir).filter((name) => name.endsWith('.js'));
-  return digest(JSON.stringify(names.sort().map((n) => [n, digest(readFileSync(join(dir, n)))])));
+  return hash(JSON.stringify(names.sort().map((n) => [n, hash(readFileSync(join(dir, n)))])));
 }
 
 // 5.17：路径越出 root 等输入错误以 TypeError 拒绝。
@@ -56,6 +56,11 @@ function relative(path: string, what: string) {
 function check(input: AnalysisInput<TypeScriptVariant>) {
   if (!isAbsolute(input.root) || !input.readRoots.every((r) => isAbsolute(r))) {
     throw new TypeError('root and readRoots must be absolute paths');
+  }
+  // 5.17：摘要写法与 /input 相同。
+  const digests = input.files.map((f) => f.digest).concat(input.toolchain.digest ?? []);
+  if (!digests.every((d) => /^sha256:[0-9a-f]{64}$/.test(d))) {
+    throw new TypeError('digests must be sha256: followed by 64 lowercase hex digits');
   }
   const paths = new Set<string>();
   for (const { path } of input.files) {
@@ -84,16 +89,16 @@ function identity(
   coverage: readonly FileCoverage[]
 ) {
   const digests = (list: readonly FileDigest[]) =>
-    [...list].sort(byPath).map((f) => [f.path, f.sha256]);
-  const { id, version, executable = null, sha256 = null } = input.toolchain;
+    [...list].sort(byPath).map((f) => [f.path, f.digest]);
+  const { id, version, executable = null, digest: tool = null } = input.toolchain;
   const scope = input.scope ? [...input.scope].sort() : null;
   const gaps = coverage.flatMap((c) => (c.gap === undefined ? [] : [[c.path, c.gap]]));
   const parts = [
     self,
-    [id, version, executable, sha256],
+    [id, version, executable, tool],
     [input.variant.tsconfig, digests(input.files), digests(reads), scope, gaps],
   ];
-  return digest(JSON.stringify(parts));
+  return hash(JSON.stringify(parts));
 }
 
 // 子进程的回复按行编码（见 typescript-service 的 Reply），还原为契约中的对象，同一字符串共用。
@@ -213,12 +218,12 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
     check(input);
     const adapter = { id: 'typescript', version: release };
     // LANG-11：结果中的工具链只取签名中的字段，不放进宿主传入的对象。
-    const { id, version, executable, sha256 } = input.toolchain;
+    const { id, version, executable, digest } = input.toolchain;
     const toolchain: Toolchain = {
       id,
       version,
       ...(executable === undefined ? {} : { executable }),
-      ...(sha256 === undefined ? {} : { sha256 }),
+      ...(digest === undefined ? {} : { digest }),
     };
     const result = (
       reads: readonly FileDigest[],

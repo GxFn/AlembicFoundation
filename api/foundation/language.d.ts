@@ -5,7 +5,7 @@ export type Gap = 'unsupported-language' | 'too-large' | 'parse-failed' | 'toolc
 export type ProbeLevel = 'read' | 'tool' | 'compile' | 'project-code';
 export interface FileDigest {
     path: string;
-    sha256: string;
+    digest: `sha256:${string}`;
 }
 export interface Span {
     startLine: number;
@@ -17,7 +17,7 @@ export interface Toolchain {
     id: string;
     version: string;
     executable?: string;
-    sha256?: string;
+    digest?: `sha256:${string}`;
 }
 export interface AnalysisInput<Variant> {
     root: string;

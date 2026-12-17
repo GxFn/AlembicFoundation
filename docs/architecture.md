@@ -768,12 +768,14 @@ type Gap = 'unsupported-language' | 'too-large' | 'parse-failed' | 'toolchain-mi
   | 'index-missing' | 'index-stale' | 'variant-mismatch' | 'input-changed' | 'tool-failed';
 type ProbeLevel = 'read' | 'tool' | 'compile' | 'project-code';
 
-interface FileDigest { path: string; sha256: string }       // path 相对 root，正斜杠
+interface FileDigest { path: string; digest: `sha256:${string}` }
+                                                            // path 相对 root，正斜杠；digest 是原始字节的
+                                                            // sha256，写法与 /input 相同
 interface Span { startLine: number; startColumn: number; endLine: number; endColumn: number }
                                                             // 行从 1 起；列从 0 起，按 UTF-16。
                                                             // 出现的范围是工具解析的名字：调用与构造为
                                                             // 被调名字，导入为模块说明符，基类为类型名
-interface Toolchain { id: string; version: string; executable?: string; sha256?: string }
+interface Toolchain { id: string; version: string; executable?: string; digest?: `sha256:${string}` }
 
 interface AnalysisInput<Variant> {
   root: string;
@@ -843,7 +845,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 - `LANG-10` `probe()` 不执行 `allow` 以外级别的操作。需要更高级别时写入 `missing[].needs`。
 - `LANG-11` `analyze()` 与 `probe()` 返回的对象，以及其中的适配器、工具链、读取摘要、声明、出现、范围、覆盖、变体与缺失项，都是原型为 `Object.prototype`、只含签名字段的普通对象，列表是普通数组。每次调用返回调用方拥有的新对象，修改它们不影响适配器以后的结果。`analyze()` 结果内的数组可以共用（如各文件的 `coverage[].roles`），这些数组的类型都是 `readonly`。
 
-路径越出 `root` 等输入错误以 `TypeError` 拒绝。工具缺失、崩溃、文件过大写入 `coverage[].gap`，仍返回其余结果。
+路径越出 `root`、摘要不是 `sha256:` 加 64 位小写十六进制等输入错误以 `TypeError` 拒绝。工具缺失、崩溃、文件过大写入 `coverage[].gap`，仍返回其余结果。
 
 `LANG-7` 中的名称核对用来弥补索引没有内容摘要的缺陷：切换分支后文件时间可能回退，仅比较时间会漏判。没有编译索引的适配器（如 TypeScript）中，`LANG-7` 指只按所选变体决定参与分析的文件与名字解析，不产生 `index-stale`、`index-missing`。
 

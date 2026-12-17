@@ -25,10 +25,10 @@ export type Gap =
   | 'tool-failed';
 export type ProbeLevel = 'read' | 'tool' | 'compile' | 'project-code';
 
-// path 相对 root，正斜杠。
+// path 相对 root，正斜杠；digest 是原始字节的 sha256，写法与 /input 相同。
 export interface FileDigest {
   path: string;
-  sha256: string;
+  digest: `sha256:${string}`;
 }
 // 行从 1 起；列从 0 起，按 UTF-16 码元。出现的范围是工具解析的名字：
 // 调用与构造为被调名字，导入为模块说明符，基类为类型名。
@@ -42,7 +42,7 @@ export interface Toolchain {
   id: string;
   version: string;
   executable?: string;
-  sha256?: string;
+  digest?: `sha256:${string}`;
 }
 
 export interface AnalysisInput<Variant> {

@@ -20,7 +20,7 @@
 
 ## 2 接口
 
-`@alembic/foundation/language` 与 `@alembic/lang-typescript` 的接口已移入 `architecture.md` 5.17。`lang-apple` 的接口在 M6b 开始时移入：
+`@alembic/foundation/language` 与 `@alembic/lang-typescript` 的接口已移入 `architecture.md` 5.17。M6a 把 `FileDigest`、`Toolchain` 的摘要字段改为 `` digest: `sha256:${string}` ``，与 `/input` 的读取结果写法相同（研究报告中是十六进制的 `sha256` 字段），宿主读到的摘要可以直接传入。`lang-apple` 的接口在 M6b 开始时移入：
 
 ```ts
 // @alembic/lang-apple

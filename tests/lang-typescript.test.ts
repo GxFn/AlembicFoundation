@@ -173,7 +173,7 @@ describe('lang-typescript 专有约定', () => {
     // 稀疏文件：读取前按大小拒绝，内容与摘要都不会被读取。
     writeFileSync(join(dir, 'src/huge.ts'), '');
     truncateSync(join(dir, 'src/huge.ts'), constants.MAX_STRING_LENGTH + 1);
-    const huge = { path: 'src/huge.ts', sha256: '0'.repeat(64) };
+    const huge = { path: 'src/huge.ts', digest: `sha256:${'0'.repeat(64)}` } as const;
     const all = [...listed, huge].sort((a, b) => (a.path < b.path ? -1 : 1));
     const big = await adapter.analyze(
       input({ root: dir, files: all, readRoots: [join(dir, 'node_modules')] })
