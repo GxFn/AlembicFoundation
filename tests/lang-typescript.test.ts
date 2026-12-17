@@ -579,6 +579,9 @@ describe('lang-typescript 专有约定', () => {
     expect(exported('src/shapes.ts#Util.twice')).toBe(true);
     expect(exported('src/shapes.ts#Circle.area')).toBeUndefined();
     expect(exported('src/main.ts#local@13:11')).toBeUndefined();
+    // export = 导出的实体算导出，模块中没有导出的为假。
+    expect(exported('src/service.cts#Service')).toBe(true);
+    expect(exported('src/service.cts#helper')).toBe(false);
   });
 
   test('5.17 键中名字的 % # . ~ @ 与孤立代理项、路径中的 % # 写成 %XX，不与重载、嵌套的键混淆；name 不转义', async () => {

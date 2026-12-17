@@ -334,7 +334,7 @@
       "package": "@alembic/lang-typescript",
       "entry": null,
       "implements": "language",
-      "maxLines": 1002,
+      "maxLines": 1003,
       "imports": [
         "node:buffer",
         "node:crypto",

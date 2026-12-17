@@ -663,8 +663,10 @@ async function analyze(request: Request): Promise<Reply> {
     if (symbol === undefined) {
       return undefined;
     }
+    // 5.17：export = 导出的实体也算导出；getExportsOfModule 给出的是它的成员。
+    const equals = symbol.exports?.get(ts.InternalSymbolName.ExportEquals);
     const nodes = new Set<ts.Node>();
-    for (const s of checker.getExportsOfModule(symbol)) {
+    for (const s of [...checker.getExportsOfModule(symbol), ...(equals ? [equals] : [])]) {
       for (const d of alias(s)?.declarations ?? []) {
         nodes.add(d);
       }
