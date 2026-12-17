@@ -693,6 +693,169 @@ describe('lang-typescript 专有约定', () => {
     expect(names.get('we%23ird%25.ts#C.%uD800')).toBe('\uD800');
   });
 
+  test('5.17 角色：import type、export from、类型与表达式中的 import()、import = 是 import；标签模板、装饰器、JSX 组件是 call；构造不带 receiver', () => {
+    const roles = (file: string) =>
+      result.occurrences
+        .filter((o) => o.file === file)
+        .map((o) => [o.role, o.span.startLine, o.span.startColumn, o.targets, o.receiver]);
+    expect(roles('src/roles/use.tsx')).toEqual([
+      ['import', 1, 28, ['src/shapes.ts'], undefined],
+      ['import', 2, 47, ['src/roles/parts.ts'], undefined],
+      ['import', 4, 25, ['src/shapes.ts'], undefined],
+      ['import', 5, 23, ['src/shapes.ts'], undefined],
+      ['import', 8, 29, ['src/roles/parts.ts'], undefined],
+      ['import', 8, 58, ['src/roles/parts.ts'], undefined],
+      // <div /> 是内置元素，不输出。
+      ['call', 10, 14, ['src/roles/parts.ts#Comp'], undefined],
+      ['call', 11, 19, ['src/roles/parts.ts#tag'], undefined],
+      ['construct', 11, 40, ['src/roles/parts.ts#Base'], undefined],
+      ['call', 14, 1, ['src/roles/parts.ts#dec'], undefined],
+      // @factory() 中的调用照常是 call，装饰器本身不再输出。
+      ['call', 15, 1, ['src/roles/parts.ts#factory'], undefined],
+    ]);
+    expect(roles('src/roles/legacy.cts')).toEqual([
+      ['import', 1, 26, ['src/service.cts'], undefined],
+      ['construct', 3, 27, ['src/service.cts#Service'], undefined],
+    ]);
+  });
+
+  test('5.17 带 declare 的属性没有实现体，有初值的属性有', () => {
+    const body = (key: string) => result.declarations.find((d) => d.key === key)?.body;
+    expect(body('src/roles/parts.ts#Base.id')).toBe(false);
+    expect(body('src/roles/parts.ts#Base.name')).toBe(true);
+  });
+
+  test('5.17 extends 指向的配置不存在时全部文件记 variant-mismatch', async () => {
+    const dir = copy();
+    writeFileSync(join(dir, 'tsconfig.missing.json'), '{ "extends": "./absent.json" }');
+    writeFileSync(join(dir, 'tsconfig.package.json'), '{ "extends": "@absent/base/tsconfig" }');
+    const all = digestsOf(dir);
+    for (const tsconfig of ['tsconfig.missing.json', 'tsconfig.package.json']) {
+      const failed = await adapter.analyze(input({ root: dir, files: all, variant: { tsconfig } }));
+      const gaps = new Map(failed.coverage.map((c) => [c.path, c.gap]));
+      expect(gaps.get('src/main.ts')).toBe('variant-mismatch');
+      expect(failed.declarations).toEqual([]);
+    }
+  });
+
+  test('5.17 root 之上的 node_modules（含自动包含的 @types）不读：reads 为空，导入与调用没有目标', async () => {
+    const outer = temp();
+    const pkg = join(outer, 'node_modules/outside-pkg');
+    const types = join(outer, 'node_modules/@types/globalthing');
+    mkdirSync(pkg, { recursive: true });
+    mkdirSync(types, { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), '{ "name": "outside-pkg", "types": "index.d.ts" }');
+    writeFileSync(join(pkg, 'index.d.ts'), 'export declare function fromOutside(): void;\n');
+    writeFileSync(join(types, 'package.json'), '{ "name": "@types/globalthing" }');
+    writeFileSync(join(types, 'index.d.ts'), 'declare function globalThing(): void;\n');
+    const dir = join(outer, 'project');
+    mkdirSync(join(dir, 'node_modules'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), '{ "type": "module" }');
+    // 没有 "types": []：TypeScript 自动包含 @types 下的包，并向上级目录查找。
+    const options = { module: 'NodeNext', strict: true };
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }));
+    const source = "import { fromOutside } from 'outside-pkg';\nfromOutside();\nglobalThing();\n";
+    writeFileSync(join(dir, 'main.ts'), source);
+    const readRoots = [join(dir, 'node_modules')];
+    const bounded = await adapter.analyze(input({ root: dir, files: digestsOf(dir), readRoots }));
+    expect(bounded.reads).toEqual([]);
+    expect(bounded.occurrences.map((o) => [o.role, o.targets, o.unresolved])).toEqual([
+      ['import', [], 'no-target'],
+      ['call', [], 'no-target'],
+      ['call', [], 'no-target'],
+    ]);
+  });
+
+  test('5.17 路径与真实路径都在允许的目录内才读：经 readRoots 中的链接到达其外、经其外的链接到达其中，都不读', async () => {
+    const outer = temp();
+    const dir = join(outer, 'project');
+    // 包在 readRoots 之外，经 node_modules 中的链接到达。
+    mkdirSync(join(outer, 'pkg'));
+    writeFileSync(join(outer, 'pkg/package.json'), '{ "name": "linked", "types": "index.d.ts" }');
+    writeFileSync(join(outer, 'pkg/index.d.ts'), 'export declare function fromLinked(): void;\n');
+    mkdirSync(join(dir, 'node_modules/dep'), { recursive: true });
+    symlinkSync(join(outer, 'pkg'), join(dir, 'node_modules/linked'));
+    // readRoots 之外的路径，链接到 readRoots 中的文件。
+    writeFileSync(
+      join(dir, 'node_modules/dep/index.d.ts'),
+      'declare function fromAlias(): void;\n'
+    );
+    symlinkSync(join(dir, 'node_modules/dep/index.d.ts'), join(outer, 'alias.d.ts'));
+    writeFileSync(join(dir, 'package.json'), '{ "type": "module" }');
+    const options = { module: 'NodeNext', strict: true, types: [] };
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }));
+    const source = [
+      `/// <reference path=${JSON.stringify(join(outer, 'alias.d.ts'))} />`,
+      "import { fromLinked } from 'linked';",
+      'fromLinked();',
+      'fromAlias();',
+      '',
+    ];
+    writeFileSync(join(dir, 'main.ts'), source.join('\n'));
+    const readRoots = [join(dir, 'node_modules')];
+    const bounded = await adapter.analyze(input({ root: dir, files: digestsOf(dir), readRoots }));
+    expect(bounded.reads).toEqual([]);
+    expect(bounded.occurrences.map((o) => [o.role, o.targets, o.unresolved])).toEqual([
+      ['import', [], 'no-target'],
+      ['call', [], 'no-target'],
+      ['call', [], 'no-target'],
+    ]);
+  });
+
+  test('LANG-3 遍历一个文件时检查器栈溢出（2 万层类型别名）只把这个文件记为 tool-failed', async () => {
+    const dir = temp();
+    writeFileSync(join(dir, 'package.json'), '{ "type": "module" }');
+    const options = { module: 'NodeNext', strict: true, types: [] };
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }));
+    // 解析与绑定都不递归；检查 x.m() 时逐层解析别名，递归深度与链长成正比。
+    const chain = ['export function deep(): void {', '  let x!: T20000;', '  x.m();'];
+    chain.push('  type T0 = { m(): void };');
+    for (let i = 1; i <= 20_000; i++) {
+      chain.push(`  type T${i} = T${i - 1};`);
+    }
+    writeFileSync(join(dir, 'deep.ts'), [...chain, '}', ''].join('\n'));
+    writeFileSync(join(dir, 'other.ts'), 'export function ok(): void {}\nok();\n');
+    const failed = await adapter.analyze(
+      input({ root: dir, files: digestsOf(dir), readRoots: [] })
+    );
+    const gaps = new Map(failed.coverage.map((c) => [c.path, c.gap]));
+    expect(gaps.get('deep.ts')).toBe('tool-failed');
+    expect(gaps.get('other.ts')).toBeUndefined();
+    expect(failed.declarations.map((d) => d.key)).toEqual(['other.ts', 'other.ts#ok']);
+    expect(failed.occurrences.map((o) => o.targets)).toEqual([['other.ts#ok']]);
+  });
+
+  test('LANG-6 同一个常驻子进程上切换 moduleDetection 不同的变体时，语法树缓存不混用，身份不同', async () => {
+    const dir = temp();
+    writeFileSync(join(dir, 'package.json'), '{ "type": "module" }');
+    const options = { module: 'NodeNext', strict: true, types: [] };
+    const config = (moduleDetection: string) =>
+      JSON.stringify({ compilerOptions: { ...options, moduleDetection } });
+    writeFileSync(join(dir, 'tsconfig.json'), config('force'));
+    writeFileSync(join(dir, 'tsconfig.legacy.json'), config('legacy'));
+    writeFileSync(join(dir, 'script.ts'), 'function f(): void {}\nf();\n');
+    const all = digestsOf(dir);
+    const warm = createTypeScriptAdapter();
+    const run = (tsconfig: string) =>
+      warm.analyze(input({ root: dir, files: all, readRoots: [], variant: { tsconfig } }));
+    try {
+      // force：没有导入导出的文件也是模块，顶层声明给出 exported；legacy：是脚本，不给。
+      const forced = await run('tsconfig.json');
+      const legacy = await run('tsconfig.legacy.json');
+      expect(forced.declarations.find((d) => d.key === 'script.ts#f')?.exported).toBe(false);
+      expect(legacy.declarations.find((d) => d.key === 'script.ts#f')).not.toHaveProperty(
+        'exported'
+      );
+      expect(await run('tsconfig.json')).toEqual(forced);
+      // 两个变体的 files、reads 与缺口都相同，身份只因所选的变体不同而不同。
+      expect(legacy.reads).toEqual(forced.reads);
+      expect(legacy.coverage).toEqual(forced.coverage);
+      expect(legacy.identity).not.toBe(forced.identity);
+    } finally {
+      await warm.close();
+    }
+  });
+
   test('LANG-6 files 之外的 tsconfig 在 root 内读取并记入 reads', async () => {
     const withoutConfig = files.filter((f) => f.path !== 'tsconfig.json');
     const read = await adapter.analyze(input({ files: withoutConfig }));
