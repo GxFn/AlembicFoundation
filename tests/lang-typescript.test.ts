@@ -312,6 +312,8 @@ describe('lang-typescript 专有约定', () => {
 
   test('LANG-3 子进程无法启动（EMFILE）时以启动的错误拒绝，不是 TypeError，也不记 tool-failed', () => {
     // 子宿主降低描述符上限并占满，再空出 1 至 3 个：创建 IPC 通道要 2 个，空出 1 个时必然失败。
+    // Linux 上 libuv 建好通道后还要再建一个管道等待 exec，这一步失败时 Node 不关闭通道的宿主一端
+    // （每次泄漏一个描述符，见 5.17 已知限制），所以每轮之后重新占满，不按数量放回。
     const entry = pathToFileURL(join(built, 'dist', 'lang-typescript.js')).href;
     const shared = { root, files, readRoots: [join(root, 'node_modules')], toolchain, privateDir };
     const code = `
@@ -329,7 +331,7 @@ describe('lang-typescript 专有约定', () => {
         const input = { ...shared, variant: { tsconfig: 'tsconfig.json' }, signal };
         outcomes.push(await adapter.analyze(input).then(() => 'result', (e) => e.code ?? e.name));
         await adapter.close();
-        for (let i = 0; i < free; i++) held.push(openSync('/dev/null', 'r'));
+        try { for (;;) held.push(openSync('/dev/null', 'r')); } catch {}
       }
       for (const fd of held) closeSync(fd);
       console.log(JSON.stringify(outcomes));`;
@@ -338,6 +340,7 @@ describe('lang-typescript 专有约定', () => {
       ['-c', 'ulimit -n 128 && exec "$0" --input-type=module -e "$1"', process.execPath, code],
       { encoding: 'utf8', timeout: 60_000 }
     );
+    expect(run.status, run.stderr).toBe(0);
     const outcomes: string[] = JSON.parse(run.stdout);
     expect(outcomes[0]).toBe('EMFILE');
     for (const outcome of outcomes) {
