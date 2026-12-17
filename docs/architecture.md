@@ -794,7 +794,7 @@ interface Declaration {
 interface Occurrence {
   role: Role; file: string; span: Span;
   from?: string;                      // 包围它的声明，缺省表示文件级
-  targets: readonly string[];         // 工具给出的全部目标
+  targets: readonly string[];         // files 之内的目标，可能不在本结果的 declarations 中
   unresolved?: Unresolved;            // targets 为空时必填；非空时出现表示还有输入之外的目标
   dynamic?: boolean;                  // 工具标为动态派发
   receiver?: string;                  // 工具给出的接收者类型
@@ -833,8 +833,8 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 
 - `LANG-1` `probe()` 与 `analyze()` 只写 `privateDir` 和系统临时目录，项目目录前后完全一致。
 - `LANG-2` 没有 `project-code` 授权时，不启动项目内的解释器，不加载项目 `node_modules` 里的编译器，不求值构建清单。
-- `LANG-3` `files` 中每个文件在 `coverage` 中恰好出现一次。`roles` 中没有列出的角色表示未知，不表示没有。
-- `LANG-4` `targets` 是工具给出的目标中位于 `files` 之内的部分，不按可信度过滤，不去重。为空时必须带 `unresolved`；非空时带 `unresolved`（只可能是 `outside-input`）表示工具还给了 `files` 之外的目标。
+- `LANG-3` `files` 中每个文件在 `coverage` 中恰好出现一次。`roles` 中没有列出的角色表示未知，不表示没有。给出 `scope` 时只输出 `scope` 中文件的声明与出现，`scope` 之外的文件在 `coverage` 中 `declarations` 为假、`roles` 为空。
+- `LANG-4` `targets` 是工具给出的目标中位于 `files` 之内的部分，不按可信度过滤，不去重。为空时必须带 `unresolved`；非空时带 `unresolved`（只可能是 `outside-input`）表示工具还给了 `files` 之外的目标。`targets` 中的键可能不在本结果的 `declarations` 中，例如 `scope` 之外文件的声明不输出。
 - `LANG-5` 行从 1 起，列从 0 起按 UTF-16 码元。出现的 `span` 是工具解析的名字所在的范围：调用与构造为被调名字，导入为模块说明符，基类为类型名。文件内容与摘要不一致时，该文件记为 `input-changed`，不输出它的记录。
 - `LANG-6` `identity` 由适配器版本与代码摘要、工具链、`variant`、`files` 与 `reads` 的摘要、`scope`，以及各文件的缺口（`path` 与 `gap`，按路径排序）计算。身份相同则结果相同。各数组按固定顺序排列。
 - `LANG-7` 编译索引只使用与 `variant` 匹配的单元。单元比源文件旧，或索引记录的位置上不是该符号的名称时，该文件记为 `index-stale`，不输出它的记录。

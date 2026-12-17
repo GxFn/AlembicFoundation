@@ -54,7 +54,7 @@ export interface ContractSubject<V> {
   // LANG-6：追加到文件末尾的文字与它新增的声明名；这个文件与摘要不符时，reads 不变。
   change: { file: string; text: string; name: string };
   sites: {
-    union: Site; // LANG-4：工具给出两个以上目标
+    union: Site; // LANG-3、LANG-4：工具给出两个以上目标，都在别的文件中
     partial: Site; // LANG-4：工具给出的目标一部分在 files 之外
     untyped: Site; // LANG-4：untyped-receiver
     outside: Site; // LANG-4：outside-input
@@ -229,6 +229,23 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       }
       const reported = main.coverage.filter((c) => c.declarations);
       expect(reported.length).toBeGreaterThan(0);
+    });
+
+    test('LANG-3 LANG-4 给出 scope 时只输出其中文件的记录，targets 可以指向结果中没有的声明', async () => {
+      const file = subject.sites.union.file;
+      const scoped = await adapter.analyze(input({ scope: [file] }));
+      expect(scoped.coverage.map((c) => c.path)).toEqual(main.coverage.map((c) => c.path));
+      for (const c of scoped.coverage) {
+        if (c.path === file) {
+          expect(c.declarations).toBe(true);
+        } else {
+          expect(c, c.path).toMatchObject({ declarations: false, roles: [] });
+        }
+      }
+      expect(new Set(scoped.declarations.map((d) => d.file))).toEqual(new Set([file]));
+      expect(scoped.occurrences).toEqual(main.occurrences.filter((o) => o.file === file));
+      const keys = new Set(scoped.declarations.map((d) => d.key));
+      expect(at(scoped, subject.sites.union).targets.some((key) => !keys.has(key))).toBe(true);
     });
 
     test('LANG-3 收到适配器没有的工具链时全部文件记 toolchain-missing', async () => {

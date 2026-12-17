@@ -220,16 +220,6 @@ describe('lang-typescript 专有约定', () => {
     expect(missing.declarations).toEqual([]);
   });
 
-  test('LANG-3 scope 只限制记录，全部文件仍在 coverage 中', async () => {
-    const scoped = await adapter.analyze(input({ scope: ['src/main.ts'] }));
-    expect(scoped.coverage.map((c) => c.path)).toEqual(files.map((f) => f.path));
-    expect(scoped.coverage.filter((c) => c.declarations).map((c) => c.path)).toEqual([
-      'src/main.ts',
-    ]);
-    expect(new Set(scoped.declarations.map((d) => d.file))).toEqual(new Set(['src/main.ts']));
-    expect(scoped.occurrences).toEqual(result.occurrences.filter((o) => o.file === 'src/main.ts'));
-  });
-
   test('LANG-4 重载调用的目标只有工具解析出的那个重载签名', () => {
     expect(occurrence(19, 11)?.targets).toEqual(['src/shapes.ts#total']);
     expect(occurrence(20, 9)?.targets).toEqual(['src/shapes.ts#total~2']);

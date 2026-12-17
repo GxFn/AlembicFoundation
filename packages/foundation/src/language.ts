@@ -71,7 +71,7 @@ export interface Occurrence {
   file: string;
   span: Span;
   from?: string; // 包围它的声明，缺省表示文件级
-  targets: readonly string[]; // 工具给出的全部目标
+  targets: readonly string[]; // files 之内的目标，可能不在本结果的 declarations 中
   unresolved?: Unresolved; // targets 为空时必填；非空时出现表示还有输入之外的目标
   dynamic?: boolean; // 工具标为动态派发
   receiver?: string; // 工具给出的接收者类型
