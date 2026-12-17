@@ -66,23 +66,25 @@ function check(input: AnalysisInput<TypeScriptVariant>) {
 }
 
 // LANG-6：由适配器版本、工具链、变体、files 与 reads 的摘要计算。scope 改变输出的记录，也计入。
+// 各文件的缺口也计入：input-changed、too-large、tool-failed 取决于读取时的文件与工具是否出错，
+// 不由摘要决定。
 function identity(
   input: AnalysisInput<TypeScriptVariant>,
   adapter: { id: string; version: string },
-  reads: readonly FileDigest[]
+  reads: readonly FileDigest[],
+  coverage: readonly FileCoverage[]
 ) {
   const digests = (list: readonly FileDigest[]) =>
     [...list].sort(byPath).map((f) => [f.path, f.sha256]);
   const { id, version, executable = null, sha256 = null } = input.toolchain;
   const scope = input.scope ? [...input.scope].sort() : null;
+  const gaps = coverage.flatMap((c) => (c.gap === undefined ? [] : [[c.path, c.gap]]));
   const parts = [
     [adapter.id, adapter.version],
     [id, version, executable, sha256],
+    [input.variant.tsconfig, digests(input.files), digests(reads), scope, gaps],
   ];
-  const content = [input.variant.tsconfig, digests(input.files), digests(reads), scope];
-  return createHash('sha256')
-    .update(JSON.stringify([...parts, ...content]))
-    .digest('hex');
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 // 子进程的回复按行编码（见 typescript-service 的 Reply），还原为契约中的对象，同一字符串共用。
@@ -213,7 +215,7 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       reads: readonly FileDigest[],
       records: Pick<AnalysisResult, 'declarations' | 'occurrences' | 'coverage'>
     ): AnalysisResult => ({
-      identity: identity(input, adapter, reads),
+      identity: identity(input, adapter, reads, records.coverage),
       adapter,
       toolchain,
       reads,

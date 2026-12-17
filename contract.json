@@ -96,7 +96,7 @@
         "LANG-3": "files 中每个文件在 coverage 中恰好出现一次，roles 中没有列出的角色表示未知",
         "LANG-4": "targets 是工具给出的目标中位于 files 之内的部分，不按可信度过滤、不去重；为空时必须带 unresolved，非空时带 unresolved（只可能是 outside-input）表示工具还给了 files 之外的目标",
         "LANG-5": "行从 1 起、列从 0 起按 UTF-16，出现取工具解析的名字范围；内容与摘要不一致的文件记 input-changed 且不输出记录",
-        "LANG-6": "identity 由适配器版本、工具链、variant、files 与 reads 的摘要计算，身份相同则结果相同，各数组顺序固定",
+        "LANG-6": "identity 由适配器版本、工具链、variant、files 与 reads 的摘要、scope 以及 coverage 中各文件的缺口计算，身份相同则结果相同、没有例外，各数组顺序固定",
         "LANG-7": "编译索引只使用与 variant 匹配的单元，单元过期或位置上不是该符号的名称时记 index-stale 且不输出记录",
         "LANG-8": "signal 触发后以 signal.reason 拒绝，不返回部分结果，返回前相关子进程已经退出",
         "LANG-9": "close 可重复调用并结束全部常驻子进程，之后的 analyze 得到 CLOSED",

@@ -183,11 +183,13 @@ describe('lang-typescript 专有约定', () => {
     expect(big.declarations.some((d) => d.file === 'src/main.ts')).toBe(true);
   });
 
-  test('LANG-3 工具进程在分析途中退出时全部文件记 tool-failed', async () => {
+  test('LANG-3 LANG-6 工具进程在分析途中退出时全部文件记 tool-failed，身份与正常结果不同', async () => {
     const before = toolProcesses(tool);
     const fresh = createTypeScriptAdapter();
+    // 不给 readRoots：正常结果也没有 reads，两次的身份只可能因缺口而不同。
+    const bare = () => input({ readRoots: [] });
     try {
-      const pending = fresh.analyze(input());
+      const pending = fresh.analyze(bare());
       const started = () => toolProcesses(tool).filter((pid) => !before.includes(pid));
       await until(() => started().length > 0);
       for (const pid of started()) {
@@ -198,6 +200,10 @@ describe('lang-typescript 专有约定', () => {
       expect(crashed.declarations).toEqual([]);
       expect(crashed.occurrences).toEqual([]);
       // 下一次分析重新启动子进程。
+      const normal = await fresh.analyze(bare());
+      expect(normal.coverage.some((c) => c.gap === 'tool-failed')).toBe(false);
+      expect(normal.reads).toEqual(crashed.reads);
+      expect(crashed.identity).not.toBe(normal.identity);
       expect(await fresh.analyze(input())).toEqual(result);
     } finally {
       await fresh.close();

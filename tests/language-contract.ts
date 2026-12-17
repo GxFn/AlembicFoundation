@@ -51,7 +51,8 @@ export interface ContractSubject<V> {
   unsupported: string; // LANG-3：适配器不支持的文件
   excluded: string; // LANG-3、LANG-7：只属于 otherVariant 的文件
   spans: readonly (Site & { role: Role; endColumn: number })[]; // LANG-5：名字的范围，含一处补充平面字符之后的位置
-  change: { file: string; text: string; name: string }; // LANG-6：追加到文件末尾的文字与它新增的声明名
+  // LANG-6：追加到文件末尾的文字与它新增的声明名；这个文件与摘要不符时，reads 不变。
+  change: { file: string; text: string; name: string };
   sites: {
     union: Site; // LANG-4：工具给出两个以上目标
     partial: Site; // LANG-4：工具给出的目标一部分在 files 之外
@@ -291,6 +292,25 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       });
       expect(result.declarations.filter((d) => d.file === file)).toEqual([]);
       expect(result.occurrences.filter((o) => o.file === file)).toEqual([]);
+    });
+
+    test('LANG-6 摘要不变而读到的内容已变（input-changed）时，身份与正常结果不同', async () => {
+      const copy = copyProject();
+      const digests = digestsOf(copy);
+      const at = () =>
+        input({
+          root: copy,
+          files: digests,
+          readRoots: subject.readRoots.map((r) => join(copy, r)),
+        });
+      const normal = await adapter.analyze(at());
+      const file = subject.change.file;
+      appendFileSync(join(copy, file), '\n');
+      const changed = await adapter.analyze(at());
+      expect(changed.coverage.find((c) => c.path === file)?.gap).toBe('input-changed');
+      // 读到的 files 之外的文件相同，身份只可能因缺口而不同。
+      expect(changed.reads).toEqual(normal.reads);
+      expect(changed.identity).not.toBe(normal.identity);
     });
 
     test('LANG-6 相同输入得到相同结果，数组顺序固定', async () => {
