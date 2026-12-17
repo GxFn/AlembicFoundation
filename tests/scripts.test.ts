@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -155,6 +156,55 @@ describe('check scripts fail on injected violations', () => {
     );
   });
 
+  test('boundaries rejects a third-party dependency that is not pinned to an exact version', () => {
+    proves(
+      'boundaries.mjs',
+      (dir) =>
+        edit(dir, 'packages/lang-typescript/package.json', (t) =>
+          t.replace('"typescript": "5.9.3"', '"typescript": "^5.9.3"')
+        ),
+      /dependency typescript must be pinned to an exact version, got \^5\.9\.3/
+    );
+  });
+
+  test('boundaries rejects a third-party import in a package that does not declare it', () => {
+    proves(
+      'boundaries.mjs',
+      (dir) =>
+        edit(
+          dir,
+          'packages/foundation-node/src/input.ts',
+          (t) => `import type ts from 'typescript';\n${t}`
+        ),
+      /input\.ts: third-party or upper-layer import: typescript/
+    );
+  });
+
+  test('boundaries rejects exporting a package-internal module', () => {
+    proves(
+      'boundaries.mjs',
+      (dir) =>
+        edit(dir, 'packages/lang-typescript/package.json', (t) =>
+          t.replace(
+            '"exports": {',
+            '"exports": {\n    "./typescript-service": { "types": "./dist/typescript-service.d.ts", "import": "./dist/typescript-service.js" },'
+          )
+        ),
+      /packages\/lang-typescript: exports must be exactly the contract entries/
+    );
+  });
+
+  test('boundaries accepts ids of the implemented module in catch comments, not of others', () => {
+    proves(
+      'boundaries.mjs',
+      (dir) =>
+        edit(dir, 'packages/lang-typescript/src/typescript-service.ts', (t) =>
+          t.replace('// LANG-1：读取边界之外', '// INPUT-1：读取边界之外')
+        ),
+      /typescript-service\.ts:\d+: error handling without a contract id of this module/
+    );
+  });
+
   test('contracts rejects a contract id missing from test titles', () => {
     proves(
       'contracts.mjs',
@@ -191,6 +241,15 @@ describe('check scripts fail on injected violations', () => {
     );
   });
 
+  test('contracts counts titles in reusable contract suites only under their naming rule', () => {
+    proves(
+      'contracts.mjs',
+      (dir) =>
+        renameSync(join(dir, 'tests/language-contract.ts'), join(dir, 'tests/language-suite.ts')),
+      /no test title: .*LANG-8/
+    );
+  });
+
   test('contracts rejects an id absent from the architecture document', () => {
     proves(
       'contracts.mjs',
@@ -208,6 +267,18 @@ describe('check scripts fail on injected violations', () => {
           'export declare const extra: 1;\n'
         ),
       /api\/foundation\/map\.d\.ts: public API changed/
+    );
+  });
+
+  test('api rejects a snapshot for a package-internal module', () => {
+    proves(
+      'api.mjs',
+      (dir) =>
+        writeFileSync(
+          join(dir, 'api/lang-typescript/typescript-service.d.ts'),
+          'export interface Request {}\n'
+        ),
+      /api\/lang-typescript\/typescript-service\.d\.ts: stale snapshot/
     );
   });
 
@@ -232,6 +303,18 @@ describe('check scripts fail on injected violations', () => {
           cpSync(exclude, join(dir, '.git', 'info', 'exclude'));
         }
       }
+    );
+  });
+
+  test('consumer rejects runtime exports from a types-only entry', { timeout: 180_000 }, () => {
+    proves(
+      'consumer.mjs',
+      (dir) =>
+        appendFileSync(
+          join(dir, 'packages/foundation/dist/language.js'),
+          'export const leaked = 1;\n'
+        ),
+      /unexpected exports in @alembic\/foundation\/language/
     );
   });
 
