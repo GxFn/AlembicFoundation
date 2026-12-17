@@ -249,6 +249,16 @@ const signed = (node: ts.Node): node is Signed =>
   ts.isMethodSignature(node) ||
   ts.isConstructorDeclaration(node) ||
   ts.isFunctionExpression(node);
+// 5.17：键的组成部分中有含义的字符写成 %XX：名字中的 % # . ~ @，路径中的 % #；名字中孤立的
+// 代理项写成 %uD800 的形式（路径已校验为良构字符串）。
+const percent = (c: string) => {
+  const code = c.charCodeAt(0);
+  return `%${code >= 0xd800 ? 'u' : ''}${code.toString(16).toUpperCase()}`;
+};
+const special = /[%#.~@]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const nameKey = (name: string) => name.replace(special, percent);
+const pathKey = (path: string) => path.replace(/[%#]/g, percent);
+
 // 源码中从类型参数或参数表到返回类型的部分，空白合并为一个空格。没有返回类型时止于右括号：
 // 参数表之后跳过注释的第一个记号（注释里也可能有括号）。
 const scanner = ts.createScanner(ts.ScriptTarget.Latest, true);
@@ -680,10 +690,10 @@ async function analyze(request: Request): Promise<Reply> {
       ambient: boolean,
       fields: Fields = {}
     ) => {
-      const prefix = parent.prefix === '' ? name : `${parent.prefix}.${name}`;
+      const prefix = parent.prefix === '' ? nameKey(name) : `${parent.prefix}.${nameKey(name)}`;
       const count = (counts.get(prefix) ?? 0) + 1;
       counts.set(prefix, count);
-      const key = `${path}#${prefix}${count > 1 ? `~${count}` : ''}`;
+      const key = `${pathKey(path)}#${prefix}${count > 1 ? `~${count}` : ''}`;
       const span = spanOf(file, node.getStart(file), node.end);
       const container = parent.key === undefined ? {} : { container: parent.key };
       const body = hasBody(node, ambient);
@@ -814,7 +824,7 @@ async function analyze(request: Request): Promise<Reply> {
     };
 
     map.set(file, {
-      key: path,
+      key: pathKey(path),
       name: path,
       kind: 'module',
       file: path,
@@ -858,7 +868,7 @@ async function analyze(request: Request): Promise<Reply> {
     const kind = kindOf(node);
     const container = enclosing(node, file, path);
     const declaration: Declaration = {
-      key: `${path}#${text}@${at.line}:${at.column}`,
+      key: `${pathKey(path)}#${nameKey(text)}@${at.line}:${at.column}`,
       name: text,
       kind,
       file: path,

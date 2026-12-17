@@ -581,6 +581,59 @@ describe('lang-typescript 专有约定', () => {
     expect(exported('src/main.ts#local@13:11')).toBeUndefined();
   });
 
+  test('5.17 键中名字的 % # . ~ @ 与孤立代理项、路径中的 % # 写成 %XX，不与重载、嵌套的键混淆；name 不转义', async () => {
+    const dir = temp();
+    writeFileSync(join(dir, 'package.json'), '{ "type": "module" }');
+    const options = { module: 'NodeNext', strict: true, types: [] };
+    writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: options }));
+    const source = [
+      'export class C {',
+      '  a(): void;',
+      '  a(x: number): void;',
+      '  a(x?: number) {}',
+      "  'a~2'() {}",
+      "  'a.b'() {}",
+      "  '@x'() {}",
+      "  '50%'() {}",
+      "  '#y'() {}",
+      "  '\\uD800'() {}",
+      '}',
+      "export const o = { a: { b: 1 }, 'a.b': 2 };",
+      'export function g() {',
+      "  const t = { 'm.n'() {} };",
+      "  t['m.n']();",
+      '}',
+      '',
+    ];
+    writeFileSync(join(dir, 'we#ird%.ts'), source.join('\n'));
+    const odd = await adapter.analyze(input({ root: dir, files: digestsOf(dir), readRoots: [] }));
+    const keys = odd.declarations.map((d) => d.key.replace('we%23ird%25.ts', '<file>'));
+    expect(keys).toEqual([
+      '<file>',
+      '<file>#C',
+      '<file>#C.a',
+      '<file>#C.a~2',
+      '<file>#C.a~3',
+      '<file>#C.a%7E2',
+      '<file>#C.a%2Eb',
+      '<file>#C.%40x',
+      '<file>#C.50%25',
+      '<file>#C.%23y',
+      '<file>#C.%uD800',
+      '<file>#o',
+      '<file>#o.a',
+      '<file>#o.a.b',
+      '<file>#o.a%2Eb',
+      '<file>#g',
+      '<file>#m%2En@14:14',
+    ]);
+    expect(odd.occurrences.map((o) => o.targets)).toEqual([['we%23ird%25.ts#m%2En@14:14']]);
+    const names = new Map(odd.declarations.map((d) => [d.key, d.name]));
+    expect(names.get('we%23ird%25.ts')).toBe('we#ird%.ts');
+    expect(names.get('we%23ird%25.ts#C.a%7E2')).toBe('a~2');
+    expect(names.get('we%23ird%25.ts#C.%uD800')).toBe('\uD800');
+  });
+
   test('LANG-6 files 之外的 tsconfig 在 root 内读取并记入 reads', async () => {
     const withoutConfig = files.filter((f) => f.path !== 'tsconfig.json');
     const read = await adapter.analyze(input({ files: withoutConfig }));
