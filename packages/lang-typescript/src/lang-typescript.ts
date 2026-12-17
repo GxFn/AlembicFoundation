@@ -193,6 +193,7 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
       });
     });
     const entry = { process: child, exited };
+    // LANG-9：子进程退出（宿主收到 exit）后才移出集合，close() 等集合中的每一个都退出。
     // 空闲的子进程可能被系统终止（例如内存不足），下次分析要重新启动，不能当作崩溃。
     void exited.then(() => {
       children.delete(entry);
@@ -204,7 +205,6 @@ export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
     return entry;
   };
   const end = (child: Child) => {
-    children.delete(child);
     child.process.kill('SIGKILL');
     return child.exited;
   };

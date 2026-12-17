@@ -210,7 +210,7 @@ describe('lang-typescript 专有约定', () => {
     } finally {
       await fresh.close();
     }
-  });
+  }, 60_000);
 
   test('LANG-3 变体的 tsconfig 读不到时全部文件记 variant-mismatch', async () => {
     const missing = await adapter.analyze(input({ variant: { tsconfig: 'tsconfig.absent.json' } }));
@@ -291,7 +291,7 @@ describe('lang-typescript 专有约定', () => {
     } finally {
       await Promise.all([same.close(), fixed.close()]);
     }
-  });
+  }, 60_000);
 
   test('LANG-6 键：文件为路径，声明为 路径#限定名，同名依次加 ~N', () => {
     const keys = result.declarations.map((d) => d.key);

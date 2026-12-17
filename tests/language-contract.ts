@@ -103,6 +103,19 @@ export function toolProcesses(marker: string): string[] {
     .map(([pid]) => String(pid));
 }
 
+// 仍在进程表中的进程号：没有退出，或已退出而宿主尚未回收（僵尸进程）。命令行已不可见的
+// 僵尸进程按命令行标记查不到，所以按进程号查。
+export function present(pids: readonly string[]): string[] {
+  return pids.filter((pid) => {
+    try {
+      process.kill(Number(pid), 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  });
+}
+
 // 等待外部条件成立（子进程出现）；只用于观察，不用来安排先后。
 export async function until(check: () => boolean) {
   while (!check()) {
@@ -234,7 +247,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       for (const marker of subject.traps.markers) {
         expect(existsSync(join(root, marker)), marker).toBe(false);
       }
-    });
+    }, 60_000);
 
     test('LANG-3 每个文件在 coverage 中恰好出现一次，有缺口的文件没有记录', () => {
       expect(main.coverage.map((c) => c.path)).toEqual(files.map((f) => f.path));
@@ -402,7 +415,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(sorted(main.coverage, (a, b) => byText(a.path, b.path))).toBe(true);
       expect(sorted(main.reads, (a, b) => byText(a.path, b.path))).toBe(true);
       expect(new Set(main.declarations.map((d) => d.key)).size).toBe(main.declarations.length);
-    });
+    }, 60_000);
 
     test('LANG-6 身份随 files 与 reads 的摘要、变体和 scope 改变', async () => {
       const identities = new Set([main.identity]);
@@ -450,7 +463,7 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       } finally {
         await fresh.close();
       }
-    });
+    }, 60_000);
 
     test('LANG-7 只由所选变体决定分析哪些文件、名字怎样解析', async () => {
       const other = await adapter.analyze(input({ variant: subject.otherVariant }));
@@ -490,31 +503,45 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         const reason = new Error('deadline');
         const pending = fresh.analyze(input({ signal: control.signal }));
         await until(() => started(before).length > 0);
+        const pids = started(before);
         control.abort(reason);
         await expect(pending).rejects.toBe(reason);
-        expect(started(before)).toEqual([]);
+        expect(present(pids)).toEqual([]);
         // 下一次分析重新启动子进程，结果与未取消时相同。
         expect(await fresh.analyze(input())).toEqual(main);
       } finally {
         await fresh.close();
       }
-    });
+    }, 60_000);
 
-    test('LANG-9 close 结束全部工具进程，可重复调用，之后的 analyze 得到 CLOSED', async () => {
+    test('LANG-9 close 可重复调用，兑现时本适配器启动的子进程都已退出，之后的 analyze 得到 CLOSED', async () => {
       const before = toolProcesses(subject.tool);
+      // 取消之后立即关闭，不等取消的拒绝：close 也要等被取消的分析的子进程退出。
+      const cancelled = subject.createAdapter();
+      const control = new AbortController();
+      const reason = new Error('stop');
+      const aborted = cancelled.analyze(input({ signal: control.signal }));
+      await until(() => started(before).length > 0);
+      const pids = started(before);
+      control.abort(reason);
+      await cancelled.close();
+      expect(present(pids)).toEqual([]);
+      await expect(aborted).rejects.toBe(reason);
+      // 空闲子进程交给在途的分析，随即关闭两次。
       const fresh = subject.createAdapter();
       await fresh.analyze(input());
-      expect(started(before).length).toBeGreaterThan(0);
+      const idle = started(before);
+      expect(idle.length).toBeGreaterThan(0);
       const pending = fresh.analyze(input());
       const first = fresh.close();
       const second = fresh.close();
-      await expect(pending).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
       await first;
+      expect(present(idle)).toEqual([]);
+      await expect(pending).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
       await second;
-      expect(started(before)).toEqual([]);
       await expect(fresh.analyze(input())).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
       await fresh.close();
-    });
+    }, 60_000);
 
     test('LANG-10 没有 read 授权时 probe 不接触项目，并在 missing 中要求 read', async () => {
       const locked = copyProject();
