@@ -1,0 +1,413 @@
+// 语言适配器的契约测试套件（架构 5.17）。每个适配器包以适配器工厂、探测函数和样例项目调用 languageContract，
+// 样例项目由该包自己设计，套件只依赖下面列出的位置与文件。
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isFault } from '@alembic/foundation/fault';
+import type {
+  AnalysisInput,
+  AnalysisResult,
+  FileDigest,
+  LanguageAdapter,
+  Occurrence,
+  ProbeInput,
+  ProbeResult,
+  Role,
+  Span,
+  Toolchain,
+} from '@alembic/foundation/language';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+
+// 样例项目中一个出现的名字：行从 1 起，列从 0 起按 UTF-16。
+export interface Site {
+  file: string;
+  line: number;
+  column: number;
+}
+
+export interface ContractSubject<V> {
+  name: string;
+  createAdapter(): LanguageAdapter<V>;
+  probe(input: ProbeInput): Promise<ProbeResult<V>>;
+  project: string; // 样例项目目录，测试复制后使用；files 是其中 node_modules 以外的全部文件
+  readRoots: readonly string[]; // 相对项目根
+  variant: V;
+  otherVariant: V; // LANG-7
+  tool: string; // 适配器子进程命令行中的标识，用来确认子进程已经退出（LANG-8、LANG-9）
+  traps: { env: Record<string, string>; markers: readonly string[] }; // LANG-2：env 中的 {root} 换成项目根
+  unsupported: string; // LANG-3：适配器不支持的文件
+  excluded: string; // LANG-3、LANG-7：只属于 otherVariant 的文件
+  spans: readonly (Site & { role: Role; endColumn: number })[]; // LANG-5：名字的范围，含一处补充平面字符之后的位置
+  sites: {
+    union: Site; // LANG-4：工具给出两个以上目标
+    untyped: Site; // LANG-4：untyped-receiver
+    outside: Site; // LANG-4：outside-input
+    unknown: Site; // LANG-4：no-target
+    switched: Site & { main: string; other: string }; // LANG-7：两个变体下目标所在的文件
+  };
+}
+
+const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
+const temps: string[] = [];
+const temp = (prefix: string) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+};
+
+// 项目根之下的全部条目（含 node_modules）：类型、权限、大小、修改时间与内容摘要。
+function snapshot(root: string): string[] {
+  return readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .sort()
+    .map((path) => {
+      const s = lstatSync(join(root, path));
+      const digest = s.isFile() ? sha256(readFileSync(join(root, path))) : '';
+      return `${path} ${s.mode} ${s.size} ${s.mtimeMs} ${digest}`;
+    });
+}
+
+export function digestsOf(root: string): FileDigest[] {
+  return readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .filter((path) => !path.split('/').includes('node_modules'))
+    .filter((path) => lstatSync(join(root, path)).isFile())
+    .sort()
+    .map((path) => ({ path, sha256: sha256(readFileSync(join(root, path))) }));
+}
+
+// 本测试进程的子进程中，命令行含 marker 的那些（进程号）。
+export function toolProcesses(marker: string): string[] {
+  return execFileSync('ps', ['-A', '-o', 'pid=,ppid=,command='], { encoding: 'utf8' })
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter(
+      ([, ppid, ...command]) => Number(ppid) === process.pid && command.join(' ').includes(marker)
+    )
+    .map(([pid]) => String(pid));
+}
+
+// 等待外部条件成立（子进程出现）；只用于观察，不用来安排先后。
+export async function until(check: () => boolean) {
+  while (!check()) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+const at = (result: AnalysisResult, site: Site, role: Role = 'call'): Occurrence => {
+  const found = result.occurrences.filter(
+    (o) =>
+      o.file === site.file &&
+      o.role === role &&
+      o.span.startLine === site.line &&
+      o.span.startColumn === site.column
+  );
+  expect(found).toHaveLength(1);
+  return found[0] as Occurrence;
+};
+const compareSpan = (a: Span, b: Span) =>
+  a.startLine - b.startLine ||
+  a.startColumn - b.startColumn ||
+  b.endLine - a.endLine ||
+  b.endColumn - a.endColumn;
+const sorted = <T>(list: readonly T[], compare: (a: T, b: T) => number) =>
+  list.every((item, i) => i === 0 || compare(list[i - 1] as T, item) <= 0);
+const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+export function languageContract<V>(subject: ContractSubject<V>) {
+  describe(`${subject.name} language contract`, () => {
+    let root: string;
+    let before: string[];
+    let privateDir: string;
+    let files: FileDigest[];
+    let toolchain: Toolchain;
+    let adapter: LanguageAdapter<V>;
+    let main: AnalysisResult;
+    const input = (patch: Partial<AnalysisInput<V>> = {}): AnalysisInput<V> => ({
+      root,
+      files,
+      readRoots: subject.readRoots.map((r) => join(root, r)),
+      variant: subject.variant,
+      toolchain,
+      privateDir,
+      signal: AbortSignal.timeout(60_000),
+      ...patch,
+    });
+    const copyProject = () => {
+      const dir = temp('alembic-lang-');
+      cpSync(subject.project, dir, { recursive: true });
+      return dir;
+    };
+
+    beforeAll(async () => {
+      root = copyProject();
+      privateDir = temp('alembic-lang-private-');
+      before = snapshot(root);
+      files = digestsOf(root);
+      const found = await subject.probe({
+        root,
+        allow: ['read'],
+        env: {},
+        signal: AbortSignal.timeout(60_000),
+      });
+      toolchain = found.toolchains[0] as Toolchain;
+      adapter = subject.createAdapter();
+      main = await adapter.analyze(input());
+    });
+    afterAll(async () => {
+      await adapter.close();
+      for (const dir of temps.splice(0)) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('LANG-1 probe and analyze leave the project byte-for-byte unchanged', async () => {
+      await adapter.analyze(input({ variant: subject.otherVariant }));
+      await subject.probe({ root, allow: ['read'], env: {}, signal: AbortSignal.timeout(60_000) });
+      expect(snapshot(root)).toEqual(before);
+    });
+
+    test('LANG-1 paths that leave root are input errors: TypeError, nothing analyzed', async () => {
+      const outside = { path: '../outside.ts', sha256: sha256('') };
+      await expect(adapter.analyze(input({ files: [...files, outside] }))).rejects.toThrow(
+        TypeError
+      );
+      expect(snapshot(root)).toEqual(before);
+    });
+
+    test('LANG-2 without project-code nothing from the project is loaded or executed', async () => {
+      const env = Object.fromEntries(
+        Object.entries(subject.traps.env).map(([n, v]) => [n, v.replaceAll('{root}', root)])
+      );
+      const saved = Object.keys(env).map((n) => [n, process.env[n]] as const);
+      Object.assign(process.env, env);
+      // 子进程在宿主环境变量被设置之后启动。
+      const fresh = subject.createAdapter();
+      try {
+        const allow = ['read', 'tool', 'compile'] as const;
+        await subject.probe({ root, allow, env, signal: AbortSignal.timeout(60_000) });
+        await fresh.analyze(input());
+        await fresh.analyze(input({ variant: subject.otherVariant }));
+      } finally {
+        for (const [name, value] of saved) {
+          if (value === undefined) {
+            delete process.env[name];
+          } else {
+            process.env[name] = value;
+          }
+        }
+        await fresh.close();
+      }
+      for (const marker of subject.traps.markers) {
+        expect(existsSync(join(root, marker)), marker).toBe(false);
+      }
+    });
+
+    test('LANG-3 every file appears exactly once in coverage; files with a gap have no records', () => {
+      expect(main.coverage.map((c) => c.path)).toEqual(files.map((f) => f.path));
+      const gaps = new Map(main.coverage.map((c) => [c.path, c.gap]));
+      expect(gaps.get(subject.unsupported)).toBe('unsupported-language');
+      expect(gaps.get(subject.excluded)).toBe('variant-mismatch');
+      for (const c of main.coverage.filter((c) => c.gap !== undefined)) {
+        expect(c).toMatchObject({ declarations: false, roles: [] });
+        expect(main.declarations.filter((d) => d.file === c.path)).toEqual([]);
+        expect(main.occurrences.filter((o) => o.file === c.path)).toEqual([]);
+      }
+      const reported = main.coverage.filter((c) => c.declarations);
+      expect(reported.length).toBeGreaterThan(0);
+    });
+
+    test('LANG-3 a toolchain the adapter does not have marks every file toolchain-missing', async () => {
+      const other = { ...toolchain, version: `${toolchain.version}-absent` };
+      const result = await adapter.analyze(input({ toolchain: other }));
+      expect(result.toolchain).toEqual(other);
+      expect(new Set(result.coverage.map((c) => c.gap))).toEqual(new Set(['toolchain-missing']));
+      expect(result.declarations).toEqual([]);
+      expect(result.occurrences).toEqual([]);
+    });
+
+    test('LANG-4 targets are the raw tool answer; empty targets always carry unresolved', () => {
+      expect(at(main, subject.sites.union).targets.length).toBeGreaterThanOrEqual(2);
+      expect(at(main, subject.sites.union).unresolved).toBeUndefined();
+      expect(at(main, subject.sites.untyped)).toMatchObject({
+        targets: [],
+        unresolved: 'untyped-receiver',
+      });
+      expect(at(main, subject.sites.outside)).toMatchObject({
+        targets: [],
+        unresolved: 'outside-input',
+      });
+      expect(at(main, subject.sites.unknown)).toMatchObject({
+        targets: [],
+        unresolved: 'no-target',
+      });
+      for (const o of main.occurrences) {
+        expect(o.targets.length === 0, JSON.stringify(o)).toBe(o.unresolved !== undefined);
+      }
+    });
+
+    test('LANG-5 spans: 1-based lines, UTF-16 columns, covering the name the tool resolved', () => {
+      for (const s of subject.spans) {
+        expect(at(main, s, s.role).span).toEqual({
+          startLine: s.line,
+          startColumn: s.column,
+          endLine: s.line,
+          endColumn: s.endColumn,
+        });
+      }
+    });
+
+    test('LANG-5 a file whose content does not match its digest is input-changed with no records', async () => {
+      const file = subject.sites.union.file;
+      const changed = files.map((f) =>
+        f.path === file ? { path: f.path, sha256: sha256('x') } : f
+      );
+      const result = await adapter.analyze(input({ files: changed }));
+      expect(result.coverage.find((c) => c.path === file)).toEqual({
+        path: file,
+        declarations: false,
+        roles: [],
+        gap: 'input-changed',
+      });
+      expect(result.declarations.filter((d) => d.file === file)).toEqual([]);
+      expect(result.occurrences.filter((o) => o.file === file)).toEqual([]);
+    });
+
+    test('LANG-6 the same input gives the same result, arrays in a fixed order', async () => {
+      expect(await adapter.analyze(input())).toEqual(main);
+      const fresh = subject.createAdapter();
+      try {
+        expect(await fresh.analyze(input())).toEqual(main);
+      } finally {
+        await fresh.close();
+      }
+      expect(
+        sorted(main.declarations, (a, b) => byText(a.file, b.file) || compareSpan(a.span, b.span))
+      ).toBe(true);
+      expect(
+        sorted(main.occurrences, (a, b) => byText(a.file, b.file) || compareSpan(a.span, b.span))
+      ).toBe(true);
+      expect(sorted(main.coverage, (a, b) => byText(a.path, b.path))).toBe(true);
+      expect(sorted(main.reads, (a, b) => byText(a.path, b.path))).toBe(true);
+      expect(new Set(main.declarations.map((d) => d.key)).size).toBe(main.declarations.length);
+    });
+
+    test('LANG-6 identity follows the digests of files and reads, the variant and the scope', async () => {
+      const identities = new Set([main.identity]);
+      const changed = files.map((f, i) => (i === 0 ? { ...f, sha256: sha256('other') } : f));
+      identities.add((await adapter.analyze(input({ files: changed }))).identity);
+      identities.add((await adapter.analyze(input({ variant: subject.otherVariant }))).identity);
+      identities.add(
+        (await adapter.analyze(input({ scope: [subject.sites.union.file] }))).identity
+      );
+      expect(identities.size).toBe(4);
+      // 样例项目的 readRoots 在 root 之内，reads 的路径相对 root，不含 .. 段。
+      expect(main.reads.length).toBeGreaterThan(0);
+      for (const { path } of main.reads) {
+        expect(path.startsWith('/') || path.split('/').includes('..'), path).toBe(false);
+      }
+      // 改动 readRoots 中被读到的文件：files 不变，身份随 reads 改变。
+      const copy = copyProject();
+      const read = main.reads[0] as FileDigest;
+      writeFileSync(join(copy, read.path), `${readFileSync(join(copy, read.path), 'utf8')}\n`);
+      const moved = await adapter.analyze(
+        input({ root: copy, readRoots: subject.readRoots.map((r) => join(copy, r)) })
+      );
+      expect(moved.reads.find((r) => r.path === read.path)?.sha256).toBe(
+        sha256(readFileSync(join(copy, read.path)))
+      );
+      expect(moved.identity).not.toBe(main.identity);
+    });
+
+    test('LANG-7 only the chosen variant decides which files are analyzed and how names resolve', async () => {
+      const other = await adapter.analyze(input({ variant: subject.otherVariant }));
+      expect(other.coverage.find((c) => c.path === subject.excluded)?.gap).toBeUndefined();
+      const { switched } = subject.sites;
+      const fileOf = (result: AnalysisResult) =>
+        at(result, switched).targets.map(
+          (key) => result.declarations.find((d) => d.key === key)?.file
+        );
+      expect(fileOf(main)).toEqual([switched.main]);
+      expect(fileOf(other)).toEqual([switched.other]);
+    });
+
+    // 共用的适配器有常驻子进程，只看测试中新出现的。
+    const started = (before: string[]) =>
+      toolProcesses(subject.tool).filter((pid) => !before.includes(pid));
+
+    test('LANG-8 an already aborted signal rejects with its reason and starts nothing', async () => {
+      const before = toolProcesses(subject.tool);
+      const fresh = subject.createAdapter();
+      const reason = new Error('stop');
+      try {
+        await expect(fresh.analyze(input({ signal: AbortSignal.abort(reason) }))).rejects.toBe(
+          reason
+        );
+        expect(started(before)).toEqual([]);
+      } finally {
+        await fresh.close();
+      }
+    });
+
+    test('LANG-8 aborting mid-analysis rejects with the reason after the tool process exited', async () => {
+      const before = toolProcesses(subject.tool);
+      const fresh = subject.createAdapter();
+      try {
+        const control = new AbortController();
+        const reason = new Error('deadline');
+        const pending = fresh.analyze(input({ signal: control.signal }));
+        await until(() => started(before).length > 0);
+        control.abort(reason);
+        await expect(pending).rejects.toBe(reason);
+        expect(started(before)).toEqual([]);
+        // 下一次分析重新启动子进程，结果与未取消时相同。
+        expect(await fresh.analyze(input())).toEqual(main);
+      } finally {
+        await fresh.close();
+      }
+    });
+
+    test('LANG-9 close ends every tool process, can repeat, and later analyze gets CLOSED', async () => {
+      const before = toolProcesses(subject.tool);
+      const fresh = subject.createAdapter();
+      await fresh.analyze(input());
+      expect(started(before).length).toBeGreaterThan(0);
+      const pending = fresh.analyze(input());
+      const first = fresh.close();
+      const second = fresh.close();
+      await expect(pending).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
+      await first;
+      await second;
+      expect(started(before)).toEqual([]);
+      await expect(fresh.analyze(input())).rejects.toSatisfy((e) => isFault(e, 'CLOSED'));
+      await fresh.close();
+    });
+
+    test('LANG-10 probe without read does not touch the project and asks for read', async () => {
+      const locked = copyProject();
+      chmodSync(locked, 0o000);
+      try {
+        const signal = AbortSignal.timeout(60_000);
+        const result = await subject.probe({ root: locked, allow: [], env: {}, signal });
+        expect(result.variants).toEqual([]);
+        expect(result.missing.some((m) => m.needs === 'read')).toBe(true);
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+      const signal = AbortSignal.timeout(60_000);
+      const found = await subject.probe({ root, allow: ['read'], env: {}, signal });
+      expect(found.variants).toContainEqual(subject.variant);
+      expect(found.variants).toContainEqual(subject.otherVariant);
+    });
+  });
+}

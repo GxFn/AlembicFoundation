@@ -44,6 +44,7 @@
   /map        有界并发映射
   /cache      派生值缓存与同键合并
   /observe    操作事实与有界观测通道
+  /language   语言适配器的共用类型（只有类型）
 
 @alembic/foundation-node       只依赖 @alembic/foundation 与 Node 内置模块
   /context    请求身份传递
@@ -57,9 +58,12 @@
   /input      一次安全读取
   /search     全文与向量检索
   /journal    带持有者的任务记录与可续读事件
+
+@alembic/lang-typescript       依赖两个基础包与 typescript（精确版本）
+  （根入口）  TypeScript 语言适配器与 probe()
 ```
 
-两个包都没有根入口。包内部只允许以下运行时导入：
+两个基础包都没有根入口；语言适配器包只有根入口（每个依赖族一个包，见 5.17）。包内部只允许以下运行时导入：
 
 - `cache → fault`
 - `scope、gate、worker → fault`
@@ -70,15 +74,17 @@
 - `input → node:fs/promises、node:crypto`
 - `search → node:crypto`；只引用 `sqlite` 的类型
 - `journal → node:sqlite、node:crypto、node:path、node:fs、fault`；只引用 `sqlite` 与 `receipts` 的类型
+- `lang-typescript → node:child_process、node:crypto、node:fs、node:path、/fault、/input`
+- `typescript-service`（`lang-typescript` 包内的子进程脚本，不导出）`→ node:buffer、node:crypto、node:fs、node:path、/map、/input、typescript`
 
-其余模块互不导入。`import type` 不受限制。
+其余模块互不导入。`import type` 不受限制。`contract.json` 中 `entry` 为 `null` 的模块是包内脚本，不导出、没有接口快照；`implements` 表示该模块实现另一个模块的契约，`catch` 的注释可以引用那些编号；`typesOnly` 的入口没有运行时导出。
 
 ### 上层如何使用
 
 | 使用方 | 可以直接导入 | 限制 |
 |---|---|---|
-| Core | 两个包 | 可以调用函数、引用类型，但不自行创建长寿命资源。数据库连接、线程、Gate、Scope、语言适配器都由宿主创建后传入 |
-| 主仓、Plugin | 两个包 | 负责装配、预算、关闭期限和进程信号 |
+| Core | 两个基础包 | 可以调用函数、引用类型，但不自行创建长寿命资源。数据库连接、线程、Gate、Scope、语言适配器都由宿主创建后传入 |
+| 主仓、Plugin | 两个基础包与语言适配器包 | 负责装配、预算、关闭期限和进程信号，创建与关闭语言适配器 |
 | Agent | 两个包中需要的入口 | 不为日志或工具函数引入 Core |
 | Dashboard | 不使用 | 继续使用主仓生成的协议类型 |
 
@@ -748,10 +754,117 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 
 锁文件路径的长度按调用方给的路径检查（按当前工作目录解析，不展开符号链接），SQLite 比较的是展开符号链接后的完整路径，两者可能不同。给的路径不超过 504 字节、展开后超长的，可写的 `openJournal` 在建表、建目录之后打开锁文件时失败，得到 SQLite 的“无法打开”错误（错误码 14）；给的路径超过 504 字节、真实路径较短的，也在入口被拒绝，调用方可以改传真实路径。
 
+### 5.17 language 与 lang-typescript
+
+`@alembic/foundation/language` 只有类型：Core 依赖这组接口，不依赖任何语言工具。每个依赖族一个适配器包，各自导出 `probe()` 与适配器工厂；适配器只报告工具给出的事实，置信度、候选、去重与关系种类都由 Core 决定（决定与理由见 `design/language.md` 第 1 节）。首个适配器是 `@alembic/lang-typescript`。
+
+```ts
+// @alembic/foundation/language
+type Role = 'call' | 'construct' | 'import' | 'base';
+type DeclarationKind = 'module' | 'class' | 'struct' | 'enum' | 'interface' | 'function'
+  | 'method' | 'constructor' | 'property' | 'variable' | 'type';
+type Unresolved = 'no-target' | 'untyped-receiver' | 'outside-input';
+type Gap = 'unsupported-language' | 'too-large' | 'parse-failed' | 'toolchain-missing'
+  | 'index-missing' | 'index-stale' | 'variant-mismatch' | 'input-changed' | 'tool-failed';
+type ProbeLevel = 'read' | 'tool' | 'compile' | 'project-code';
+
+interface FileDigest { path: string; sha256: string }       // path 相对 root，正斜杠
+interface Span { startLine: number; startColumn: number; endLine: number; endColumn: number }
+                                                            // 行从 1 起；列从 0 起，按 UTF-16。
+                                                            // 出现的范围是工具解析的名字：调用与构造为
+                                                            // 被调名字，导入为模块说明符，基类为类型名
+interface Toolchain { id: string; version: string; executable?: string; sha256?: string }
+
+interface AnalysisInput<Variant> {
+  root: string;
+  files: readonly FileDigest[];       // 宿主授权并已计算摘要的分析对象
+  readRoots: readonly string[];       // 另外允许读取的目录：依赖声明、SDK、已有索引
+  variant: Variant;                   // 由各适配器定义，宿主选定
+  toolchain: Toolchain;               // 来自 probe()，由宿主确认
+  privateDir: string;                 // 唯一可写位置
+  scope?: readonly string[];          // 只输出这些文件的记录，分析仍基于全部 files
+  signal: AbortSignal;                // 取消与期限都经由它
+}
+interface Declaration {
+  key: string;                        // 同一结果内稳定唯一；文件本身为 module，key 为路径
+  name: string; kind: DeclarationKind; file: string; span: Span;
+  container?: string; signature?: string; exported?: boolean;
+  body: boolean;                      // 有实现体为真，只有声明为假
+}
+interface Occurrence {
+  role: Role; file: string; span: Span;
+  from?: string;                      // 包围它的声明，缺省表示文件级
+  targets: readonly string[];         // 工具给出的全部目标
+  unresolved?: Unresolved;            // targets 为空时必填
+  dynamic?: boolean;                  // 工具标为动态派发
+  receiver?: string;                  // 工具给出的接收者类型
+}
+interface FileCoverage { path: string; declarations: boolean; roles: readonly Role[]; gap?: Gap }
+interface AnalysisResult {
+  identity: string;
+  adapter: { id: string; version: string };
+  toolchain: Toolchain;
+  reads: readonly FileDigest[];       // files 之外实际影响结果的文件
+  declarations: readonly Declaration[];
+  occurrences: readonly Occurrence[];
+  coverage: readonly FileCoverage[];
+}
+interface LanguageAdapter<Variant> {
+  readonly id: string;
+  readonly languages: readonly string[];
+  analyze(input: AnalysisInput<Variant>): Promise<AnalysisResult>;
+  close(): Promise<void>;
+}
+interface ProbeInput {
+  root: string; allow: readonly ProbeLevel[];
+  env: Readonly<Record<string, string>>; signal: AbortSignal;
+}
+interface ProbeResult<Variant> {
+  toolchains: Toolchain[];
+  variants: Variant[];                // 可供宿主选择的变体
+  missing: { reason: Gap; needs?: ProbeLevel }[];
+}
+
+// @alembic/lang-typescript（根入口）
+interface TypeScriptVariant { tsconfig: string }            // 相对 root
+function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant>;
+function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
+```
+
+- `LANG-1` `probe()` 与 `analyze()` 只写 `privateDir` 和系统临时目录，项目目录前后完全一致。
+- `LANG-2` 没有 `project-code` 授权时，不启动项目内的解释器，不加载项目 `node_modules` 里的编译器，不求值构建清单。
+- `LANG-3` `files` 中每个文件在 `coverage` 中恰好出现一次。`roles` 中没有列出的角色表示未知，不表示没有。
+- `LANG-4` `targets` 是工具的原始输出，不按可信度过滤，不去重。为空时必须带 `unresolved`。
+- `LANG-5` 行从 1 起，列从 0 起按 UTF-16 码元。出现的 `span` 是工具解析的名字所在的范围：调用与构造为被调名字，导入为模块说明符，基类为类型名。文件内容与摘要不一致时，该文件记为 `input-changed`，不输出它的记录。
+- `LANG-6` `identity` 由适配器版本、工具链、`variant`、`files` 与 `reads` 的摘要计算。身份相同则结果相同，各数组按固定顺序排列。
+- `LANG-7` 编译索引只使用与 `variant` 匹配的单元。单元比源文件旧，或索引记录的位置上不是该符号的名称时，该文件记为 `index-stale`，不输出它的记录。
+- `LANG-8` `signal` 触发后以 `signal.reason` 拒绝，不返回部分结果，返回前相关子进程已经退出。
+- `LANG-9` `close()` 可重复调用，结束全部常驻子进程。之后的 `analyze` 得到 `CLOSED`。
+- `LANG-10` `probe()` 不执行 `allow` 以外级别的操作。需要更高级别时写入 `missing[].needs`。
+
+路径越出 `root` 等输入错误以 `TypeError` 拒绝。工具缺失、崩溃、文件过大写入 `coverage[].gap`，仍返回其余结果。
+
+`LANG-7` 中的名称核对用来弥补索引没有内容摘要的缺陷：切换分支后文件时间可能回退，仅比较时间会漏判。没有编译索引的适配器（如 TypeScript）中，`LANG-7` 指只按所选变体决定参与分析的文件与名字解析，不产生 `index-stale`、`index-missing`。
+
+每个适配器包都必须通过同一套契约测试。套件在 `tests/language-contract.ts`，以适配器工厂、`probe()` 与样例项目为参数，由各包的测试文件调用；样例项目放在 `tests/fixtures/<包名>/`，其中的 `node_modules` 是测试数据（依赖声明与 `LANG-2` 的陷阱）。
+
+**lang-typescript 的约定**
+
+- **工具链。** 编译器是本包的运行依赖 `typescript`，精确版本 5.9.3：与本仓库的开发依赖、五仓快照安装的版本相同。`probe()` 只报告这一个工具链（`id` 为 `typescript`），不报告项目里安装的版本；`analyze()` 收到别的工具链时全部文件记 `toolchain-missing`。TypeScript 7 的原生实现不在范围内。
+- **进程。** 分析在子进程中进行：用 `process.execPath` 运行包内的 `typescript-service.js`，不经 shell，环境变量为空（不继承 `NODE_OPTIONS`），请求与结果经 IPC 传递。一个适配器至多常驻一个空闲子进程，保留上次的语法树供下次复用；并发的 `analyze()` 各自启动子进程，结束后多出的终止。`signal` 触发或 `close()` 时以 SIGKILL 终止子进程，等它退出后才拒绝，下次 `analyze()` 重新启动。子进程意外退出（崩溃或被终止）时，这次分析的全部文件记 `tool-failed`。
+- **读取范围（`LANG-1`、`LANG-2`）。** `files` 中的文件各读一次，与摘要核对后使用；摘要不符或读不到的记 `input-changed`，此后对编译器视为不存在。`files` 之外只读三类：所选 tsconfig 及其 `extends` 链（在 root 或 `readRoots` 内）；路径与真实路径都在 `readRoots` 内的文件；本包 `typescript` 自带的 `lib.*.d.ts`。前两类实际读到的文件记入 `reads`，路径相对 root，`readRoots` 在 root 之外时以 `../` 开头；自带的 lib 属于工具链，不记。tsconfig 的 `include`、`exclude` 只在 `files` 构成的目录树上匹配。只建 `Program`、不建语言服务，tsconfig 的 `plugins` 不会被加载；编译器总是本包的 `typescript`。分析不写任何文件。
+- **哪些文件有记录（`LANG-3`）。** `.ts`、`.tsx`、`.mts`、`.cts`（含声明文件）输出记录，这些文件的 `declarations` 为真，`roles` 为全部四种。`.js`、`.jsx`、`.mjs`、`.cjs`、`.json` 按 tsconfig 照常作为编译器的输入，但记 `unsupported-language`，其他扩展名同样如此。不在所选 tsconfig 的程序中的文件记 `variant-mismatch`；tsconfig 或 `extends` 链中的配置读不到时全部文件记 `variant-mismatch`，其余配置错误（如未知选项）不影响分析。文件超过 V8 的字符串长度上限（`buffer.constants.MAX_STRING_LENGTH`）记 `too-large`；解析抛错（如嵌套过深）记 `parse-failed`；遍历某个文件时编译器抛错只把这个文件记 `tool-failed`；建程序或检查器时抛错全部记 `tool-failed`。`scope` 只限制输出哪些文件的记录，`coverage` 仍列出全部 `files`，范围外的文件 `declarations` 为假、`roles` 为空。
+- **声明与键。** 文件本身是 `module`，键与名字都是路径，`span` 是整个文件。文件、模块与命名空间层的声明及其成员（类、接口与类型字面量的成员，构造参数属性，以对象字面量为初值的变量的成员）是结构声明，键为 `路径#限定名`，限定名以 `.` 连接；同一限定名重复出现（重载、`get` 与 `set`、声明合并）时，按源码顺序从第二个起加 `~2`、`~3`；匿名的默认导出名为 `default`。其他声明（函数体内的声明、参数、无法归属的匿名函数）只在作为本次输出的某个出现的目标时才输出，键为 `路径#名字@行:列`，行列是名字的起点，规则同 `LANG-5`，没有名字的为 `<anonymous>`。匿名函数、类表达式、函数类型与调用签名归属于直接以它为初值或类型的声明。`container` 是外层结构声明的键；`exported` 只对模块文件与命名空间中的声明给出；`signature` 只对函数、方法与构造函数给出，是源码中从类型参数或参数表到返回类型的文字，空白合并为一个空格；`declare`、声明文件、抽象成员、接口与类型别名的 `body` 为假。
+- **出现。** `call`：调用（含 `super(...)`）、标签模板、不带调用的装饰器、非内置的 JSX 元素（首字母大写或带点）；`construct`：`new`；`import`：`import`、`export ... from`、`import x = require(...)`、动态 `import()` 与 `import('...')` 类型；`base`：`extends` 与 `implements` 中的每个类型。`span` 按 `LANG-5`：`a.b.c()` 为 `c`，`new X()` 为 `X`，模块说明符不含引号，`extends a.B` 为 `B`；被调表达式没有名字时（如 `f()()`）为整个被调表达式。`from` 是外层结构声明的键。成员调用的 `receiver` 是接收者类型的文字（`typeToString`）。TypeScript 不标动态派发，不输出 `dynamic`。
+- **目标（`LANG-4`）。** 接收者是联合或交叉类型、成员有多个根符号时，目标是每个根符号的全部声明；否则取检查器解析出的签名所在的声明，没有时取符号的全部声明（例如没有显式构造函数的 `new C()` 得到类 `C`）。**重载调用只得到解析出的那个重载签名，不含实现体**，实现签名对调用方不可见。不在本次分析的文件中的目标（`readRoots` 里的声明、自带的 lib）不输出；一个都不剩时记 `outside-input`，接收者类型为 `any` 时记 `untyped-receiver`，其余记 `no-target`。下标不是字面量的调用（`a[k]()`）没有目标。
+- **身份（`LANG-6`）。** `identity` 是以下内容的 JSON 的 sha256：适配器 `id` 与版本，工具链，tsconfig，按路径排序的 `files` 与 `reads` 摘要，排序后的 `scope`（未给时为 `null`）。`scope` 改变输出的记录，所以计入身份。
+
+已知限制：子进程意外退出时的全部 `tool-failed` 结果与正常结果身份相同，宿主不应缓存含 `tool-failed` 的结果；`include`、`exclude` 的匹配用到 TypeScript 未公开的 `ts.matchFiles`，升级 `typescript` 时须确认它仍在；`readRoots` 中指向其外的符号链接视为不存在，TypeScript 把 `node_modules` 中包的路径换成真实路径时，换回调用方给出的写法后再记入 `reads`；JS、JSX 文件只作为编译器的输入，不输出记录；空闲子进程保留上次分析的语法树（含绑定结果，按 TypeScript 文档注册表的编译设置键复用），直到下次分析或关闭。
+
 ## 6 工程约定
 
 - npm workspaces、TypeScript 5.9 strict、ESM、Biome 2.4.6、Vitest 4。公开接口的约定见 [development.md](development.md) 第 2 节，内部写法不要求模仿现有代码。代码注释用中文，只解释原因和约束。
-- 两个包共用一个版本号，发布前保持 `private: true`。
+- 各包共用一个版本号，发布前保持 `private: true`。
 - 测试通过公开子路径导入构建产物，不导入源码内部文件。
 - 错误路径先写能失败的测试，再写实现。涉及时序的测试用可控的 Promise 或信号，不用固定时长的 sleep 判断先后。
 - `npm run check` 是唯一验收入口，依次执行：构建、格式与静态检查、依赖边界、契约编号对照、接口快照、测试、空目录安装。
@@ -796,8 +909,7 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 
 | 阶段 | 入口 | 职责 | 允许的运行时导入 | 定稿文档 |
 |---|---|---|---|---|
-| M6 | `foundation/language` | 语言适配器的共用类型 | 无 | `design/language.md` |
-| M6 | `@alembic/lang-typescript`、`@alembic/lang-apple` | 每个依赖族一个适配器包 | 各包自定 | `design/language.md` |
+| M6b | `@alembic/lang-apple` | Swift、Objective-C 适配器，读取已有的编译索引 | 包自定 | `design/language.md` |
 
 除此之外不新增入口。每个模块开始实现时，接口与契约移入第 5 节，`observe` 中 `Fact.op` 的取值同步增加。
 

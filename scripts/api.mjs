@@ -9,7 +9,8 @@ const problems = [];
 const expected = new Set();
 let updated = 0;
 
-for (const [name, mod] of Object.entries(contract.modules)) {
+// 没有入口的包内脚本不是公开接口。
+for (const [name, mod] of Object.entries(contract.modules).filter(([, m]) => m.entry !== null)) {
   const dir = contract.packages[mod.package].dir;
   const snapshot = `api/${basename(dir)}/${name}.d.ts`;
   expected.add(snapshot);

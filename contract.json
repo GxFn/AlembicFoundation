@@ -8,6 +8,10 @@
     "@alembic/foundation-node": {
       "dir": "packages/foundation-node",
       "dependencies": ["@alembic/foundation"]
+    },
+    "@alembic/lang-typescript": {
+      "dir": "packages/lang-typescript",
+      "dependencies": ["@alembic/foundation", "@alembic/foundation-node", "typescript"]
     }
   },
   "modules": {
@@ -77,6 +81,26 @@
         "OBS-4": "通道只转发白名单字段，未知字段被丢弃，非法标识或时间被拒绝并计数",
         "OBS-5": "接收端阻塞时待投递数不超过 maxPending，超出计入 dropped",
         "OBS-6": "close 停止接纳，等待已接纳记录投递结束，返回最终计数"
+      }
+    },
+    "language": {
+      "package": "@alembic/foundation",
+      "entry": "@alembic/foundation/language",
+      "typesOnly": true,
+      "maxLines": 104,
+      "imports": [],
+      "faults": [],
+      "contracts": {
+        "LANG-1": "probe 与 analyze 只写 privateDir 和系统临时目录，项目目录前后完全一致",
+        "LANG-2": "没有 project-code 授权时不启动项目内的解释器，不加载项目 node_modules 里的编译器，不求值构建清单",
+        "LANG-3": "files 中每个文件在 coverage 中恰好出现一次，roles 中没有列出的角色表示未知",
+        "LANG-4": "targets 是工具的原始输出，不按可信度过滤、不去重，为空时必须带 unresolved",
+        "LANG-5": "行从 1 起、列从 0 起按 UTF-16，出现取工具解析的名字范围；内容与摘要不一致的文件记 input-changed 且不输出记录",
+        "LANG-6": "identity 由适配器版本、工具链、variant、files 与 reads 的摘要计算，身份相同则结果相同，各数组顺序固定",
+        "LANG-7": "编译索引只使用与 variant 匹配的单元，单元过期或位置上不是该符号的名称时记 index-stale 且不输出记录",
+        "LANG-8": "signal 触发后以 signal.reason 拒绝，不返回部分结果，返回前相关子进程已经退出",
+        "LANG-9": "close 可重复调用并结束全部常驻子进程，之后的 analyze 得到 CLOSED",
+        "LANG-10": "probe 不执行 allow 以外级别的操作，需要更高级别时写入 missing[].needs"
       }
     },
     "context": {
@@ -288,6 +312,39 @@
         "JRN-15": "可写连接已在事务中时 openJournal 抛 TypeError，不建表、不建锁文件，只读连接不受限制",
         "JRN-16": "返回的记录、事件页、事件、持有者与 commit、takeOver 的结果都是原型为 Object.prototype、只含签名字段的普通对象，列表是普通数组"
       }
+    },
+    "lang-typescript": {
+      "package": "@alembic/lang-typescript",
+      "entry": "@alembic/lang-typescript",
+      "implements": "language",
+      "maxLines": 228,
+      "imports": [
+        "node:child_process",
+        "node:crypto",
+        "node:fs",
+        "node:path",
+        "@alembic/foundation/fault",
+        "@alembic/foundation-node/input"
+      ],
+      "faults": ["CLOSED"],
+      "contracts": {}
+    },
+    "typescript-service": {
+      "package": "@alembic/lang-typescript",
+      "entry": null,
+      "implements": "language",
+      "maxLines": 846,
+      "imports": [
+        "node:buffer",
+        "node:crypto",
+        "node:fs",
+        "node:path",
+        "@alembic/foundation/map",
+        "@alembic/foundation-node/input",
+        "typescript"
+      ],
+      "faults": [],
+      "contracts": {}
     }
   }
 }

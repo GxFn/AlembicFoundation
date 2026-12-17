@@ -1,17 +1,18 @@
 # AlembicFoundation
 
 Alembic 的可嵌入技术运行库：保证技术操作正确执行、资源正确释放、失败如实上报。
-它不知道什么是知识，不决定权限，也不自行启动任何东西。两个包都零第三方运行依赖，
-没有根入口，没有默认实例，导入无副作用。
+它不知道什么是知识，不决定权限，也不自行启动任何东西。两个基础包零第三方运行依赖，
+没有根入口，没有默认实例，导入无副作用。语言适配器每个依赖族一个包，只有根入口。
 
 | 包 | 入口 |
 |---|---|
-| `@alembic/foundation`（不导入任何 `node:` 模块） | `/fault` `/logging` `/map` `/cache` `/observe` |
+| `@alembic/foundation`（不导入任何 `node:` 模块） | `/fault` `/logging` `/map` `/cache` `/observe` `/language` |
 | `@alembic/foundation-node`（只依赖上者与 Node 内置模块） | `/context` `/scope` `/gate` `/worker` `/sqlite` `/receipts` `/process` `/git` `/input` `/search` `/journal` |
+| `@alembic/lang-typescript`（另依赖 `typescript` 5.9.3） | 根入口：`createTypeScriptAdapter()`、`probe()` |
 
 开发与运行要求 Node 26.13.1 及以上。
 
-后续模块（语言分析）的接口已定稿，次序与验收标准见
+后续模块（Apple 语言适配器）的接口已定稿，次序与验收标准见
 [docs/plan.md](docs/plan.md)。
 
 ## 用法

@@ -1,5 +1,7 @@
 # 依赖与构建产物
 node_modules/
+# 语言适配器样例项目里的依赖目录是测试数据（LANG-2 的陷阱与依赖声明）
+!tests/fixtures/*/node_modules/
 dist/
 *.tsbuildinfo
 *.tgz

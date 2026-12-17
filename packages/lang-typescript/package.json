@@ -1,0 +1,32 @@
+{
+  "name": "@alembic/lang-typescript",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TypeScript 语言适配器：在常驻子进程中用自带的 TypeScript 报告声明与出现。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GxFn/AlembicFoundation.git",
+    "directory": "packages/lang-typescript"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/lang-typescript.d.ts",
+      "import": "./dist/lang-typescript.js"
+    }
+  },
+  "dependencies": {
+    "@alembic/foundation": "0.1.0",
+    "@alembic/foundation-node": "0.1.0",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=26.13.1"
+  }
+}

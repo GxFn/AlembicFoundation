@@ -13,10 +13,11 @@
   },
   "workspaces": [
     "packages/foundation",
-    "packages/foundation-node"
+    "packages/foundation-node",
+    "packages/lang-typescript"
   ],
   "scripts": {
-    "build": "node scripts/clean.mjs && tsc -b packages/foundation packages/foundation-node && tsc -p tsconfig.json && tsc -p tsconfig.drizzle.json",
+    "build": "node scripts/clean.mjs && tsc -b packages/foundation packages/foundation-node packages/lang-typescript && tsc -p tsconfig.json && tsc -p tsconfig.drizzle.json",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "check:boundaries": "node scripts/boundaries.mjs",

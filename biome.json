@@ -4,6 +4,7 @@
     "includes": [
       "packages/*/src/**",
       "tests/**",
+      "!tests/fixtures",
       "scripts/**",
       "examples/**",
       "*.json",

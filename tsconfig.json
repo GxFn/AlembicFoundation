@@ -7,5 +7,5 @@
     "types": ["node"]
   },
   "include": ["tests/**/*.ts", "examples/**/*.ts", "vitest.config.ts"],
-  "exclude": ["tests/drizzle-session.ts", "tests/drizzle.test.ts"]
+  "exclude": ["tests/drizzle-session.ts", "tests/drizzle.test.ts", "tests/fixtures/**"]
 }

@@ -17,7 +17,7 @@
 ## 命令
 
 ```sh
-npm install --ignore-scripts   # 只装开发依赖，两个包零第三方运行依赖
+npm install --ignore-scripts   # 两个基础包零第三方运行依赖，lang-typescript 只依赖 typescript
 npm run check                  # 唯一验收入口，必须全部通过
 npm test                       # 只跑测试（需先 npm run build）
 npm run api:update             # 公开接口有意变化时更新快照，提交说明写明理由
@@ -76,6 +76,7 @@ npm run api:update             # 公开接口有意变化时更新快照，提�
 | `@alembic/foundation/map` | 有界并发映射 | 无 | 无 |
 | `@alembic/foundation/cache` | 派生值缓存与同键合并 | `./fault.js` | CLOSED |
 | `@alembic/foundation/observe` | 操作事实类型与有界观测通道 | 无 | 无 |
+| `@alembic/foundation/language` | 语言适配器的共用类型（只有类型） | 无 | 无 |
 | `@alembic/foundation-node/context` | 请求身份传递 | `node:async_hooks` | 无 |
 | `@alembic/foundation-node/scope` | 资源寿命、`signal`、`acquire`、`abort` | fault | CLOSED |
 | `@alembic/foundation-node/gate` | 并发额度，先进先出队列 | fault、`node:async_hooks` | BUSY、CLOSED |
@@ -87,6 +88,7 @@ npm run api:update             # 公开接口有意变化时更新快照，提�
 | `@alembic/foundation-node/input` | 根内一次安全读取与目录列举 | `node:fs/promises`、`node:crypto` | 无 |
 | `@alembic/foundation-node/search` | 全文与向量检索，按身份区分索引 | `node:crypto`（只引用 sqlite 的类型） | 无 |
 | `@alembic/foundation-node/journal` | 带持有者的任务记录与可续读事件 | fault、`node:sqlite`、`node:crypto`、`node:path`、`node:fs`（只引用 sqlite、receipts 的类型） | CLOSED |
+| `@alembic/lang-typescript` | TypeScript 适配器与 `probe()`，分析在包内子进程脚本 `typescript-service` 中进行 | fault、input、`node:child_process`、`node:crypto`、`node:fs`、`node:path`；子进程脚本另有 map、`typescript`、`node:buffer` | CLOSED |
 
 脚本都在 `scripts/`，接受可选的仓库根目录参数；`tests/scripts.test.ts` 在临时副本上注入违规，
 证明每个检查确实会失败。新增检查时同样补一条自检。

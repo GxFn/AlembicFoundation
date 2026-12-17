@@ -1,5 +1,6 @@
 // 空目录安装：用 npm pack 的包在没有 workspace 链接的临时目录安装，
-// 覆盖“只装基础包”和“两包都装”，验证公开子路径、封闭路径、无第三方包与消费者类型检查。
+// 覆盖“只装基础包”和“全部包都装”，验证公开入口、封闭路径、只有声明过的第三方包、
+// 消费者类型检查，以及适配器从安装位置启动子进程完成一次分析。
 import { execFileSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -25,6 +26,7 @@ const npm = (args, cwd) =>
 // 每个场景的消费者文件：只用该场景安装的包，覆盖每个公开子路径。
 const consumers = {
   base: `import { Fault, isFault } from '@alembic/foundation/fault';
+import type { AnalysisResult, LanguageAdapter } from '@alembic/foundation/language';
 import { createLogger } from '@alembic/foundation/logging';
 import { mapBounded } from '@alembic/foundation/map';
 import { createCache } from '@alembic/foundation/cache';
@@ -35,7 +37,9 @@ const log = createLogger<string>({ project: ({ event }) => event, write: () => {
 log.info('x');
 const n: number = (await cache.get('k')).n + (await mapBounded([1], 1, (x) => x))[0]!;
 const ok: boolean = isFault(new Fault('BUSY')) && typeof createObservationChannel === 'function';
-export { n, ok };
+const none: AnalysisResult['coverage'] = [];
+export type Adapter = LanguageAdapter<unknown>;
+export { n, ok, none };
 `,
   node: `import { createContext } from '@alembic/foundation-node/context';
 import { createScope, type Scope } from '@alembic/foundation-node/scope';
@@ -71,14 +75,21 @@ const repo = await openRepository('.', { git: 'git', env: {}, maxOutputBytes: 1,
 const read: ReadOutcome = await (await openInputRoot('.')).readFile('package.json', { maxBytes: 1 << 20 });
 export { v, once, page, end, repo, read, found, near, createWorker, serveWorker };
 `,
+  typescript: `import { createTypeScriptAdapter, probe, type TypeScriptVariant } from '@alembic/lang-typescript';
+const adapter: LanguageAdapter<TypeScriptVariant> = createTypeScriptAdapter();
+const probed = await probe({ root: process.cwd(), allow: ['read'], env: {}, signal: AbortSignal.timeout(5000) });
+await adapter.close();
+export { probed };
+`,
 };
 
-// 运行时探针：公开子路径可导入且无副作用；根路径与内部路径不可导入。
-const probe = (specs, blocked) => `
+// 运行时探针：公开入口可导入且无副作用，只有类型的入口没有运行时导出；根路径与内部路径不可导入。
+const probe = (specs, typesOnly, blocked) => `
 const handles = () => process.getActiveResourcesInfo().join();
 const before = handles();
 for (const spec of ${JSON.stringify(specs)}) {
-  if (Object.keys(await import(spec)).length === 0) throw new Error('empty entry ' + spec);
+  const empty = Object.keys(await import(spec)).length === 0;
+  if (empty !== ${JSON.stringify(typesOnly)}.includes(spec)) throw new Error('unexpected exports in ' + spec);
 }
 if (handles() !== before) throw new Error('import created resources');
 for (const spec of ${JSON.stringify(blocked)}) {
@@ -89,6 +100,24 @@ for (const spec of ${JSON.stringify(blocked)}) {
     if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error;
   }
 }
+`;
+// 适配器从安装位置找到包内的子进程脚本与 typescript，完成一次分析并在关闭后不留子进程。
+const analysis = `
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { createTypeScriptAdapter, probe as find } from '@alembic/lang-typescript';
+const root = process.cwd() + '/project';
+mkdirSync(root);
+const text = 'export function f() {}\\nf();\\n';
+writeFileSync(root + '/a.ts', text);
+writeFileSync(root + '/tsconfig.json', '{}');
+const signal = AbortSignal.timeout(60000);
+const found = await find({ root, allow: ['read'], env: {}, signal });
+const adapter = createTypeScriptAdapter();
+const files = [{ path: 'a.ts', sha256: createHash('sha256').update(text).digest('hex') }];
+const result = await adapter.analyze({ root, files, readRoots: [], variant: found.variants[0], toolchain: found.toolchains[0], privateDir: root, signal });
+await adapter.close();
+if (result.occurrences.map((o) => o.targets.join()).join() !== 'a.ts#f') throw new Error('analysis: ' + JSON.stringify(result));
 `;
 
 try {
@@ -105,8 +134,11 @@ try {
   const base = '@alembic/foundation';
   const scenarios = [
     { label: 'base', packages: [base] },
-    { label: 'both', packages: Object.keys(contract.packages) },
+    { label: 'all', packages: Object.keys(contract.packages) },
   ];
+  // 第三方依赖随包安装，此外不得有任何包。
+  const thirdParty = (packages) =>
+    packages.flatMap((p) => contract.packages[p].dependencies.filter((d) => !contract.packages[d]));
   for (const { label, packages } of scenarios) {
     const dest = join(temp, label);
     mkdirSync(dest);
@@ -126,9 +158,10 @@ try {
         : [entry];
       installed.push(...names);
     }
-    const extra = installed.filter((n) => !packages.includes(n));
-    if (extra.length > 0 || installed.length !== packages.length) {
-      problems.push(`${label}: installed [${installed}] but expected exactly [${packages}]`);
+    const expected = [...packages, ...thirdParty(packages)];
+    const extra = installed.filter((n) => !expected.includes(n));
+    if (extra.length > 0 || installed.length !== expected.length) {
+      problems.push(`${label}: installed [${installed}] but expected exactly [${expected}]`);
     }
     for (const p of packages) {
       if (lstatSync(join(dest, 'node_modules', p)).isSymbolicLink()) {
@@ -136,26 +169,36 @@ try {
       }
     }
 
-    const specs = Object.values(contract.modules)
-      .filter((m) => packages.includes(m.package))
-      .map((m) => m.entry);
+    const modules = Object.entries(contract.modules).filter(([, m]) =>
+      packages.includes(m.package)
+    );
+    const specs = modules.filter(([, m]) => m.entry !== null).map(([, m]) => m.entry);
+    const typesOnly = modules.filter(([, m]) => m.typesOnly).map(([, m]) => m.entry);
+    // 没有根入口的包，根路径不可导入；每个包的产物文件与清单都不可直接导入。
     const blocked = packages.flatMap((p) => [
-      p,
-      `${p}/dist/${p === base ? 'fault' : 'gate'}.js`,
+      ...(specs.includes(p) ? [] : [p]),
+      `${p}/dist/${modules.find(([, m]) => m.package === p)[0]}.js`,
       `${p}/package.json`,
     ]);
-    writeFileSync(join(dest, 'probe.mjs'), probe(specs, blocked));
-    try {
-      run(process.execPath, ['probe.mjs'], dest);
-    } catch (error) {
-      problems.push(`${label}: runtime probe failed: ${error.stderr || error.message}`);
+    writeFileSync(join(dest, 'probe.mjs'), probe(specs, typesOnly, blocked));
+    const checks = ['probe.mjs'];
+    if (packages.includes('@alembic/lang-typescript')) {
+      writeFileSync(join(dest, 'analysis.mjs'), analysis);
+      checks.push('analysis.mjs');
+    }
+    for (const check of checks) {
+      try {
+        run(process.execPath, [check], dest);
+      } catch (error) {
+        problems.push(`${label}: ${check} failed: ${error.stderr || error.message}`);
+      }
     }
 
-    // 类型检查：基础包按浏览器式环境（无 Node 类型）检查，两包场景加 Node 类型与示例宿主。
+    // 类型检查：基础包按浏览器式环境（无 Node 类型）检查，全部包的场景加 Node 类型与示例宿主。
     const files = ['consumer.ts'];
     writeFileSync(
       join(dest, 'consumer.ts'),
-      label === 'base' ? consumers.base : consumers.base + consumers.node
+      label === 'base' ? consumers.base : consumers.base + consumers.node + consumers.typescript
     );
     const options = [
       '--strict',
@@ -189,4 +232,4 @@ try {
   rmSync(temp, { recursive: true, force: true });
 }
 
-finish('consumer', problems, 'base-only and both-package installs verified');
+finish('consumer', problems, 'base-only and all-package installs verified');

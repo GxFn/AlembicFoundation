@@ -1,5 +1,5 @@
-// 依赖边界：基于 TypeScript 语法树扫描源码与产物，拒绝第三方导入、反向导入、
-// 未声明的内部运行时导入，以及基础包里的任何 node: 导入。同时核对清单与错误码。
+// 依赖边界：基于 TypeScript 语法树扫描源码与产物，拒绝未声明的第三方导入、反向导入、
+// 未声明的内部运行时导入，以及基础包里的任何 node: 导入。同时核对清单、精确版本与错误码。
 // 另按架构文档 6.1 强制两条：每处捕获错误的代码注明契约编号；每个模块不超过行数预算。
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,7 +12,7 @@ const problems = [];
 const names = Object.keys(contract.packages);
 
 // 架构 6.1：catch 子句、.catch() 和带第二个参数的 .then() 必须在所在语句前后或内部的注释里写明契约编号。
-// 编号须属于本模块，或属于 OBS：上报失败隔离是跨模块契约。
+// 编号须属于本模块（含它实现的模块，如适配器实现 language），或属于 OBS：上报失败隔离是跨模块契约。
 function catchesWithoutContract(file, source, own) {
   const text = source.getFullText();
   const missing = [];
@@ -87,8 +87,10 @@ function scan(file) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const out = { runtime: [], types: [], faults: [] };
   if (file.endsWith('.ts') && !file.endsWith('.d.ts')) {
-    const { maxLines, contracts } = contract.modules[file.split('/').pop().replace('.ts', '')];
-    problems.push(...catchesWithoutContract(file, source, contracts));
+    const mod = contract.modules[file.split('/').pop().replace('.ts', '')];
+    const own = { ...mod.contracts, ...contract.modules[mod.implements]?.contracts };
+    problems.push(...catchesWithoutContract(file, source, own));
+    const maxLines = mod.maxLines;
     const lines = codeLines(text);
     if (!(lines <= maxLines)) {
       problems.push(`${file}: ${lines} code lines exceed budget ${maxLines}; trim first (6.1)`);
@@ -139,8 +141,11 @@ function scan(file) {
 }
 
 // 判断一个导入说明符在给定包内是否被允许（不论运行时还是类型）。
+// 本仓库的包只能按公开入口导入声明过的依赖；第三方包只能以包名导入，且须声明为依赖。
+const entries = new Set(Object.values(contract.modules).map((m) => m.entry));
 function judge(file, pkg, spec, modules) {
   const base = pkg === '@alembic/foundation';
+  const { dependencies } = contract.packages[pkg];
   if (spec.startsWith('./')) {
     const name = spec.slice(2).replace(/\.js$/, '');
     if (!modules[pkg].includes(name)) {
@@ -150,15 +155,14 @@ function judge(file, pkg, spec, modules) {
     if (base) {
       problems.push(`${file}: foundation must not import ${spec}`);
     }
-  } else if (spec.startsWith('@alembic/foundation-node')) {
-    problems.push(`${file}: reverse or self import by name: ${spec}`);
-  } else if (spec.startsWith('@alembic/foundation/')) {
-    if (base) {
-      problems.push(`${file}: self import by name, use a relative path: ${spec}`);
-    } else if (!modules['@alembic/foundation'].includes(spec.split('/')[2])) {
-      problems.push(`${file}: unknown foundation entry: ${spec}`);
+  } else if (spec.startsWith('@alembic/')) {
+    const name = spec.split('/').slice(0, 2).join('/');
+    if (name === pkg || !dependencies.includes(name)) {
+      problems.push(`${file}: reverse or self import by name: ${spec}`);
+    } else if (!entries.has(spec)) {
+      problems.push(`${file}: unknown entry: ${spec}`);
     }
-  } else {
+  } else if (!dependencies.includes(spec)) {
     problems.push(`${file}: third-party or upper-layer import: ${spec}`);
   }
 }
@@ -170,8 +174,12 @@ for (const [name, mod] of Object.entries(contract.modules)) {
     continue;
   }
   modules[mod.package].push(name);
-  if (mod.entry !== `${mod.package}/${name}`) {
+  // 入口是子路径、包本身（根入口），或 null（包内脚本，不导出）。
+  if (![`${mod.package}/${name}`, mod.package, null].includes(mod.entry)) {
     problems.push(`contract.json: module ${name} entry should be ${mod.package}/${name}`);
+  }
+  if (mod.implements !== undefined && !contract.modules[mod.implements]) {
+    problems.push(`contract.json: module ${name} implements unknown module ${mod.implements}`);
   }
 }
 
@@ -196,18 +204,22 @@ for (const name of names) {
   if (!sameSet(Object.keys(pkg.dependencies ?? {}), dependencies)) {
     problems.push(`${dir}: dependencies must be exactly [${dependencies}]`);
   }
-  if (
-    !sameSet(
-      Object.keys(pkg.exports ?? {}),
-      own.map((m) => `./${m}`)
-    )
-  ) {
-    problems.push(`${dir}: exports must be exactly the contract entries (no root entry)`);
+  // 本仓库的包取根版本，第三方取精确版本：适配器的工具链版本进入分析结果的身份。
+  for (const dep of dependencies) {
+    const range = pkg.dependencies?.[dep];
+    if (contract.packages[dep] ? range !== version : !/^\d+\.\d+\.\d+$/.test(range ?? '')) {
+      problems.push(`${dir}: dependency ${dep} must be pinned to an exact version, got ${range}`);
+    }
   }
-  for (const m of own) {
-    const e = pkg.exports?.[`./${m}`];
+  const exported = own.filter((m) => contract.modules[m].entry !== null);
+  const key = (m) => (contract.modules[m].entry === name ? '.' : `./${m}`);
+  if (!sameSet(Object.keys(pkg.exports ?? {}), exported.map(key))) {
+    problems.push(`${dir}: exports must be exactly the contract entries`);
+  }
+  for (const m of exported) {
+    const e = pkg.exports?.[key(m)];
     if (e?.types !== `./dist/${m}.d.ts` || e?.import !== `./dist/${m}.js`) {
-      problems.push(`${dir}: export ./${m} must map to dist/${m}.{d.ts,js}`);
+      problems.push(`${dir}: export ${key(m)} must map to dist/${m}.{d.ts,js}`);
     }
   }
   // 隐藏文件不参与比对：访达会在目录里留下 .DS_Store。

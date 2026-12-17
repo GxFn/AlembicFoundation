@@ -13,7 +13,7 @@
 | M3 | `foundation-node/journal` | `architecture.md` 5.16 | M2 | 已完成 |
 | M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已完成 |
 | M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已完成 |
-| M6a | `foundation/language`、`@alembic/lang-typescript` | `design/language.md` | M4 | 进行中 |
+| M6a | `foundation/language`、`@alembic/lang-typescript` | `architecture.md` 5.17 | M4 | 进行中 |
 | M6b | `@alembic/lang-apple` | `design/language.md` | M6a，且用户指定真实 Xcode 工程 | 待开始 |
 | M7 | 五仓一次性改接，删除旧实现 | `tasks/` | 见第 4 节 | 待开始，需用户授权修改各仓 |
 

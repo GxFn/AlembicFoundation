@@ -1,8 +1,9 @@
 # 语言分析设计：language 与 lang-*
 
-2026-12-15 · 接口已定稿，待 M4 通过后实现 · 依据见 `docs/research/language.md`
+2026-12-15 · 接口已定稿 · 依据见 `docs/research/language.md`
+2026-12-16 · `language` 与 `lang-typescript` 的接口和契约已移入 `docs/architecture.md` 5.17，本文保留决定、理由与实现要点
 
-实现时第一步是把第 2、3 节移入 `docs/architecture.md` 第 5 节。本文与研究报告不一致时，以本文为准。
+本文与研究报告不一致时，以本文为准；与架构文档不一致时，以架构文档为准。
 
 ## 1 决定
 
@@ -19,76 +20,9 @@
 
 ## 2 接口
 
+`@alembic/foundation/language` 与 `@alembic/lang-typescript` 的接口已移入 `architecture.md` 5.17。`lang-apple` 的接口在 M6b 开始时移入：
+
 ```ts
-// @alembic/foundation/language
-type Role = 'call' | 'construct' | 'import' | 'base';
-type DeclarationKind = 'module' | 'class' | 'struct' | 'enum' | 'interface' | 'function'
-  | 'method' | 'constructor' | 'property' | 'variable' | 'type';
-type Unresolved = 'no-target' | 'untyped-receiver' | 'outside-input';
-type Gap = 'unsupported-language' | 'too-large' | 'parse-failed' | 'toolchain-missing'
-  | 'index-missing' | 'index-stale' | 'variant-mismatch' | 'input-changed' | 'tool-failed';
-type ProbeLevel = 'read' | 'tool' | 'compile' | 'project-code';
-
-interface FileDigest { path: string; sha256: string }       // path 相对 root，正斜杠
-interface Span { startLine: number; startColumn: number; endLine: number; endColumn: number }
-                                                            // 行从 1 起；列从 0 起，按 UTF-16
-interface Toolchain { id: string; version: string; executable?: string; sha256?: string }
-
-interface AnalysisInput<Variant> {
-  root: string;
-  files: readonly FileDigest[];       // 宿主授权并已计算摘要的分析对象
-  readRoots: readonly string[];       // 另外允许读取的目录：依赖声明、SDK、已有索引
-  variant: Variant;                   // 由各适配器定义，宿主选定
-  toolchain: Toolchain;               // 来自 probe()，由宿主确认
-  privateDir: string;                 // 唯一可写位置
-  scope?: readonly string[];          // 只输出这些文件的记录，分析仍基于全部 files
-  signal: AbortSignal;                // 取消与期限都经由它
-}
-interface Declaration {
-  key: string;                        // 同一结果内稳定唯一；文件本身为 module，key 为路径
-  name: string; kind: DeclarationKind; file: string; span: Span;
-  container?: string; signature?: string; exported?: boolean;
-  body: boolean;                      // 有实现体为真，只有声明为假
-}
-interface Occurrence {
-  role: Role; file: string; span: Span;
-  from?: string;                      // 包围它的声明，缺省表示文件级
-  targets: readonly string[];         // 工具给出的全部目标
-  unresolved?: Unresolved;            // targets 为空时必填
-  dynamic?: boolean;                  // 工具标为动态派发
-  receiver?: string;                  // 工具给出的接收者类型
-}
-interface FileCoverage { path: string; declarations: boolean; roles: readonly Role[]; gap?: Gap }
-interface AnalysisResult {
-  identity: string;
-  adapter: { id: string; version: string };
-  toolchain: Toolchain;
-  reads: readonly FileDigest[];       // files 之外实际影响结果的文件
-  declarations: readonly Declaration[];
-  occurrences: readonly Occurrence[];
-  coverage: readonly FileCoverage[];
-}
-interface LanguageAdapter<Variant> {
-  readonly id: string;
-  readonly languages: readonly string[];
-  analyze(input: AnalysisInput<Variant>): Promise<AnalysisResult>;
-  close(): Promise<void>;
-}
-interface ProbeInput {
-  root: string; allow: readonly ProbeLevel[];
-  env: Readonly<Record<string, string>>; signal: AbortSignal;
-}
-interface ProbeResult<Variant> {
-  toolchains: Toolchain[];
-  variants: Variant[];                // 可供宿主选择的变体
-  missing: { reason: Gap; needs?: ProbeLevel }[];
-}
-
-// 每个适配器包固定导出两个函数
-// @alembic/lang-typescript
-interface TypeScriptVariant { tsconfig: string }            // 相对 root
-function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant>;
-function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 // @alembic/lang-apple
 interface AppleVariant { indexStore: string; target: string; outputPrefix?: string }
 function createAppleAdapter(): LanguageAdapter<AppleVariant>;
@@ -97,22 +31,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 
 ## 3 契约
 
-每个适配器包都必须通过同一套契约测试。测试套件放在 `tests/language-contract.ts`，以适配器和样例项目为参数。
-
-- `LANG-1` `probe()` 与 `analyze()` 只写 `privateDir` 和系统临时目录，项目目录前后完全一致。
-- `LANG-2` 没有 `project-code` 授权时，不启动项目内的解释器，不加载项目 `node_modules` 里的编译器，不求值构建清单。
-- `LANG-3` `files` 中每个文件在 `coverage` 中恰好出现一次。`roles` 中没有列出的角色表示未知，不表示没有。
-- `LANG-4` `targets` 是工具的原始输出，不按可信度过滤，不去重。为空时必须带 `unresolved`。
-- `LANG-5` 位置按第 2 节约定。文件内容与摘要不一致时，该文件记为 `input-changed`，不输出它的记录。
-- `LANG-6` `identity` 由适配器版本、工具链、`variant`、`files` 与 `reads` 的摘要计算。身份相同则结果相同，各数组按固定顺序排列。
-- `LANG-7` 编译索引只使用与 `variant` 匹配的单元。单元比源文件旧，或索引记录的位置上不是该符号的名称时，该文件记为 `index-stale`，不输出它的记录。
-- `LANG-8` `signal` 触发后以 `signal.reason` 拒绝，不返回部分结果，返回前相关子进程已经退出。
-- `LANG-9` `close()` 可重复调用，结束全部常驻子进程。之后的 `analyze` 得到 `CLOSED`。
-- `LANG-10` `probe()` 不执行 `allow` 以外级别的操作。需要更高级别时写入 `missing[].needs`。
-
-路径越出 `root` 等输入错误抛 `TypeError`。工具缺失、崩溃、文件过大写入 `coverage[].gap`，仍返回其余结果。
-
-`LANG-7` 中的名称核对用来弥补索引没有内容摘要的缺陷：切换分支后文件时间可能回退，仅比较时间会漏判。
+`LANG-1` 至 `LANG-10` 已移入 `architecture.md` 5.17。
 
 ## 4 次序与准入
 
@@ -131,3 +50,13 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 把出现映射为 `calls`、`imports`、`extends`、`implements`；判断置信度与动态派发；决定空结果的解释；决定何时重建、怎样与自有索引合并；维护符号标识。宿主选择根目录与变体，授予探测级别，给出期限，并用 Gate 限制并发。
 
 可删除的现有实现见 `docs/research/language.md` 第 7 节。
+
+## 6 lang-typescript 实现要点
+
+- **只建 `Program`，不建语言服务。** 分析只需要程序与类型检查器。语言服务会按 tsconfig 的 `plugins` 加载插件，违反 `LANG-2`。语法树按 TypeScript 文档注册表的编译设置键（`getKeyForCompilationSettings`）加内容摘要缓存，复用规则与语言服务相同；只保留最近一次分析用到的。
+- **两层读取。** `files` 用 `/input` 读取（根内、名字核对、读取途中被改得到 `changed`），与摘要核对后交给编译器。编译器的主机接口是同步的，`files` 之外的文件用同步读取，每次读取前确认路径与真实路径都在允许的目录内。
+- **子进程边界。** 宿主与子进程之间只有一种请求、一种回复，回复之外的任何结束（崩溃、被终止）都按 `tool-failed` 处理。取消只能靠终止进程：类型检查不响应取消。Node 在子进程注册消息监听之前收到的 IPC 消息会排队，不需要就绪握手。
+- **键方案的理由。** 结构声明用限定名而不是位置：只改函数体时键不变，Core 可以跨版本对比。同名声明按源码顺序加 `~N`，与 TypeScript 的声明顺序一致。函数体内的声明没有稳定的限定名，键带名字的行列；只在被某个输出的出现引用时才输出，结果大小随文件数而不是语句数增长。
+- **目标的取法。** 先取检查器解析出的签名声明，这是 TypeScript 自己对“这次调用绑定到哪里”的回答；没有签名时（类的隐式构造、非调用位置）退回符号的声明。联合类型的成员调用没有单一签名，输出每个根符号的声明，这是“不过滤、不去重”在 TypeScript 上的含义。
+- **typescript 版本。** 用任务默认的 5.9.3：与本仓库开发依赖、五仓快照安装的版本相同，验收结果可以与历史口径直接比较。升级时须重跑第 4 节所列的验收语料，并确认未公开的 `ts.matchFiles` 仍在。
+

@@ -1,0 +1,255 @@
+// TypeScript 适配器（架构 5.17）。宿主进程只校验输入、管理子进程、计算身份，
+// 不加载 typescript；分析在常驻子进程中运行（决定 L5）。
+import { type ChildProcess, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { Fault } from '@alembic/foundation/fault';
+import type {
+  AnalysisInput,
+  AnalysisResult,
+  FileCoverage,
+  FileDigest,
+  Gap,
+  LanguageAdapter,
+  ProbeInput,
+  ProbeResult,
+  Toolchain,
+} from '@alembic/foundation/language';
+import { openInputRoot } from '@alembic/foundation-node/input';
+import type { Reply, Request } from './typescript-service.js';
+
+export interface TypeScriptVariant {
+  tsconfig: string; // 相对 root
+}
+
+const versionAt = (url: string): string => JSON.parse(readFileSync(new URL(url), 'utf8')).version;
+// 工具链就是本包依赖的 typescript。只读它的清单，不加载编译器。
+const bundled = (): Toolchain => ({
+  id: 'typescript',
+  version: versionAt(import.meta.resolve('typescript/package.json')),
+});
+const byPath = (a: { path: string }, b: { path: string }) =>
+  a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+
+// 5.17：路径越出 root 等输入错误以 TypeError 拒绝。
+function relative(path: string, what: string) {
+  const parts = path.split('/');
+  if (
+    /^[A-Za-z]:/.test(path) ||
+    parts.some((p) => p === '' || p === '.' || p === '..' || p.includes('\\'))
+  ) {
+    throw new TypeError(`${what} must be a POSIX path inside root: ${path}`);
+  }
+}
+
+function check(input: AnalysisInput<TypeScriptVariant>) {
+  if (!isAbsolute(input.root) || !input.readRoots.every((r) => isAbsolute(r))) {
+    throw new TypeError('root and readRoots must be absolute paths');
+  }
+  const paths = new Set<string>();
+  for (const { path } of input.files) {
+    relative(path, 'file');
+    if (paths.has(path)) {
+      throw new TypeError(`duplicate file: ${path}`);
+    }
+    paths.add(path);
+  }
+  relative(input.variant.tsconfig, 'variant.tsconfig');
+  for (const path of input.scope ?? []) {
+    if (!paths.has(path)) {
+      throw new TypeError(`scope path is not in files: ${path}`);
+    }
+  }
+}
+
+// LANG-6：由适配器版本、工具链、变体、files 与 reads 的摘要计算。scope 改变输出的记录，也计入。
+function identity(
+  input: AnalysisInput<TypeScriptVariant>,
+  adapter: { id: string; version: string },
+  reads: readonly FileDigest[]
+) {
+  const digests = (list: readonly FileDigest[]) =>
+    [...list].sort(byPath).map((f) => [f.path, f.sha256]);
+  const { id, version, executable = null, sha256 = null } = input.toolchain;
+  const scope = input.scope ? [...input.scope].sort() : null;
+  const parts = [
+    [adapter.id, adapter.version],
+    [id, version, executable, sha256],
+  ];
+  const content = [input.variant.tsconfig, digests(input.files), digests(reads), scope];
+  return createHash('sha256')
+    .update(JSON.stringify([...parts, ...content]))
+    .digest('hex');
+}
+
+const everyFile = (input: AnalysisInput<TypeScriptVariant>, gap: Gap): FileCoverage[] =>
+  [...input.files].sort(byPath).map(({ path }) => ({ path, declarations: false, roles: [], gap }));
+
+interface Child {
+  process: ChildProcess;
+  exited: Promise<void>;
+}
+
+export function createTypeScriptAdapter(): LanguageAdapter<TypeScriptVariant> {
+  const children = new Set<Child>();
+  const closed = new AbortController();
+  let idle: Child | undefined;
+  let closing: Promise<void> | undefined;
+
+  const start = (): Child => {
+    // LANG-2：不经 shell，不带宿主的环境变量（NODE_OPTIONS 等）与启动参数。
+    const child = spawn(process.execPath, [join(import.meta.dirname, 'typescript-service.js')], {
+      env: {},
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      serialization: 'advanced',
+    });
+    const exited = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      // 无法启动时只有 error 事件；其余 error（信号送不到已退出的进程）之后仍有 exit。
+      child.on('error', () => {
+        if (child.pid === undefined) {
+          resolve();
+        }
+      });
+    });
+    const entry = { process: child, exited };
+    // 空闲的子进程可能被系统终止（例如内存不足），下次分析要重新启动，不能当作崩溃。
+    void exited.then(() => {
+      children.delete(entry);
+      if (idle === entry) {
+        idle = undefined;
+      }
+    });
+    children.add(entry);
+    return entry;
+  };
+  const end = (child: Child) => {
+    children.delete(child);
+    child.process.kill('SIGKILL');
+    return child.exited;
+  };
+
+  // 取消或关闭时终止子进程，等它退出后才拒绝（LANG-8、LANG-9）；子进程自行退出时得到 undefined。
+  const exchange = (child: Child, request: Request, signal: AbortSignal) =>
+    new Promise<Reply | undefined>((resolve, reject) => {
+      let done = false;
+      const settle = (then: () => void) => {
+        if (!done) {
+          done = true;
+          signal.removeEventListener('abort', onAbort);
+          closed.signal.removeEventListener('abort', onClose);
+          child.process.off('message', onMessage);
+          then();
+        }
+      };
+      const stop = (reason: unknown) => settle(() => void end(child).then(() => reject(reason)));
+      const onAbort = () => stop(signal.reason);
+      const onClose = () => stop(new Fault('CLOSED'));
+      // 子进程只发送 Reply。
+      const onMessage = (reply: unknown) => settle(() => resolve(reply as Reply));
+      signal.addEventListener('abort', onAbort);
+      closed.signal.addEventListener('abort', onClose);
+      child.process.on('message', onMessage);
+      void child.exited.then(() => settle(() => resolve(undefined)));
+      child.process.send(request);
+    });
+
+  async function analyze(input: AnalysisInput<TypeScriptVariant>): Promise<AnalysisResult> {
+    if (closing) {
+      throw new Fault('CLOSED');
+    }
+    input.signal.throwIfAborted();
+    check(input);
+    const adapter = {
+      id: 'typescript',
+      version: versionAt(new URL('../package.json', import.meta.url).href),
+    };
+    const result = (
+      reads: readonly FileDigest[],
+      records: Pick<AnalysisResult, 'declarations' | 'occurrences' | 'coverage'>
+    ): AnalysisResult => ({
+      identity: identity(input, adapter, reads),
+      adapter,
+      toolchain: input.toolchain,
+      reads,
+      declarations: records.declarations,
+      occurrences: records.occurrences,
+      coverage: records.coverage,
+    });
+    const own = bundled();
+    if (input.toolchain.id !== own.id || input.toolchain.version !== own.version) {
+      const coverage = everyFile(input, 'toolchain-missing');
+      return result([], { declarations: [], occurrences: [], coverage });
+    }
+    const child = idle ?? start();
+    idle = undefined;
+    const reply = await exchange(
+      child,
+      {
+        root: input.root,
+        files: input.files,
+        readRoots: input.readRoots,
+        tsconfig: input.variant.tsconfig,
+        scope: input.scope ?? null,
+      },
+      input.signal
+    );
+    if (reply === undefined) {
+      // LANG-3：子进程崩溃（包括内存耗尽）时没有任何记录，全部文件记 tool-failed。
+      const coverage = everyFile(input, 'tool-failed');
+      return result([], { declarations: [], occurrences: [], coverage });
+    }
+    // 关闭途中收到的回复照常返回，子进程已由 close() 终止。
+    if (!closing && idle === undefined) {
+      idle = child;
+    } else if (!closing) {
+      void end(child);
+    }
+    return result(reply.reads, reply);
+  }
+
+  return {
+    id: 'typescript',
+    languages: ['typescript'],
+    analyze,
+    close() {
+      closing ??= (async () => {
+        const all = [...children];
+        idle = undefined;
+        // LANG-9：在途的分析等子进程退出后以 CLOSED 拒绝。
+        closed.abort();
+        await Promise.all(all.map(end));
+      })();
+      return closing;
+    },
+  };
+}
+
+export async function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>> {
+  input.signal.throwIfAborted();
+  if (!isAbsolute(input.root)) {
+    throw new TypeError('root must be an absolute path');
+  }
+  const toolchains = [bundled()];
+  // LANG-10：找 tsconfig 要列出项目目录，属于 read 级别。
+  if (!input.allow.includes('read')) {
+    return { toolchains, variants: [], missing: [{ reason: 'variant-mismatch', needs: 'read' }] };
+  }
+  const root = await openInputRoot(input.root);
+  const variants: TypeScriptVariant[] = [];
+  const visit = async (dir: string): Promise<void> => {
+    const listing = await root.listDirectory(dir, { signal: input.signal });
+    for (const { name, kind } of listing.kind === 'directory' ? listing.entries : []) {
+      const path = dir === '' ? name : `${dir}/${name}`;
+      if (kind === 'directory' && name !== 'node_modules' && !name.startsWith('.')) {
+        await visit(path);
+      } else if (kind === 'file' && /^tsconfig.*\.json$/.test(name)) {
+        variants.push({ tsconfig: path });
+      }
+    }
+  };
+  await visit('');
+  const missing = variants.length === 0 ? [{ reason: 'variant-mismatch' as const }] : [];
+  return { toolchains, variants, missing };
+}

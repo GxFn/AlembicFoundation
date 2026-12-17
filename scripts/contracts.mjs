@@ -28,9 +28,11 @@ const prefixes = new Set(contractIds.map((id) => id.replace(/-\d+$/, '')));
 
 // 只认会真正执行的 test(...) / it(...)：直接调用、带回调、选项里没有 skip/todo/fails，
 // 外层 describe 也没有修饰。注释、普通字符串和 test.skip 等修饰调用里的编号都不算覆盖。
+// 可复用的契约测试套件（tests/*-contract.ts，由各包的 .test.ts 调用）同样计入。
 const skipped = new Set(['skip', 'todo', 'fails']);
 const testIds = new Set();
-for (const file of walk(join(root, 'tests'), (p) => p.endsWith('.test.ts'))) {
+const suite = (p) => p.endsWith('.test.ts') || /^tests\/[^/]+-contract\.ts$/.test(rel(p));
+for (const file of walk(join(root, 'tests'), suite)) {
   const source = ts.createSourceFile(file, read(rel(file)), ts.ScriptTarget.Latest, true);
   const visit = (node) => {
     if (ts.isCallExpression(node)) {
