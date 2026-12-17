@@ -1,7 +1,15 @@
 // lang-apple 测试用的编译索引：用 swiftc 与 clang 为样例项目生成，放在项目 home/ 下模仿 Xcode 的派生目录。
 // 单元的输出路径与 Xcode 改写后的一样：/<工程>.build/<配置>/<目标>.build/Objects-normal/arm64/<文件>.o。
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, join } from 'node:path';
 import { test } from 'vitest';
 
@@ -157,22 +165,24 @@ export function buildIndex(root: string, work: string, targets: readonly IndexTa
 
 // LANG-8 的测试要在分析途中看到读取程序：向索引库加 count 个单元，让读取程序列出单元的时间变长。
 // 这些单元是 work 中同一个单元文件的硬链接，主文件在项目之外，不参与选择，也不在 reads 中。
-export function pad(root: string, work: string, count: number) {
+// system 为真时用 SDK 模块的系统单元（读取程序列出它们时没有任何输出），否则用一个普通单元。
+export function pad(root: string, work: string, count: number, system = false) {
+  const prefix = system ? 'Sys' : 'Pad';
   const units = join(root, STORE, 'v5/units');
-  if (existsSync(join(units, 'Pad-0'))) {
+  if (existsSync(join(units, `${prefix}-0`))) {
     return;
   }
-  const store = join(work, 'pad-store');
+  const store = join(work, `${prefix.toLowerCase()}-store`);
   if (!existsSync(store)) {
-    const source = join(work, 'Pad.swift');
-    writeFileSync(source, 'func padded() -> Int { 1 }\n');
+    const source = join(work, `${prefix}.swift`);
+    writeFileSync(source, `${system ? 'import Foundation\n' : ''}func padded() -> Int { 1 }\n`);
     const map = {
       [source]: {
-        object: join(work, 'Pad.o'),
+        object: join(work, `${prefix}.o`),
         'index-unit-output-path': `/Pad.build/${DEVICE.configuration}/Pad.build/Objects-normal/arm64/Pad.o`,
       },
     };
-    writeFileSync(join(work, 'pad-map.json'), JSON.stringify(map));
+    writeFileSync(join(work, `${prefix}-map.json`), JSON.stringify(map));
     execFileSync(
       'xcrun',
       [
@@ -184,18 +194,25 @@ export function pad(root: string, work: string, count: number) {
         'arm64-apple-ios17.0',
         '-sdk',
         sdkOf('iphoneos'),
+        '-module-cache-path',
+        join(work, 'module-cache'),
         '-output-file-map',
-        join(work, 'pad-map.json'),
+        join(work, `${prefix}-map.json`),
         '-index-store-path',
         store,
-        '-index-ignore-system-modules',
+        ...(system ? [] : ['-index-ignore-system-modules']),
         source,
       ],
       { env: { ...process.env, TMPDIR: work }, stdio: 'pipe' }
     );
   }
-  const [unit] = readdirSync(join(store, 'v5/units'));
+  // 系统单元取最大的 SDK 模块单元（名字含 .pcm-），读起来最慢。
+  const names = readdirSync(join(store, 'v5/units'));
+  const size = (name: string) => statSync(join(store, 'v5/units', name)).size;
+  const [unit] = system
+    ? names.filter((n) => n.includes('.pcm-')).sort((a, b) => size(b) - size(a))
+    : names;
   for (let i = 0; i < count; i++) {
-    linkSync(join(store, 'v5/units', unit as string), join(units, `Pad-${i}`));
+    linkSync(join(store, 'v5/units', unit as string), join(units, `${prefix}-${i}`));
   }
 }

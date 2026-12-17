@@ -149,8 +149,8 @@ interface Reading {
   code: number | null;
 }
 
-// 运行读取程序：读完单元后由 choose 给出要读的记录。signal 或 closed 触发时以 SIGKILL 结束它，
-// 等它退出后拒绝（LANG-8、LANG-9）；无法启动时以底层错误拒绝。
+// 运行读取程序：读完单元后由 choose 给出要读的记录。signal 或 closed 触发时以 SIGKILL 结束它；
+// 无论怎样结束（包括解析输出出错），都先结束读取程序、等它退出再兑现或拒绝（LANG-8、LANG-9）。
 async function runReader(
   library: string,
   store: string,
@@ -159,25 +159,33 @@ async function runReader(
   closed: AbortSignal,
   track: Set<Promise<unknown>>
 ): Promise<Reading> {
+  // 已取消或已关闭时不再启动；拒绝的原因由 settle 决定。
   signal.throwIfAborted();
-  if (closed.aborted) {
-    throw new Fault('CLOSED');
-  }
-  // LANG-2：不经 shell，不继承宿主的环境变量（DYLD_* 等）。
-  const child = spawn(READER, [library, store], { env: {}, stdio: ['pipe', 'pipe', 'ignore'] });
+  closed.throwIfAborted();
+  // LANG-2：不经 shell，不继承宿主的环境变量（DYLD_* 等）。宿主的进程号让读取程序在宿主退出后自行退出。
+  const child = spawn(READER, [library, store, String(process.pid)], {
+    env: {},
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
   const started = new Promise((resolve, reject) => {
     child.once('spawn', resolve);
     child.once('error', reject);
   });
-  // 无法启动时只有 error 事件，没有 close。
-  const exited = new Promise<number | null>((resolve) => {
-    child.once('close', resolve);
-    child.on('error', () => child.pid === undefined && resolve(null));
-  });
+  // 无法启动时 error 之后也有 close。只在退出时移出 track，close() 等的就是它（LANG-9）。
+  const exited: Promise<number | null> = new Promise((resolve) =>
+    child.once('close', (code: number | null) => {
+      track.delete(exited);
+      resolve(code);
+    })
+  );
   track.add(exited);
   const stop = () => child.kill('SIGKILL');
   signal.addEventListener('abort', stop);
   closed.addEventListener('abort', stop);
+  // 创建子进程时同步执行的代码（如 diagnostics_channel 的订阅者）可能已经取消或关闭。
+  if (signal.aborted || closed.aborted) {
+    stop();
+  }
   const reading: Reading = { version: 0, units: [], records: new Map(), code: null };
   try {
     await started;
@@ -218,13 +226,28 @@ async function runReader(
   } finally {
     signal.removeEventListener('abort', stop);
     closed.removeEventListener('abort', stop);
-    track.delete(exited);
-  }
-  signal.throwIfAborted();
-  if (closed.aborted) {
-    throw new Fault('CLOSED');
+    stop();
+    await exited;
   }
   return reading;
+}
+
+// LANG-8、LANG-9：兑现或拒绝之前，signal 已触发则以 signal.reason 拒绝，否则已关闭则以 CLOSED 拒绝。
+// 不启动读取程序的路径（工具链不符、root 不存在等）也经过这里。
+async function settle<T>(work: Promise<T>, signal: AbortSignal, closed?: AbortSignal) {
+  // LANG-8：成败都留到检查 signal 与关闭之后再交出。
+  const outcome = await work.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error })
+  );
+  signal.throwIfAborted();
+  if (closed?.aborted) {
+    throw new Fault('CLOSED');
+  }
+  if ('error' in outcome) {
+    throw outcome.error;
+  }
+  return outcome.value;
 }
 
 const versionAt = async (path: string): Promise<string> =>
@@ -508,12 +531,14 @@ export function createAppleAdapter(): LanguageAdapter<AppleVariant> {
       if (closing) {
         throw new Fault('CLOSED');
       }
-      return analyzeWith(copyOf(given), closed.signal, track);
+      return settle(analyzeWith(copyOf(given), closed.signal, track), given.signal, closed.signal);
     },
     close() {
       closing ??= (async () => {
-        // LANG-9：在途的分析等读取程序退出后以 CLOSED 拒绝。
+        // LANG-9：在途的分析等读取程序退出后以 CLOSED 拒绝。创建子进程时同步执行的代码也可能调用
+        // close()，先让那次启动登记进 track 再等。
         closed.abort();
+        await Promise.resolve();
         await Promise.all(track);
       })();
       return closing;
@@ -524,6 +549,10 @@ export function createAppleAdapter(): LanguageAdapter<AppleVariant> {
 export async function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>> {
   input.signal.throwIfAborted();
   absolutePath(input.root, 'root');
+  return settle(probeWith(input), input.signal);
+}
+
+async function probeWith(input: ProbeInput): Promise<ProbeResult<AppleVariant>> {
   // LANG-10：找 Xcode 与派生目录要读文件，属于 read 级别；列出变体要运行读取程序，属于 tool 级别。
   if (!input.allow.includes('read')) {
     return {

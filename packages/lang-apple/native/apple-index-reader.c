@@ -1,6 +1,6 @@
 // lang-apple 的读取程序（架构 5.17“lang-apple 的约定”）。运行时用 dlopen 加载工具链中的 libIndexStore，
 // 只调用只读的接口；Xcode 不提供头文件，下面的声明按 libIndexStore 导出的 C 接口手写。
-// 用法：apple-index-reader <libIndexStore.dylib> <索引库目录>
+// 用法：apple-index-reader <libIndexStore.dylib> <索引库目录> <宿主的进程号>
 // 输出每行一个 JSON 数组。第一段列出全部非系统单元及其依赖，以 ["E", 格式版本] 结束；随后从标准输入
 // 逐行读入记录名，输出记录中的出现，每个记录以 ["R", 名字, 摘要或 null, 能否解析] 结束。
 #include <CommonCrypto/CommonDigest.h>
@@ -50,6 +50,7 @@ static unsigned version;
 static pid_t host;
 
 // 宿主退出后自行退出（LANG-8）：索引很大时第一段可能持续较久，输出还在缓冲区里，管道断开不会立即察觉。
+// 宿主的进程号由命令行给出：宿主若在本程序启动前就已退出，此时的父进程号已经不是它。
 static void orphaned(void) {
   if (getppid() != host) {
     _exit(1);
@@ -224,10 +225,12 @@ static void record(const char *name) {
   }
 
 int main(int argc, char **argv) {
-  if (argc != 3) {
-    fprintf(stderr, "usage: apple-index-reader <libIndexStore.dylib> <store>\n");
+  if (argc != 4) {
+    fprintf(stderr, "usage: apple-index-reader <libIndexStore.dylib> <store> <host pid>\n");
     return 2;
   }
+  host = (pid_t)strtol(argv[3], NULL, 10);
+  orphaned();
   void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
   if (library == NULL) {
     fprintf(stderr, "%s\n", dlerror());
@@ -263,7 +266,6 @@ int main(int argc, char **argv) {
   LOAD(symbol_properties, "indexstore_symbol_get_properties")
   LOAD(symbol_name, "indexstore_symbol_get_name")
   LOAD(symbol_usr, "indexstore_symbol_get_usr")
-  host = getppid();
   root = argv[2];
   version = format_version();
   ref error = NULL;
