@@ -33,3 +33,7 @@ export function relay(source: { emit: () => number }): number {
 export function either(shape: Circle | import('dep').Gauge): number {
   return shape.area();
 }
+
+export function pickRun(key: 'run'): string {
+  return api[key]() + api['run']();
+}

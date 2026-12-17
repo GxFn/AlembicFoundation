@@ -382,6 +382,19 @@ describe('lang-typescript 专有约定', () => {
     expect(implementation).toMatchObject({ name: 'total', kind: 'function', body: true });
   });
 
+  test('LANG-4 下标不是字面量的调用没有目标，记 no-target', () => {
+    // api[key]()：检查器能解析出签名，但下标是变量，不知道调用的是哪个成员。
+    expect(occurrence(38, 13)).toMatchObject({
+      role: 'call',
+      targets: [],
+      unresolved: 'no-target',
+      receiver: '{ run(): string; }',
+      from: 'src/main.ts#pickRun',
+    });
+    // 字面量下标照常取被调成员。
+    expect(occurrence(38, 27)).toMatchObject({ role: 'call', targets: ['src/shapes.ts#api.run'] });
+  });
+
   test('LANG-4 函数体内的目标按需输出，键含名字的位置', () => {
     expect(occurrence(16, 2)?.targets).toEqual(['src/main.ts#local@13:11']);
     expect(result.declarations.find((d) => d.key === 'src/main.ts#local@13:11')).toMatchObject({

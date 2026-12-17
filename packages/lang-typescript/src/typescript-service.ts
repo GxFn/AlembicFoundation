@@ -912,12 +912,16 @@ async function analyze(request: Request): Promise<Reply> {
           ? member.name
           : member.argumentExpression
         : target;
-      // 下标不是字面量时，它的符号是下标变量本身，不是被调成员。
-      const literal =
-        !ts.isElementAccessExpression(target) ||
-        ts.isStringLiteralLike(name) ||
-        ts.isNumericLiteral(name);
-      const symbol = literal ? alias(checker.getSymbolAtLocation(name)) : undefined;
+      // 5.17：下标不是字面量时不知道调用的是哪个成员（下标的符号是下标变量本身），没有目标。
+      if (
+        ts.isElementAccessExpression(target) &&
+        !ts.isStringLiteralLike(name) &&
+        !ts.isNumericLiteral(name)
+      ) {
+        emit(role, node, name, [], target.expression);
+        return;
+      }
+      const symbol = alias(checker.getSymbolAtLocation(name));
       const roots = symbol ? checker.getRootSymbols(symbol) : [];
       // 联合类型的接收者：工具给出每个成员类型上的声明。
       if (roots.length > 1) {
