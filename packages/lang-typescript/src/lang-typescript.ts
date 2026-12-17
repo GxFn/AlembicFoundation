@@ -35,11 +35,30 @@ const byPath = (a: { path: string }, b: { path: string }) =>
   a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 const hash = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
-// LANG-6：本包运行代码（dist 下各 .js 文件）的摘要。行为修正即使没有改版本号，也改变身份。
+// LANG-6：运行代码的摘要：本包 dist 下各 .js 文件，加上它们（含子进程）经相对路径与 @alembic
+// 包名传递导入的模块（如 /input 的实现）。行为修正即使没有改版本号，也改变身份。只取各文件
+// 内容的摘要并排序，与安装位置无关。导入按 tsc 输出的 ESM 写法匹配。
+const imports = /^(?:import|export)\s[^'"]*?from\s*'([^']+)'|^import\s*'([^']+)'/gm;
 function runtimeDigest() {
-  const dir = import.meta.dirname;
-  const names = readdirSync(dir).filter((name) => name.endsWith('.js'));
-  return hash(JSON.stringify(names.sort().map((n) => [n, hash(readFileSync(join(dir, n)))])));
+  const seen = new Set<string>();
+  const visit = (url: string) => {
+    if (seen.has(url)) {
+      return;
+    }
+    seen.add(url);
+    for (const [, from, bare] of readFileSync(new URL(url), 'utf8').matchAll(imports)) {
+      const specifier = (from ?? bare) as string;
+      if (specifier.startsWith('.')) {
+        visit(new URL(specifier, url).href);
+      } else if (specifier.startsWith('@alembic/')) {
+        visit(import.meta.resolve(specifier));
+      }
+    }
+  };
+  for (const name of readdirSync(import.meta.dirname).filter((n) => n.endsWith('.js'))) {
+    visit(new URL(name, import.meta.url).href);
+  }
+  return hash(JSON.stringify([...seen].map((url) => hash(readFileSync(new URL(url)))).sort()));
 }
 
 // 5.17：调用时复制输入，只取签名中的字段（files 只取 path 与 digest）。校验、请求与身份都

@@ -577,6 +577,35 @@ describe('lang-typescript 专有约定', () => {
     }
   }, 60_000);
 
+  test('LANG-6 子进程加载的仓库模块（/input 的实现）改变时身份改变，安装位置不同而内容相同时身份不变', async () => {
+    // 本包与 foundation-node 复制到临时目录，foundation 与 typescript 经符号链接取本仓库的。
+    const dir = temp();
+    const pkg = join(dir, 'lang-typescript');
+    const repo = join(import.meta.dirname, '..');
+    const node = join(dir, 'node_modules/@alembic/foundation-node');
+    cpSync(join(built, 'dist'), join(pkg, 'dist'), { recursive: true });
+    cpSync(join(built, 'package.json'), join(pkg, 'package.json'));
+    cpSync(join(repo, 'packages/foundation-node/dist'), join(node, 'dist'), { recursive: true });
+    cpSync(join(repo, 'packages/foundation-node/package.json'), join(node, 'package.json'));
+    symlinkSync(join(repo, 'packages/foundation'), join(dir, 'node_modules/@alembic/foundation'));
+    symlinkSync(join(repo, 'node_modules/typescript'), join(dir, 'node_modules/typescript'));
+    const copy: typeof import('@alembic/lang-typescript') = await import(
+      pathToFileURL(join(pkg, 'dist', 'lang-typescript.js')).href
+    );
+    // 摘要在创建适配器时计算：same 取的是改动之前的代码。
+    const same = copy.createTypeScriptAdapter();
+    appendFileSync(join(node, 'dist', 'input.js'), '\n// 行为修正\n');
+    const fixed = copy.createTypeScriptAdapter();
+    try {
+      const [before, after] = await Promise.all([same.analyze(input()), fixed.analyze(input())]);
+      expect(before).toEqual(result);
+      expect(after.identity).not.toBe(before.identity);
+      expect({ ...after, identity: '' }).toEqual({ ...before, identity: '' });
+    } finally {
+      await Promise.all([same.close(), fixed.close()]);
+    }
+  }, 60_000);
+
   test('LANG-6 键：文件为路径，声明为 路径#限定名，同名依次加 ~N', () => {
     const keys = result.declarations.map((d) => d.key);
     for (const key of [
