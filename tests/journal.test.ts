@@ -933,6 +933,32 @@ describe('journal', () => {
     expect(descriptors() - before).toBeLessThan(10);
   });
 
+  test('JRN-13 锁文件删除失败时 close 以该错误拒绝，存活标记已经释放，锁文件留在目录中', async () => {
+    const journal = open();
+    journal.create('job', { phase: 'running' });
+    const record = journal.get('job')!;
+    const other = open();
+    if (process.getuid?.() !== 0) {
+      chmodSync(locks, 0o555);
+      try {
+        await expect(journal.close()).rejects.toMatchObject({ code: 'EACCES' });
+        await expect(journal.close()).rejects.toMatchObject({ code: 'EACCES' });
+      } finally {
+        chmodSync(locks, 0o755);
+      }
+      expect(existsSync(lockFile(record))).toBe(true);
+      expect(other.isOwnerAlive(record)).toBe(false);
+      expect(
+        isFault(
+          thrown(() => journal.get('job')),
+          'CLOSED'
+        )
+      ).toBe(true);
+      expect(taken(other.takeOver('job')).record.epoch).toBe(2);
+      expect(existsSync(lockFile(record))).toBe(false);
+    }
+  });
+
   test('JRN-14 键、宿主种类不是非空的良构字符串或锁目录为空串时抛 TypeError，数值不合法或锁文件路径过长时抛 RangeError，都不写入', () => {
     const connection = connect();
     const options = { connection, host: 'daemon', lockDirectory: locks, maxEvents: 1 };
