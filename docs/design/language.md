@@ -61,3 +61,62 @@ function probe(input: ProbeInput): Promise<ProbeResult<AppleVariant>>;
 - **目标的取法。** 先取检查器解析出的签名声明，这是 TypeScript 自己对“这次调用绑定到哪里”的回答；没有签名时（类的隐式构造、非调用位置）退回符号的声明。联合类型的成员调用没有单一签名，输出每个根符号的声明，这是“不过滤、不去重”在 TypeScript 上的含义。
 - **typescript 版本。** 用任务默认的 5.9.3：与本仓库开发依赖、五仓快照安装的版本相同，验收结果可以与历史口径直接比较。升级时须重跑第 4 节所列的验收语料，并确认未公开的 `ts.matchFiles` 仍在。
 
+## 7 M6a 验收
+
+2026-12-16，macOS arm64，Node 26.13.1，typescript 5.9.3。实验脚本与逐条明细留在实施时的实验目录，不签入。
+
+**做法。** 语料是 879 条关系与 244 个目标，来自四个仓库的快照：Alembic@a4c5919、AlembicAgent@83c1f4d、AlembicCore@949c76d、AlembicPlugin@2d5e8e1（Dashboard 没有关系）。每仓一次 `analyze()`：`root` 是快照目录；`files` 是原实验索引范围中的 TypeScript 文件，加上 `package.json` 与 `tsconfig.json`（原实验的范围同样包括这两个文件，`package.json` 决定 NodeNext 下的模块格式）；`readRoots` 是该快照的 `node_modules`，Plugin 另加 Core 快照的 `node_modules`（Plugin 的 `paths` 经 `@alembic/core` 的链接指向那里；不加时 Plugin 的分类结果相同）；变体是 `tsconfig.json`。不为 Core、Agent 快照生成 `dist/`（裁定见 `plan.md` 第 6 节）。分类用语料附带的规则：现场的出现覆盖被调名字的起点，目标声明的文件、名字与行对得上为命中。四仓在同一个适配器中依次分析，各用 2.3 至 4.3 秒。
+
+| 仓库 | 命中 | 工具判定不同 | 缺失 | 合计 |
+|---|---:|---:|---:|---:|
+| Alembic | 344 | 5 | 2 | 351 |
+| AlembicAgent | 99 | 10 | 0 | 109 |
+| AlembicCore | 137 | 13 | 23 | 173 |
+| AlembicPlugin | 244 | 0 | 2 | 246 |
+| 合计 | **824** | **28** | **27** | 879 |
+
+- **命中方式。** 名字与目标行对上 589 条；指向重载签名 230 条，单独计数；`WikiRecipe` 5 条（ALB-338～342）单独计数：调用名 `toJSON` 与目标名不同，按目标行上同名的声明对齐。
+- **只算实现体**（与历史复核同口径）：命中 594，工具判定不同 258，缺失 27。适配器对重载调用只输出解析出的那个重载签名，230 条全部只有一个目标、都是没有实现体的签名，所以在这个口径下都是工具判定不同。
+- **与历史对照。** 历史上重合的 819 条全部命中。未重合的 60 条：命中 5（`WikiRecipe`），不同 28，缺失 27。按历史分类：exact 817 条、multiline 2 条、differentName 5 条全部命中；interface 29 条中不同 27、缺失 2；noMethod 21 条中不同 1、缺失 20；unresolved 5 条全部缺失。
+- **目标。** 244 个中 227 个至少一条命中，220 个全部命中。
+- **与语料自带的类型环境探针一致。** Alembic、Agent、Plugin 三类的条数与探针的“声明中有目标、在别处、无符号”逐项相同；Core 中探针“在别处”的 33 条，这里是不同 13、缺失 20。
+
+**工具判定不同的 28 条。** 27 条解析到本仓库中接口的方法签名（如 `SessionStoreLike`、`RescanLogger`、`VectorIndexReader`，以及 `ToolContextFactory.ts` 中未导出的接口 `ServiceContainer`），都没有实现体，即历史上的 interface 类。AGT-001 解析到 `ContextWindow.ts` 中 `compactL4` 参数类型里的属性 `chatWithTools`（函数类型），键为 `src/agent/context/ContextWindow.ts#chatWithTools@628:6`，按需输出。
+
+**缺失的 27 条。** 都是现场有出现、工具给出空目标。位置是语料记录的调用行。
+
+| 编号 | 位置 | 原因 |
+|---|---|---|
+| ALB-319 | `Alembic@a4c5919:lib/recipe-pipeline/generate/ColdStartWorkflow.ts:370` | 跨包导入在快照中没有声明（裁定 3）：接收者类型 `WorkflowSkillHooks` 从 `@alembic/core/types` 导入，链接目标没有 `dist/`，工具给出 `untyped-receiver`。被调名字在下一行 |
+| ALB-329 | `Alembic@a4c5919:lib/recipe-pipeline/generate/incremental/IncrementalRescanWorkflow.ts:872` | 同上 |
+| COR-001 | `AlembicCore@949c76d:src/core/ast/ensureGrammars.ts:77` | `ensureGrammars` 的 `options` 参数声明为 `any`，接收者 `logger` 没有类型：`untyped-receiver` |
+| COR-002 | `AlembicCore@949c76d:src/core/ast/ensureGrammars.ts:82` | 同上 |
+| COR-003 | `AlembicCore@949c76d:src/core/ast/ensureGrammars.ts:87` | 同上 |
+| COR-072 | `AlembicCore@949c76d:src/service/knowledge/RecipePathRewriter.ts:140` | 接收者是 `Logger.getInstance()` 的返回值，推断为 winston 的 `Logger`；方法解析到 `node_modules/winston` 中的声明，不在 `files` 内：`outside-input` |
+| COR-077 | `AlembicCore@949c76d:src/service/knowledge/commitKnowledgeWrite.ts:38` | 同上 |
+| COR-078 | `AlembicCore@949c76d:src/service/knowledge/commitKnowledgeWrite.ts:54` | 同上 |
+| COR-079 | `AlembicCore@949c76d:src/service/knowledge/commitKnowledgeWrite.ts:63` | 同上 |
+| COR-080 | `AlembicCore@949c76d:src/service/knowledge/commitKnowledgeWrite.ts:99` | 同上 |
+| COR-081 | `AlembicCore@949c76d:src/service/knowledge/persistKnowledgeUpdate.ts:25` | 同上 |
+| COR-084 | `AlembicCore@949c76d:src/service/knowledge/validation/candidate/SimilarityService.ts:101` | 同上 |
+| COR-085 | `AlembicCore@949c76d:src/service/knowledge/validation/candidate/SimilarityService.ts:111` | 同上 |
+| COR-144 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/DimensionCheckpoint.ts:50` | 同上 |
+| COR-145 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/DimensionCheckpoint.ts:103` | 同上 |
+| COR-152 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/WorkflowReportWriter.ts:72` | 同上 |
+| COR-153 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/WorkflowReportWriter.ts:75` | 同上 |
+| COR-156 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/WorkflowResultPersistence.ts:95` | 同上 |
+| COR-157 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/WorkflowResultPersistence.ts:158` | 同上 |
+| COR-159 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/WorkflowSnapshotStore.ts:83` | 同上 |
+| COR-160 | `AlembicCore@949c76d:src/workflows/surfaces/persistence/WorkflowSnapshotStore.ts:92` | 同上 |
+| COR-161 | `AlembicCore@949c76d:src/workflows/surfaces/planning/dimensions/TierScheduler.ts:105` | 同上 |
+| COR-162 | `AlembicCore@949c76d:src/workflows/surfaces/planning/dimensions/TierScheduler.ts:117` | 同上 |
+| COR-163 | `AlembicCore@949c76d:src/workflows/surfaces/planning/dimensions/TierScheduler.ts:121` | 同上 |
+| COR-164 | `AlembicCore@949c76d:src/workflows/surfaces/planning/dimensions/TierScheduler.ts:158` | 同上 |
+| PLG-020 | `AlembicPlugin@2d5e8e1:lib/host-runtime/mcp/handlers/guard.ts:209` | 接收者来自 `McpServiceContainer.get(name: string): any`，没有类型：`untyped-receiver` |
+| PLG-021 | `AlembicPlugin@2d5e8e1:lib/host-runtime/mcp/handlers/guard.ts:211` | 同上 |
+
+**宿主内存。** 分析 AlembicCore 全仓（640 个文件）。宿主基线 RSS 63 MB。首次分析（冷启动子进程，4.4 秒）后 RSS 增加 75 MB，其中结果本身在堆上占 17 MB；放下结果后堆回到基线，RSS 仍为 +74 MB。同一适配器连续分析五次（之后每次 2.5 至 3.0 秒），持有结果时 RSS 增量为 +75 至 +97 MB，最高 +100 MB；另一次同样的测量最高 +109 MB。macOS 的物理占用（`footprint`）与 RSS 相近。回复按行编码之前，首次分析的增量是 101 MB。对照：在宿主内直接 `JSON.parse` 同一份结果，RSS 增加 26 至 43 MB。结论：首次分析满足“不超过 100 MB”；连续分析时在阈值附近波动，超出的部分不是存活的对象，而是 V8 与 malloc 没有归还给系统的内存。
+
+**子进程与关闭。** 子进程 RSS 为 0.7 至 1.4 GB，随 GC 时机变化；每次分析后强制 GC，堆稳定在 276 MB，连续八次不增长。`close()` 之后没有子进程残留。
+
+**增量样例。** 在 Core 源码的副本上冷分析用 3.2 秒；改动两个文件（新增一个导出函数并在另一个文件中调用）后，常驻子进程用 2.3 秒，结果与新启动的子进程完全相同，新调用解析到新函数；改回后结果与最初完全相同。契约测试套件中有一条 `LANG-6` 测试固定这一点。
