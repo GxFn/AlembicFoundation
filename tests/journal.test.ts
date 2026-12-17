@@ -3,7 +3,12 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isFault } from '@alembic/foundation/fault';
-import { type Journal, openJournal, type TakeOver } from '@alembic/foundation-node/journal';
+import {
+  type Holder,
+  type Journal,
+  openJournal,
+  type TakeOver,
+} from '@alembic/foundation-node/journal';
 import type { JsonValue } from '@alembic/foundation-node/receipts';
 import {
   openSqlite,
@@ -168,6 +173,113 @@ describe('journal', () => {
     expect(journal.events('job', { after: 0, limit: 10 })).toEqual(events);
     // 新的持有者照常提交。
     expect(result.holder.commit({ finish: true })).toEqual({ status: 'committed', version: 3 });
+  });
+
+  test('JRN-2 取得所在的事务回滚后，留下的持有者提交得到 stale，同一实例重新取得后也一样', async () => {
+    const connection = connect();
+    const journal = open('daemon', { connection });
+    const rolledBack = (acquire: () => Holder<State, Event>) => {
+      let ghost: Holder<State, Event> | undefined;
+      expect(() =>
+        connection.atomic(() => {
+          ghost = acquire();
+          throw new Error('rolled back');
+        })
+      ).toThrow('rolled back');
+      return ghost!;
+    };
+    // 批量创建，每条放在嵌套的 atomic 中，失败的一条随保存点回滚，外层照常提交；
+    // 回滚的插入不占用 id，下一条复用它（评审 p1b）。
+    const holders = new Map<string, Holder<State, Event>>();
+    connection.atomic(() => {
+      for (const key of ['bad', 'good']) {
+        try {
+          connection.atomic(() => {
+            holders.set(key, journal.create(key, { phase: 'queued' }));
+            if (key === 'bad') {
+              throw new Error('invalid job');
+            }
+          });
+        } catch (error) {
+          expect((error as Error).message).toBe('invalid job');
+        }
+      }
+    });
+    expect(journal.list({ limit: 10 }).map((r) => r.key)).toEqual(['good']);
+    const good = journal.get('good');
+    expect(
+      holders
+        .get('bad')!
+        .commit({ state: { phase: 'bad' }, events: [{ kind: 'bad' }], finish: true })
+    ).toEqual({ status: 'stale' });
+    expect(journal.get('good')).toEqual(good);
+    expect(seqs(journal.events('good', { after: 0, limit: 10 }))).toEqual([]);
+    expect(holders.get('good')!.commit({ finish: true })).toEqual({
+      status: 'committed',
+      version: 2,
+    });
+
+    // 同一实例回滚后重新创建同一个键：id、实例、代次都与留下的持有者相同。
+    const ghost = rolledBack(() => journal.create('again', { phase: 'ghost' }));
+    const again = journal.create('again', { phase: 'running' });
+    expect(ghost.commit({ state: { phase: 'ghost' }, finish: true })).toEqual({ status: 'stale' });
+    expect(again.commit({ events: [{ kind: 'mine' }] })).toEqual({
+      status: 'committed',
+      version: 2,
+    });
+    expect(journal.get('again')).toMatchObject({ state: { phase: 'running' }, finished: false });
+
+    // 接管同理：回滚的接管之后，同一实例再次接管，代次与留下的持有者相同。
+    const previous = open('daemon', { connection });
+    previous.create('job', { phase: 'running' });
+    await previous.close();
+    const stray = rolledBack(() => taken(journal.takeOver('job')).holder);
+    expect(journal.get('job')).toMatchObject({ epoch: 1 });
+    const result = taken(journal.takeOver('job'));
+    expect(result.record.epoch).toBe(2);
+    expect(stray.commit({ state: { phase: 'stray' } })).toEqual({ status: 'stale' });
+    expect(result.holder.commit({ state: { phase: 'resumed' } })).toEqual({
+      status: 'committed',
+      version: 2,
+    });
+    expect(journal.holding().map((h) => h.key)).toEqual(['again', 'job']);
+  });
+
+  test('JRN-2 另一个进程在回滚的事务中取得记录，本进程随后正常取得，它留下的持有者提交得到 stale', async () => {
+    const journal = open();
+    journal.create('seed', { phase: 'running' });
+    const other = await started();
+    // 对方回滚的 create('a')；本进程随后 create('b')，复用同一个 id、实例不同、代次同为 1。
+    other.call('acquireRolledBack', 'create', 'a', { phase: 'other' });
+    expect(await other.reply()).toBe('taken');
+    expect(journal.get('a')).toBeUndefined();
+    journal.create('b', { phase: 'mine' }, [{ kind: 'b' }]);
+    const b = journal.get('b');
+    other.call('commitGhost', 'a', {
+      state: { phase: 'ghost' },
+      events: [{ kind: 'x' }],
+      finish: true,
+    });
+    expect(await other.reply()).toEqual({ status: 'stale' });
+    expect(journal.get('b')).toEqual(b);
+    expect(seqs(journal.events('b', { after: 0, limit: 10 }))).toEqual([1]);
+
+    // 已退出实例的记录：对方回滚的接管，本进程随后正常接管，得到相同的代次。
+    const previous = open();
+    previous.create('job', { phase: 'running' });
+    await previous.close();
+    other.call('acquireRolledBack', 'takeOver', 'job');
+    expect(await other.reply()).toBe('taken');
+    expect(journal.get('job')).toMatchObject({ epoch: 1 });
+    const result = taken(journal.takeOver('job'));
+    expect(result.record.epoch).toBe(2);
+    other.call('commitGhost', 'job', { state: { phase: 'ghost' } });
+    expect(await other.reply()).toEqual({ status: 'stale' });
+    expect(result.holder.commit({ state: { phase: 'mine' } })).toEqual({
+      status: 'committed',
+      version: 2,
+    });
+    expect(journal.get('job')).toMatchObject({ state: { phase: 'mine' }, epoch: 2 });
   });
 
   test('JRN-3 进程在提交途中或提交之后被 SIGKILL，状态、事件与结束标记要么都没生效，要么都已生效', async () => {

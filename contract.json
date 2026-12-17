@@ -261,7 +261,7 @@
     "journal": {
       "package": "@alembic/foundation-node",
       "entry": "@alembic/foundation-node/journal",
-      "maxLines": 356,
+      "maxLines": 359,
       "imports": [
         "node:sqlite",
         "node:crypto",
@@ -272,7 +272,7 @@
       "faults": ["CLOSED"],
       "contracts": {
         "JRN-1": "create 把初始状态和事件在同一事务写入，记录归当前实例持有，代次为 1",
-        "JRN-2": "只有当前代次的持有者能提交，代次已变化或记录已结束时返回 stale，不写入任何内容",
+        "JRN-2": "只有当前的持有者能提交，记录被接管、已结束或取得所在的事务已回滚时返回 stale，不写入任何内容，同一实例重新取得后也一样",
         "JRN-3": "一次提交中的状态、事件和结束标记同时生效或同时不生效，包括进程在任意时刻被强制终止",
         "JRN-4": "finish 之后记录不可再写，也不可接管",
         "JRN-5": "takeOver 只在宿主种类相同、原实例已退出且记录未结束时成功，代次加一，多个进程同时接管恰好一个得到 taken",

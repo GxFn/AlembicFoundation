@@ -25,6 +25,7 @@ const connection = openSqlite({
 });
 const journal = openJournal({ connection, host, lockDirectory, maxEvents: Number(maxEvents) });
 const holders = new Map();
+const ghosts = new Map();
 const commands = {
   create(key, state, events) {
     holders.set(key, journal.create(key, state, events));
@@ -38,6 +39,27 @@ const commands = {
     }
     return result;
   },
+  // 在随后回滚的外层事务里取得（create 或 takeOver），留下持有者，返回事务内得到的结果。
+  acquireRolledBack(how, key, state) {
+    let status;
+    try {
+      connection.atomic(() => {
+        const result =
+          how === 'create'
+            ? { status: 'taken', holder: journal.create(key, state) }
+            : journal.takeOver(key);
+        status = result.status;
+        ghosts.set(key, result.holder);
+        throw new Error('rolled back');
+      });
+    } catch (error) {
+      if (error.message !== 'rolled back') {
+        throw error;
+      }
+    }
+    return status;
+  },
+  commitGhost: (key, change) => ghosts.get(key).commit(change),
   // 在外层事务里提交后阻塞：提交还没有落盘。
   commitInside(key, change) {
     connection.atomic(() => {

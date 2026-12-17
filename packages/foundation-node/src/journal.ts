@@ -45,13 +45,14 @@ export interface Journal<S, E> {
 }
 
 // 表名与列归 Foundation；state 与事件内容对本模块是不透明的 JSON（决定 J6）。
-// id 从不复用：清理后用同一个键重新创建的是新记录，旧的持有者认不出它（JRN-2、JRN-4）。
+// lease 是每次取得时生成的随机值，持有者凭它提交（JRN-2）：id 会被复用，回滚的插入不占用 id。
 // head 是最新的事件序号，与记录一起保存，裁剪与接管都不改变它（JRN-7）。
 const SCHEMA = `CREATE TABLE IF NOT EXISTS foundation_journal (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INTEGER PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
   host TEXT NOT NULL,
   instance TEXT NOT NULL,
+  lease TEXT NOT NULL,
   epoch INTEGER NOT NULL,
   version INTEGER NOT NULL,
   finished INTEGER NOT NULL,
@@ -193,18 +194,19 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
       .run(id, head - maxEvents);
   }
 
-  const holder = (id: number, key: string, epoch: number): Holder<S, E> => ({
+  // JRN-2：持有者凭取得时的租约提交。记录被接管、已结束，或取得所在的事务已回滚，租约都对不上。
+  const holder = (id: number, key: string, lease: string): Holder<S, E> => ({
     key,
     commit({ state, events = [], finish = false }) {
       live();
-      // JRN-2：只改写本代次、未结束的记录，校验与改写是同一条语句。JRN-3：状态、事件与结束标记在同一事务。
+      // JRN-2、JRN-4：校验与改写是同一条语句。JRN-3：状态、事件与结束标记在同一事务。
       return connection.atomic(() => {
         const at = Date.now();
         const row = connection
           .prepare<{ version: number; head: number }>(
             `UPDATE foundation_journal SET state = coalesce(?, state), version = version + 1,
                finished = ?, head = head + ?, updated_at = ?
-             WHERE id = ? AND epoch = ? AND finished = 0 RETURNING version, head`
+             WHERE id = ? AND lease = ? AND finished = 0 RETURNING version, head`
           )
           .get(
             state === undefined ? null : JSON.stringify(state),
@@ -212,7 +214,7 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
             events.length,
             at,
             id,
-            epoch
+            lease
           );
         if (!row) {
           return { status: 'stale' } as const;
@@ -230,15 +232,16 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
       // JRN-1：初始状态与事件在同一事务写入，归本实例持有，代次为 1。
       return connection.atomic(() => {
         const at = Date.now();
+        const lease = randomUUID();
         const { lastInsertRowid } = connection
           .prepare(
-            `INSERT INTO foundation_journal (key, host, instance, epoch, version, finished, state,
-               head, created_at, updated_at) VALUES (?, ?, ?, 1, 1, 0, ?, ?, ?, ?)`
+            `INSERT INTO foundation_journal (key, host, instance, lease, epoch, version, finished,
+               state, head, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 1, 0, ?, ?, ?, ?)`
           )
-          .run(key, host, instance, JSON.stringify(state), events.length, at, at);
+          .run(key, host, instance, lease, JSON.stringify(state), events.length, at, at);
         const id = Number(lastInsertRowid);
         append(id, events.length, events, at);
-        return holder(id, key, 1);
+        return holder(id, key, lease);
       });
     },
     holding() {
@@ -247,11 +250,11 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
         absent()
           ? []
           : connection
-              .prepare<{ id: number; key: string; epoch: number }>(
-                'SELECT id, key, epoch FROM foundation_journal WHERE instance = ? AND finished = 0 ORDER BY id'
+              .prepare<{ id: number; key: string; lease: string }>(
+                'SELECT id, key, lease FROM foundation_journal WHERE instance = ? AND finished = 0 ORDER BY id'
               )
               .all(instance)
-              .map((row) => holder(row.id, row.key, row.epoch))
+              .map((row) => holder(row.id, row.key, row.lease))
       );
     },
     get(key) {
@@ -310,14 +313,15 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
           return { status: 'alive' };
         }
         const epoch = row.epoch + 1;
+        const lease = randomUUID();
         connection
-          .prepare('UPDATE foundation_journal SET instance = ?, epoch = ? WHERE id = ?')
-          .run(instance, epoch, row.id);
+          .prepare('UPDATE foundation_journal SET instance = ?, lease = ?, epoch = ? WHERE id = ?')
+          .run(instance, lease, epoch, row.id);
         rmSync(lockPath(row.instance), { force: true }); // 原实例已退出，它的锁文件不再有用
         return {
           status: 'taken',
           record: record({ ...row, instance, epoch }),
-          holder: holder(row.id, key, epoch),
+          holder: holder(row.id, key, lease),
         };
       });
     },
