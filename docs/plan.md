@@ -14,12 +14,44 @@
 | M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已完成 |
 | M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已完成 |
 | M6a | `foundation/language`、`@alembic/lang-typescript` | `architecture.md` 5.17 | M4 | 已完成 |
-| M6b | `@alembic/lang-apple` | `architecture.md` 5.17 | M6a，且用户指定真实 Xcode 工程 | 进行中 |
+| M6b | `@alembic/lang-apple` | `architecture.md` 5.17 | M6a，且用户指定真实 Xcode 工程 | 实现与验收已合入，收尾见本节末 |
 | M7 | 五仓一次性改接，删除旧实现 | `tasks/` | 见第 4 节 | 待开始，需用户授权修改各仓 |
 
 M2 与 M4 可以并行，M3 与 M5 可以并行。并行时各自使用独立分支或工作树，`architecture.md`、`contract.json`、`package.json` 由后完成的一方合并。
 
 Python、C/C++、Kotlin/Java 适配器在 M6b 之后按 `design/language.md` 第 4 节的次序逐个开工，每个开工前需要用户确认。
+
+### 接手时的现状与下一步（2026-12-17）
+
+M1–M6a 已完成，M6b 的 16 个提交（适配器、契约套件的扩展、两轮评审与挑错的修复）已合入 main。后续次序由用户定：先完成 M6b 收尾，再由用户安排 Codex 与 Fable 复核，然后确定版本，最后才是 M7。M7 的任务卡 C4–C7 在定版之前不起草。
+
+**M6b 收尾。** 下面几项做完、`npm run check` 逐提交通过后，状态改为已完成：
+
+1. **Linux。** M6b 只在 macOS 上运行过。读取程序只在 macOS 上编译，lang-apple 的测试在其他平台登记一条跳过。Linux 上的检查要由 CI 确认；本仓库的 CI 只在推送 main、提 PR 或手动触发时运行，推送前先问用户。
+2. **lang-typescript 的副本测试。** 裁定 53 把套件中“复制到别处”的比较放宽为“除 `reads` 与 `identity` 外相同，`reads` 相同则 `identity` 相同”。lang-typescript 的副本实测与原结果完全相同，在它自己的测试里补一条副本 `toEqual` 原结果，防止回退。
+3. **删去走不到的分支。** lang-apple 的键转义中处理孤立代理项的那一支走不到：名字来自按 UTF-8 解码的读取程序输出，无效字节已是 U+FFFD。按 6.1 删掉它，并在 5.17 的 lang-apple 约定中写明这一点；改坏实验中 A12 因此存活。
+4. **认可的做法。** 实现者请确认的另外四项都认可：
+   - 套件中 5 个测试与 lang-apple 两个测试的时限改为 60 秒，断言不变，不算放宽；
+   - 读不到的文件（EACCES、EPERM）记 `input-changed` 提前到 feat 提交；
+   - 已知限制：Xcode 记下的工程路径须是 `root`，或在 `root` 的真实路径之下；
+   - 只改测试的提交放在验收记录之后。
+5. **裁定者的复核。** 实现者自报的结果是：
+   - 每个提交都通过检查；
+   - 用户指定的真实工程上两个变体各分析一次，计数与变基前相同；
+   - 挑错的 11 条都对应已有裁定；
+   - 改坏实验只存活 4 条，都等价或走不到。
+
+   裁定者在最终代码上还要亲自重跑：逐提交检查、真实工程验收（只读）、挑错与评审探针。
+
+**M6 之后。**
+- `tests/process.test.ts` 中 PROC-6 有一次偶发失败：负载高时写端在写出字节数文件之前就被终止，单独运行 30 次都通过。M6 之后处理。
+- 读取程序只编本机架构。通用二进制与签名在定版时决定（见 5.17 lang-apple 的进程约定与已知限制）。
+
+**接手时必须遵守。**
+- 每批推送都先问用户，不接受长期授权。
+- 签入内容与提交说明中不出现本机路径、用户名、邮箱，以及用户真实工程的名字、路径、模块名、设备名和代码。
+- 本机只有 macOS，进程、描述符、文件系统相关的行为要经 CI 在 Linux 上确认。macOS 上给 `spawn` 传 `uid`，可以让 libuv 走 Linux 的 fork 启动路径，用于在本机复现这类差别。
+- 子代理的汇报不是证据。
 
 ## 2 每个模块的固定步骤
 
