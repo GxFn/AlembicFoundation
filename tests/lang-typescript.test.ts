@@ -521,12 +521,15 @@ describe('lang-typescript 专有约定', () => {
 
   test('LANG-6 模块类型的接收者写成相对出现位置的导入路径，不含绝对路径', () => {
     const at = (line: number, column: number) => occurrence(line, column, 'src/modules.ts');
-    // 命名空间导入、await import() 的值、typeof import 作为类型参数；后两者在出现的位置没有
-    // 可用的别名。
-    expect(at(7, 16)?.receiver).toBe('typeof import("./shapes.js")');
+    // 这条测试守着 typeToTypeNode 的内部标志 DoNotIncludeSymbolChain（typescript-service.ts 的
+    // receiverText），去掉它或升级 typescript 后它不再起作用时先在这里失败。
+    // await import() 的值、类型参数中的 typeof import：出现的位置没有可用的别名，不带这个标志时
+    // 写成含 root 的绝对路径。AlembicCore 快照的 27 处就是这两类（2 处与 25 处）。
     expect(at(7, 39)?.receiver).toBe('typeof import("./main.js")');
     expect(at(7, 62)?.receiver).toBe('Map<string, typeof import("./lib-a/util.js")>');
     expect(at(7, 72)?.receiver).toBe('typeof import("./lib-a/util.js") | undefined');
+    // 命名空间导入：不带这个标志时写成局部别名 typeof shapes。
+    expect(at(7, 16)?.receiver).toBe('typeof import("./shapes.js")');
     // 构造没有接收者，被构造的类经命名空间访问也如此。
     expect(at(6, 28)).toMatchObject({
       role: 'construct',

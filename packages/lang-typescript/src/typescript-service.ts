@@ -1067,11 +1067,17 @@ async function analyze(request: Request): Promise<Reply> {
 }
 
 // LANG-6：接收者类型按 checker.typeToString 的写法（同样的标志，去掉注释，长度达到 320 时截成
-// 317 个字符加 ...），但在出现的位置生成，结果不含 root 与 readRoots 的绝对路径。typeToString
-// 不带模块解析的宿主，模块类型（命名空间导入、await import() 的值、typeof import）写成模块文件
-// 的绝对路径；传入出现的位置也只解决一部分（AlembicCore 快照仍有 27 处），且会给名字加上限定。
-// 内部标志 DoNotIncludeSymbolChain（4，未公开，typescript 按精确版本锁定）让检查器带上模块
-// 解析的宿主，模块写成相对出现位置的导入路径，名字仍不加限定。
+// 317 个字符加 ...），但在出现的位置生成，结果不含 root 与 readRoots 的绝对路径。
+// typeToTypeNode 的第 4 个参数取值 4，是 typescript 5.9.3 内部枚举 InternalNodeBuilderFlags 的
+// DoNotIncludeSymbolChain（定义在 lib/typescript.js，公开的 typescript.d.ts 中没有）。它有两个作用：
+// - 节点构造器带上模块说明符的解析宿主，模块类型（命名空间导入、await import() 的值、类型参数中的
+//   typeof import）写成相对出现位置的导入路径；
+// - 不查找出现位置可访问的符号链，名字不加限定（如 z.ZodString），也不换成局部别名（如 typeof fs）。
+// 公开的 typeToString(type, 出现的位置) 没有前一个作用：出现的位置没有可用的别名时，模块类型仍写成
+// 模块文件的绝对路径（AlembicCore 快照 27 处，Alembic 快照 2 处）；同时有符号链带来的限定。
+// typescript 按精确版本锁定。升级后这个标志的取值或作用变了时，lang-typescript 测试中的“LANG-6
+// 模块类型的接收者写成相对出现位置的导入路径，不含绝对路径”与契约测试中的“LANG-6 结果不随 root 的
+// 位置变化……”会先失败（去掉这个参数时这两条失败）。
 const printer = ts.createPrinter({ removeComments: true });
 function receiverText(checker: ts.TypeChecker, type: ts.Type, at: ts.Node) {
   const flags =
