@@ -9,10 +9,10 @@
 | 阶段 | 内容 | 契约定义 | 依赖 | 状态 |
 |---|---|---|---|---|
 | M1 | 九个基础模块 | `architecture.md` 第 5 节 | 无 | 已完成 |
-| M2 | `foundation-node/sqlite`、`/receipts` | `architecture.md` 5.10、5.11 | M1 | 已实现，待评审 |
-| M3 | `foundation-node/journal` | `architecture.md` 5.16 | M2 | 已实现，待评审 |
-| M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已实现，待评审 |
-| M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已实现，待评审 |
+| M2 | `foundation-node/sqlite`、`/receipts` | `architecture.md` 5.10、5.11 | M1 | 已完成 |
+| M3 | `foundation-node/journal` | `architecture.md` 5.16 | M2 | 已完成 |
+| M4 | `foundation-node/process`、`/git`、`/input` | `architecture.md` 5.12–5.14 | M1 | 已完成 |
+| M5 | `foundation-node/search` | `architecture.md` 5.15 | M2 | 已完成 |
 | M6a | `foundation/language`、`@alembic/lang-typescript` | `design/language.md` | M4 | 待开始 |
 | M6b | `@alembic/lang-apple` | `design/language.md` | M6a，且用户指定真实 Xcode 工程 | 待开始 |
 | M7 | 五仓一次性改接，删除旧实现 | `tasks/` | 见第 4 节 | 待开始，需用户授权修改各仓 |
