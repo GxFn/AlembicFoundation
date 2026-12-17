@@ -887,6 +887,24 @@ describe('journal', () => {
     expect(journal.list({ limit: 10 }).map((r) => r.key)).toEqual(['�']);
   });
 
+  test('JRN-15 可写连接已在事务中时 openJournal 抛 TypeError，不建表、不建锁文件；只读连接不受限制', () => {
+    const connection = connect();
+    const options = { connection, host: 'daemon', lockDirectory: locks, maxEvents: 1 };
+    expect(() => connection.atomic(() => openJournal(options))).toThrow(TypeError);
+    expect(() => connection.read(() => openJournal(options))).toThrow(TypeError);
+    connection.exec('BEGIN');
+    expect(() => openJournal(options)).toThrow(TypeError);
+    connection.exec('ROLLBACK');
+    expect(connection.prepare('SELECT count(*) AS n FROM sqlite_schema').get()).toEqual({ n: 0 });
+    expect(existsSync(locks)).toBe(false);
+    const reader = connect('read');
+    const viewer = reader.read(() => openJournal({ ...options, connection: reader }));
+    journals.push(viewer);
+    expect(viewer.get('job')).toBeUndefined();
+    journals.push(openJournal(options));
+    expect(readdirSync(locks)).toHaveLength(1);
+  });
+
   test('SQL-8 openJournal 建表要取一次写锁，等待超时得到 BUSY，不留下锁文件', () => {
     const holder = connect();
     holder.exec('BEGIN IMMEDIATE');

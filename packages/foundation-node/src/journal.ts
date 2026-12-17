@@ -121,6 +121,10 @@ export function openJournal<S extends JsonValue, E extends JsonValue>(options: {
   named(host, 'host');
   counted(maxEvents, 'maxEvents');
   const { readOnly } = connection;
+  // JRN-15：建表要随本次打开生效。在宿主的事务中打开，外层回滚后表消失，journal 却已返回。
+  if (!readOnly && connection.inTransaction) {
+    throw new TypeError('openJournal cannot run inside a transaction on a writable connection');
+  }
   // 与 SQL-1 相同按文件路径解释：打开时解析成绝对路径，node:sqlite 不会把它当作 URI，之后改变工作目录也不影响。
   const directory = resolve(options.lockDirectory);
   const lockPath = (of: string) => join(directory, `${of}.lock`);
