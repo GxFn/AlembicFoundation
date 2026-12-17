@@ -3,7 +3,7 @@
 import { constants as limits } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, open, readdir, readlink, realpath, stat } from 'node:fs/promises';
+import { constants, open, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { Fault } from '@alembic/foundation/fault';
 import type {
@@ -252,20 +252,22 @@ async function settle<T>(work: Promise<T>, signal: AbortSignal, closed?: AbortSi
   return outcome.value;
 }
 
+// 包自身的 package.json，读不到时原样抛错。
 const versionAt = async (path: string): Promise<string> =>
-  JSON.parse((await readOutside(path))?.toString('utf8') ?? '{}').version;
-let code: Promise<string> | undefined;
-// LANG-6：适配器自身代码的摘要，含读取程序的产物（只在 macOS 上构建）。
-const codeDigest = () => {
-  code ??= (async () => {
+  JSON.parse(await readFile(path, 'utf8')).version;
+let code: string | undefined;
+// LANG-6：适配器自身代码的摘要，含读取程序的产物（只在 macOS 上构建，其他平台没有）。只缓存成功的
+// 结果，读取出错（如 EMFILE）时下次重新计算。
+async function codeDigest() {
+  if (code === undefined) {
     const hash = createHash('sha256');
     for (const name of ['lang-apple.js', 'apple-index.js', 'apple-index-reader']) {
       hash.update(name).update((await readOutside(join(import.meta.dirname, name))) ?? '');
     }
-    return hash.digest('hex');
-  })();
+    code = hash.digest('hex');
+  }
   return code;
-};
+}
 
 // 5.17：路径越出 root、含 NUL、不是良构字符串，以及摘要格式不对，都是输入错误。
 function text(value: string, what: string) {
@@ -345,9 +347,16 @@ function copyOf(input: AnalysisInput<AppleVariant>) {
 }
 type Input = ReturnType<typeof copyOf>;
 
-// LANG-6：适配器版本与代码、工具链、变体、files 与 reads 的摘要、各文件的缺口、scope。
-// 索引库的路径相对 root，结果不随 root 的位置改变。
-function identity(input: Input, adapter: object, reads: FileDigest[], gaps: Map<string, Gap>) {
+// LANG-6：适配器版本与代码、工具链、变体、files 与 reads 的摘要、各文件的缺口、输出的记录、scope。
+// 索引库的路径相对 root，结果不随 root 的位置改变。头文件输出哪个记录取决于修改时间，不由摘要决定，
+// 所以记录名也计入身份。
+function identity(
+  input: Input,
+  adapter: object,
+  reads: FileDigest[],
+  gaps: Map<string, Gap>,
+  output: ReadonlyMap<string, string | undefined>
+) {
   const digests = (list: readonly FileDigest[]) =>
     [...list].sort(byPath).map((f) => [f.path, f.digest]);
   const { id, version, executable = null, digest = null } = input.toolchain;
@@ -360,6 +369,7 @@ function identity(input: Input, adapter: object, reads: FileDigest[], gaps: Map<
       digests(input.files),
       digests(reads),
       [...gaps].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      [...output].filter(([, r]) => r !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)),
       input.scope ? [...input.scope].sort() : null,
     ])
   );
@@ -376,6 +386,7 @@ async function analyzeWith(
   ]);
   const adapter = { id: 'apple', version };
   const gaps = new Map<string, Gap>();
+  let chosen: ReturnType<typeof plan> | undefined;
   const result = (
     reads: FileDigest[],
     records: Pick<AnalysisResult, 'declarations' | 'occurrences'> = {
@@ -383,7 +394,13 @@ async function analyzeWith(
       occurrences: [],
     }
   ): AnalysisResult => ({
-    identity: identity(input, [adapter.id, version, codeHash], reads, gaps),
+    identity: identity(
+      input,
+      [adapter.id, version, codeHash],
+      reads,
+      gaps,
+      chosen?.output ?? new Map()
+    ),
     adapter,
     toolchain: input.toolchain,
     reads,
@@ -468,7 +485,6 @@ async function analyzeWith(
     const prefix = prefixes.find((p) => path.startsWith(p));
     return prefix === undefined ? undefined : known.get(path.slice(prefix.length));
   };
-  let chosen: ReturnType<typeof plan> | undefined;
   const reading = await runReader(
     own.executable as string,
     input.variant.indexStore,

@@ -355,7 +355,7 @@
       "package": "@alembic/lang-apple",
       "entry": "@alembic/lang-apple",
       "implements": "language",
-      "maxLines": 562,
+      "maxLines": 575,
       "imports": [
         "node:buffer",
         "node:child_process",

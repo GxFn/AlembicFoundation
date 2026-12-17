@@ -7,6 +7,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -18,6 +19,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type {
   AnalysisInput,
   AnalysisResult,
@@ -30,6 +32,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import {
   buildIndex,
   DEVICE,
+  FIXTURE,
   type IndexTarget,
   onMacOS,
   pad,
@@ -542,6 +545,108 @@ if (onMacOS()) {
         input({ files: files().reverse(), scope: ['App/Stores.m', 'App/Main.swift'] })
       );
       expect(shuffled).toEqual(scoped);
+    });
+
+    test('LANG-6 身份随缺口、读取摘要与输出的记录改变：只有缺口变化、只有单元文件变化、头文件换了记录', async () => {
+      const dir = copy();
+      const base = await adapter.analyze(input({ root: dir }));
+      // 桥接头没有符号、没有记录：比单元新只改变它自己的缺口。
+      const bridging = join(dir, 'App/Bridging.h');
+      const { atime, mtime } = statSync(bridging);
+      utimesSync(bridging, new Date(), new Date());
+      const touched = await adapter.analyze(input({ root: dir }));
+      expect(gaps(touched)).toEqual({ ...gaps(base), 'App/Bridging.h': 'index-stale' });
+      expect(touched.reads).toEqual(base.reads);
+      expect(touched.identity).not.toBe(base.identity);
+      utimesSync(bridging, atime, mtime);
+      // 加 -g 重编（没有桥接头的目标）：单元文件改变（记录调试编译），单元名、记录与输出都不变。
+      const widget = FIXTURE.find((t) => t.module === 'Widget') as IndexTarget;
+      buildIndex(dir, work, [{ ...widget, swiftFlags: ['-g'] }]);
+      const rebuilt = await adapter.analyze(input({ root: dir }));
+      expect(gaps(rebuilt)).toEqual(gaps(base));
+      expect(rebuilt.declarations).toEqual(base.declarations);
+      expect(rebuilt.occurrences).toEqual(base.occurrences);
+      expect(rebuilt.reads.map((r) => r.path)).toEqual(base.reads.map((r) => r.path));
+      expect(rebuilt.reads).not.toEqual(base.reads);
+      expect(rebuilt.identity).not.toBe(base.identity);
+      // 头文件的两个记录（两个单元的宏不同）中输出哪个取决于修改时间：files 与 reads 相同，记录不同。
+      const flags = project(
+        {
+          'H/Flag.h': '#if FLAG\nint flagOn(void);\n#else\nint flagOff(void);\n#endif\n',
+          'H/A.m': '#include "Flag.h"\nint a(void) { return flagOn(); }\n',
+          'H/B.m': '#include "Flag.h"\nint b(void) { return flagOff(); }\n',
+        },
+        [
+          {
+            module: 'H',
+            variants: ['device'],
+            clang: [
+              { file: 'H/A.m', defines: ['FLAG=1'] },
+              { file: 'H/B.m', defines: ['FLAG=0'] },
+            ],
+          },
+        ]
+      );
+      const units = join(flags, STORE, 'v5/units');
+      const unit = (prefix: string) =>
+        join(units, readdirSync(units).find((u) => u.startsWith(prefix)) as string);
+      const now = Math.floor(Date.now() / 1000) - 1000;
+      const set = (path: string, seconds: number) => utimesSync(path, seconds, seconds);
+      set(join(flags, 'H/A.m'), now - 100);
+      set(join(flags, 'H/B.m'), now - 100);
+      set(join(flags, 'H/Flag.h'), now);
+      const header = async (a: number, b: number) => {
+        set(unit('A.o-'), a);
+        set(unit('B.o-'), b);
+        return adapter.analyze(input({ root: flags }));
+      };
+      const on = await header(now + 10, now - 10);
+      const off = await header(now - 10, now + 10);
+      const names = (r: AnalysisResult) =>
+        r.declarations.filter((d) => d.file === 'H/Flag.h').map((d) => d.name);
+      expect([names(on), names(off)]).toEqual([
+        ['H/Flag.h', 'flagOn'],
+        ['H/Flag.h', 'flagOff'],
+      ]);
+      expect(off.reads).toEqual(on.reads);
+      expect(off.identity).not.toBe(on.identity);
+    }, 60_000);
+
+    test('LANG-6 适配器代码的摘要只缓存成功的结果：第一次读取遇到 EMFILE，之后新建的适配器照常分析', () => {
+      const lang = pathToFileURL(
+        join(import.meta.dirname, '../packages/lang-apple/dist/lang-apple.js')
+      );
+      const given = {
+        root: work,
+        files: [{ path: 'A.swift', digest: sha256('') }],
+        readRoots: [work],
+        variant: { indexStore: join(work, 'store'), ...DEVICE },
+        toolchain: { id: 'xcode', version: '0' },
+      };
+      // 用尽文件描述符后分析一次，放回之后用新建的适配器再分析一次。
+      const script = `
+        import { closeSync, openSync } from 'node:fs';
+        const { createAppleAdapter } = await import(${JSON.stringify(lang.href)});
+        const input = ${JSON.stringify(given)};
+        const analyze = () => createAppleAdapter().analyze({ ...input, signal: AbortSignal.timeout(60000) });
+        const fds = [];
+        try { for (;;) fds.push(openSync('/dev/null', 'r')); } catch {}
+        const first = await analyze().then(() => 'ok', (error) => error.code);
+        for (const fd of fds) closeSync(fd);
+        const second = await analyze().then((r) => r.coverage[0].gap, (error) => error.code);
+        process.stdout.write(JSON.stringify([first, second]));
+      `;
+      const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+        encoding: 'utf8',
+      });
+      expect(JSON.parse(output)).toEqual(['EMFILE', 'toolchain-missing']);
+    });
+
+    test('LANG-3 工具链的动态库摘要不符时全部文件记 toolchain-missing', async () => {
+      const result = await adapter.analyze(
+        input({ toolchain: { ...toolchain, digest: sha256('') } })
+      );
+      expect(new Set(result.coverage.map((c) => c.gap))).toEqual(new Set(['toolchain-missing']));
     });
 
     test('LANG-1 输入错误抛 TypeError：NUL、孤立代理项、重复的文件与 scope、scope 不在 files 中、摘要格式、索引库不规范或不在 readRoots 中', async () => {
