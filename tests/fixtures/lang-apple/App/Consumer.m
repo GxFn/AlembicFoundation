@@ -5,3 +5,6 @@ int consume(id unknown, Store *store) {
     [store extra];
     return [store readKey] + [activeStore() readKey];
 }
+
+#define READ_KEY(store) [store readKey]
+int consumeMacro(Store *store) { return READ_KEY(store); }

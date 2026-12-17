@@ -98,6 +98,7 @@ const CALLED_BY = 8192;
 const ACCESSOR_OF = 32768;
 const CONTAINED_BY = 65536;
 const MODULE = 1;
+const MACRO = 4;
 const PROTOCOL = 8;
 const EXTENSION = 9;
 const CONSTRUCTOR = 22;
@@ -376,16 +377,18 @@ const ZERO: Span = { startLine: 0, startColumn: 0, endLine: 0, endColumn: 0 };
 const byPosition = (a: Mention, b: Mention) => a.line - b.line || a.column - b.column;
 const sortedOf = (list: readonly Mention[] | undefined) => [...(list ?? [])].sort(byPosition);
 
-// 同一位置上类型的名字：构造器与 Objective-C 类扩展的名字核对与命名都用它。
-function typesOf(list: readonly Mention[]) {
-  const types = new Map<string, string[]>();
+// 同一位置上某些种类的符号的名字：类型用于构造器与 Objective-C 类扩展的名字核对与命名，
+// 宏用于宏展开中的出现（位置是宏名）。
+function namesOf(list: readonly Mention[], kinds: ReadonlySet<number>) {
+  const names = new Map<string, string[]>();
   for (const m of list) {
-    if (TYPES.has(m.symbol.kind)) {
-      push(types, `${m.line}:${m.column}`, m.symbol.name);
+    if (kinds.has(m.symbol.kind)) {
+      push(names, `${m.line}:${m.column}`, m.symbol.name);
     }
   }
-  return (m: Mention) => types.get(`${m.line}:${m.column}`) ?? [];
+  return (m: Mention) => names.get(`${m.line}:${m.column}`) ?? [];
 }
+const MACROS = new Set([MACRO]);
 
 interface Entry {
   usr: string;
@@ -492,7 +495,7 @@ export function interpret(
   for (const [path, records] of plan.keyed) {
     for (const record of plan.output.has(path) ? [] : records) {
       const list = sortedOf(mentions.get(record));
-      learn(declarationsOf(path, list, typesOf(list), () => ZERO));
+      learn(declarationsOf(path, list, namesOf(list, TYPES), () => ZERO));
     }
   }
   const stale: string[] = [];
@@ -504,11 +507,14 @@ export function interpret(
   for (const [path, record] of plan.output) {
     const text = textOf((sources.get(path) as Source).bytes as Uint8Array, path.endsWith('.swift'));
     const list = sortedOf(record === undefined ? undefined : mentions.get(record));
-    const types = typesOf(list);
+    const types = namesOf(list, TYPES);
+    const macros = namesOf(list, MACROS);
     let ok = true;
     const spanOf = (m: Mention) => {
       const at = locateIn(text, m.line, m.column);
-      if (at === undefined || !named(m, at.token, types(m))) {
+      const expanded =
+        !(m.roles & (DECLARATION | DEFINITION)) && macros(m).includes(at?.token ?? '');
+      if (at === undefined || !(named(m, at.token, types(m)) || expanded)) {
         ok = false;
         return ZERO;
       }

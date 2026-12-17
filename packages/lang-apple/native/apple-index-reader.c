@@ -42,7 +42,7 @@ static int (*symbol_kind)(ref), (*symbol_subkind)(ref), (*symbol_language)(ref);
 static uint64_t (*symbol_properties)(ref);
 static text (*symbol_name)(ref), (*symbol_usr)(ref);
 
-enum { IMPLICIT = 1 << 8, DECLARATION = 1 << 0, DEFINITION = 1 << 1, MACRO = 4, PARAMETER = 25, LOCAL = 1 << 7 };
+enum { IMPLICIT = 1 << 8, DECLARATION = 1 << 0, DEFINITION = 1 << 1, PARAMETER = 25, LOCAL = 1 << 7 };
 
 static ref store;
 static const char *root;
@@ -174,13 +174,14 @@ static bool relation(void *context, ref r) {
 }
 
 // 隐式的引用（编译器补出的访问器调用等）在源码中没有对应文字，不输出；隐式的声明留给宿主找所属类型。
+// 宏的引用照常输出：宏展开中的调用位置是宏名，宿主核对名字时要用到。
 static bool occurrence(void *context, ref o) {
   (void)context;
   ref s = occurrence_symbol(o);
   uint64_t roles = occurrence_roles(o);
   int kind = symbol_kind(s);
-  if (((roles & IMPLICIT) && !(roles & (DECLARATION | DEFINITION))) || kind == MACRO ||
-      kind == PARAMETER || (symbol_properties(s) & LOCAL)) {
+  if (((roles & IMPLICIT) && !(roles & (DECLARATION | DEFINITION))) || kind == PARAMETER ||
+      (symbol_properties(s) & LOCAL)) {
     return true;
   }
   unsigned line, column;

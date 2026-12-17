@@ -309,6 +309,13 @@ if (onMacOS()) {
         dynamic: true,
       });
       expect(load.receiver).toBeUndefined();
+      // 宏展开中的消息，位置与范围是宏名。
+      expect(one('App/Consumer.m', 10, 40)).toMatchObject({
+        role: 'call',
+        span: { startLine: 10, startColumn: 40, endLine: 10, endColumn: 48 },
+        targets: ['App/Stores.h#Store.readKey', 'App/Stores.m#Store.readKey'],
+        from: 'App/Consumer.m#consumeMacro',
+      });
       expect(one('App/Main.swift', 7, 26)).toMatchObject({
         role: 'call',
         targets: ['App/Shapes.swift#Doubler.callAsFunction(_:)'],
