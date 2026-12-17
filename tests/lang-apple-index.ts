@@ -30,7 +30,13 @@ export const SIMULATOR = {
   configuration: 'Debug-iphonesimulator',
 };
 
-type Variant = 'device' | 'simulator';
+// 变体：目标三元组、SDK 与配置（单元输出路径中 <工程>.build 之后的一段）。
+const VARIANTS = {
+  device: ['arm64-apple-ios17.0', 'iphoneos', DEVICE.configuration],
+  simulator: ['arm64-apple-ios17.0-simulator', 'iphonesimulator', SIMULATOR.configuration],
+  release: ['arm64-apple-ios17.0', 'iphoneos', 'Release-iphoneos'],
+} as const;
+type Variant = keyof typeof VARIANTS;
 export interface IndexTarget {
   module: string;
   variants: readonly Variant[];
@@ -97,9 +103,8 @@ export function buildIndex(root: string, work: string, targets: readonly IndexTa
   const env = { ...process.env, TMPDIR: work };
   for (const t of targets) {
     for (const variant of t.variants) {
-      const triple = variant === 'device' ? 'arm64-apple-ios17.0' : 'arm64-apple-ios17.0-simulator';
-      const sdk = sdkOf(variant === 'device' ? 'iphoneos' : 'iphonesimulator');
-      const config = variant === 'device' ? DEVICE.configuration : SIMULATOR.configuration;
+      const [triple, sdkName, config] = VARIANTS[variant];
+      const sdk = sdkOf(sdkName);
       const out = mkdtempSync(join(work, 'out-'));
       const unit = (file: string) =>
         `/Fixture.build/${config}/${t.module}.build/Objects-normal/arm64/${basename(file).replace(/\.\w+$/, '')}.o`;

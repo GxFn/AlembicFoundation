@@ -211,6 +211,22 @@ if (onMacOS()) {
       await adapter.close();
     });
 
+    test('LANG-10 probe 的读取程序异常退出时丢弃它的输出，missing 为 tool-failed', async () => {
+      const reader = stopNext();
+      const pending = probe({
+        root,
+        allow: ['read', 'tool'],
+        env: { HOME: join(root, 'home') },
+        signal: AbortSignal.timeout(60_000),
+      });
+      process.kill((await reader).pid as number, 'SIGKILL');
+      expect(await within(pending)).toEqual({
+        toolchains: [toolchain],
+        variants: [],
+        missing: [{ reason: 'tool-failed' }],
+      });
+    });
+
     test('5.17 进程：读取程序异常退出时全部支持的文件记 tool-failed', async () => {
       const adapter = createAppleAdapter();
       const reader = nextChild();

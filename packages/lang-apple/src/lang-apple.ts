@@ -75,8 +75,20 @@ const plistValue = (xml: string, key: string) =>
       e === 'amp' ? '&' : e === 'lt' ? '<' : e === 'gt' ? '>' : e === 'quot' ? '"' : "'"
     );
 
-// 工具链是开发者目录中的 libIndexStore，版本取自 Xcode 的 version.plist（裁定 3）。
-async function xcodeAt(developer: string): Promise<Toolchain | undefined> {
+// 工具链是开发者目录中的 libIndexStore，版本取自 Xcode 的 version.plist（裁定 3）。开发者目录先取
+// 真实路径，再找上一级的 version.plist（裁定 31）。root 是项目的真实路径：开发者目录在其中时没有
+// 工具链（LANG-2：不加载项目中的动态库）。
+async function xcodeAt(given: string, root: string): Promise<Toolchain | undefined> {
+  const developer = await realpath(given).catch((error) => {
+    // LANG-10：开发者目录不存在时如同没有 Xcode。
+    if (absent(error)) {
+      return undefined;
+    }
+    throw error;
+  });
+  if (developer === undefined || developer === root || developer.startsWith(`${root}/`)) {
+    return undefined;
+  }
   const executable = join(developer, LIBRARY);
   const [plist, library] = await Promise.all([
     readOutside(join(developer, '..', 'version.plist')),
@@ -97,19 +109,26 @@ async function developerDir(env: Readonly<Record<string, string>>) {
   if (given) {
     return given.endsWith('.app') ? join(given, 'Contents/Developer') : given;
   }
-  const selected = await readlink('/var/db/xcode_select_link').catch((error) => {
-    // LANG-10：没有用 xcode-select 选过时用默认位置。
-    if (absent(error) || (error as NodeJS.ErrnoException).code === 'EINVAL') {
-      return undefined;
+  // xcode-select 的选择：新版本记在 /var/select/developer_dir，旧版本记在 /var/db/xcode_select_link。
+  for (const link of ['/var/select/developer_dir', '/var/db/xcode_select_link']) {
+    const selected = await readlink(link).catch((error) => {
+      // LANG-10：没有用 xcode-select 选过时链接不存在。
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw error;
+    });
+    if (selected !== undefined) {
+      return selected;
     }
-    throw error;
-  });
-  return selected ?? '/Applications/Xcode.app/Contents/Developer';
+  }
+  return '/Applications/Xcode.app/Contents/Developer';
 }
 
-// 默认派生目录中，info.plist 的 WorkspacePath 在 root 内的那些，各有一个索引库。
-async function storesOf(root: string, home: string | undefined) {
-  if (!home) {
+// 默认派生目录中，info.plist 的 WorkspacePath 在 root（roots 是它的写法与真实路径）内的那些，各有
+// 一个索引库。HOME 不是绝对路径时如同没有：相对路径会按进程的当前目录解析。
+async function storesOf(roots: readonly string[], home: string | undefined) {
+  if (!home || !isAbsolute(home)) {
     return [];
   }
   const base = join(home, 'Library/Developer/Xcode/DerivedData');
@@ -120,7 +139,6 @@ async function storesOf(root: string, home: string | undefined) {
     }
     throw error;
   });
-  const roots = [root, await realpath(root)];
   const stores: string[] = [];
   for (const name of names.sort()) {
     const plist = await readOutside(join(base, name, 'info.plist'));
@@ -423,9 +441,10 @@ async function analyzeWith(
       }
     }
   };
+  const root = await openInputRoot(input.root);
   const { executable } = input.toolchain;
   const own = executable?.endsWith(`/${LIBRARY}`)
-    ? await xcodeAt(executable.slice(0, -LIBRARY.length - 1))
+    ? await xcodeAt(executable.slice(0, -LIBRARY.length - 1), root.path)
     : undefined;
   if (
     own === undefined ||
@@ -437,7 +456,6 @@ async function analyzeWith(
     return result([]);
   }
   // files 中的文件各读一次，与摘要核对；支持的语言才需要内容与修改时间。
-  const root = await openInputRoot(input.root);
   const sources = new Map<string, Source>();
   for (const { path, digest } of input.files) {
     const read = supported(path)
@@ -589,11 +607,12 @@ async function probeWith(input: ProbeInput): Promise<ProbeResult<AppleVariant>> 
       ],
     };
   }
-  const xcode = await xcodeAt(await developerDir(input.env));
+  const real = await realpath(input.root);
+  const xcode = await xcodeAt(await developerDir(input.env), real);
   if (xcode === undefined) {
     return { toolchains: [], variants: [], missing: [{ reason: 'toolchain-missing' }] };
   }
-  const stores = await storesOf(input.root, input.env.HOME);
+  const stores = await storesOf([input.root, real], input.env.HOME);
   if (stores.length === 0) {
     return { toolchains: [xcode], variants: [], missing: [{ reason: 'index-missing' }] };
   }
@@ -604,10 +623,10 @@ async function probeWith(input: ProbeInput): Promise<ProbeResult<AppleVariant>> 
       missing: [{ reason: 'variant-mismatch', needs: 'tool' }],
     };
   }
-  const roots = [`${input.root}/`, `${await realpath(input.root)}/`];
+  const roots = [`${input.root}/`, `${real}/`];
   const variants = new Map<string, AppleVariant>();
   for (const indexStore of stores) {
-    const { units } = await runReader(
+    const { units, code } = await runReader(
       xcode.executable as string,
       indexStore,
       () => [],
@@ -615,6 +634,10 @@ async function probeWith(input: ProbeInput): Promise<ProbeResult<AppleVariant>> 
       new AbortController().signal,
       new Set()
     );
+    // 索引库打不开（读取程序以 3 退出）时没有单元；其他失败（含被信号终止）丢弃全部输出。
+    if (code !== 0 && code !== 3) {
+      return { toolchains: [xcode], variants: [], missing: [{ reason: 'tool-failed' }] };
+    }
     for (const u of units) {
       const configuration = configurationOf(u.output);
       if (configuration !== undefined && roots.some((r) => u.main.startsWith(r))) {

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -18,7 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
   AnalysisInput,
@@ -242,6 +243,92 @@ if (onMacOS()) {
         missing: [{ reason: 'toolchain-missing' }],
       });
     });
+
+    test('LANG-10 probe 找开发者目录：.app 与指向开发者目录的符号链接同默认；在 root 之内的不用，LANG-2 探测与分析都不加载它', async () => {
+      const signal = AbortSignal.timeout(60_000);
+      const library = 'Toolchains/XcodeDefault.xctoolchain/usr/lib/libIndexStore.dylib';
+      const developer = (toolchain.executable as string).slice(0, -library.length - 1);
+      expect(developer.endsWith('/Contents/Developer')).toBe(true);
+      const link = join(mkdtempSync(join(work, 'developer-')), 'Developer');
+      symlinkSync(developer, link);
+      for (const given of [dirname(dirname(developer)), link]) {
+        const found = await probe({ root, allow: ['read'], env: { DEVELOPER_DIR: given }, signal });
+        expect(found.toolchains, given).toEqual([toolchain]);
+      }
+      // 项目中的“Xcode”：动态库加载时建一个标记文件。
+      const dir = project({ 'T/T.swift': 'func t() {}\n' }, [
+        { module: 'T', variants: ['device'], swift: ['T/T.swift'] },
+      ]);
+      const app = join(dir, 'Tools/Xcode.app');
+      const fake = join(app, 'Contents/Developer', library);
+      mkdirSync(dirname(fake), { recursive: true });
+      writeFileSync(
+        join(app, 'Contents/version.plist'),
+        '<plist><dict><key>CFBundleShortVersionString</key><string>99.0</string></dict></plist>\n'
+      );
+      const marker = join(work, 'fake-loaded');
+      const source = join(work, 'fake-index-store.c');
+      writeFileSync(
+        source,
+        `#include <fcntl.h>\n__attribute__((constructor)) static void loaded(void) { open("${marker}", O_CREAT | O_WRONLY, 0644); }\n`
+      );
+      execFileSync('xcrun', ['clang', '-dynamiclib', '-o', fake, source]);
+      const env = { DEVELOPER_DIR: app, HOME: join(dir, 'home') };
+      for (const allow of [['read'], ['read', 'tool']] as const) {
+        const found = await probe({ root: dir, allow: [...allow], env, signal });
+        expect(found).toEqual({
+          toolchains: [],
+          variants: [],
+          missing: [{ reason: 'toolchain-missing' }],
+        });
+      }
+      const inside = {
+        id: 'xcode',
+        version: '99.0',
+        executable: fake,
+        digest: sha256(readFileSync(fake)),
+      };
+      const result = await adapter.analyze(input({ root: dir, toolchain: inside }));
+      expect(new Set(result.coverage.map((c) => c.gap))).toEqual(new Set(['toolchain-missing']));
+      expect(existsSync(marker)).toBe(false);
+    }, 60_000);
+
+    test('LANG-10 probe 读派生目录：info.plist 是 FIFO 或目录、派生目录没有权限、HOME 不是绝对路径时跳过；主文件在 root 之外的单元不给出变体', async () => {
+      const signal = AbortSignal.timeout(60_000);
+      const outside = mkdtempSync(join(work, 'outside-'));
+      writeFileSync(join(outside, 'O.swift'), 'func o() {}\n');
+      const dir = project({ 'R/R.swift': 'func r() {}\n' }, [
+        { module: 'R', variants: ['device'], swift: ['R/R.swift'] },
+        { module: 'O', variants: ['release'], swift: [`../${basename(outside)}/O.swift`] },
+      ]);
+      const env = { HOME: join(dir, 'home') };
+      const derived = join(dir, 'home/Library/Developer/Xcode/DerivedData');
+      mkdirSync(join(derived, 'Fifo-a'));
+      execFileSync('mkfifo', [join(derived, 'Fifo-a/info.plist')]);
+      mkdirSync(join(derived, 'Directory-b/info.plist'), { recursive: true });
+      const found = await probe({ root: dir, allow: ['read', 'tool'], env, signal });
+      expect(found.variants).toEqual([{ indexStore: join(dir, STORE), ...DEVICE }]);
+      chmodSync(derived, 0o000);
+      try {
+        const denied = await probe({ root: dir, allow: ['read', 'tool'], env, signal });
+        expect(denied.missing).toEqual([{ reason: 'index-missing' }]);
+      } finally {
+        chmodSync(derived, 0o755);
+      }
+      const previous = process.cwd();
+      process.chdir(dir);
+      try {
+        const relativeHome = await probe({
+          root: dir,
+          allow: ['read', 'tool'],
+          env: { HOME: 'home' },
+          signal,
+        });
+        expect(relativeHome.missing).toEqual([{ reason: 'index-missing' }]);
+      } finally {
+        process.chdir(previous);
+      }
+    }, 60_000);
 
     test('LANG-7 只用与变体匹配的单元：缺单元、多个目标、头文件的宏不同各记缺口', () => {
       expect(gaps(main)).toEqual({
@@ -741,7 +828,7 @@ if (onMacOS()) {
       ]);
     }, 60_000);
 
-    test('LANG-7 root 是指向项目的符号链接时照常定位文件；LANG-6 身份不随 root 的位置改变', async () => {
+    test('LANG-7 root 是指向项目的符号链接时照常定位文件，LANG-10 probe 照常找到索引库与变体；LANG-6 身份不随 root 的位置改变', async () => {
       // 索引中的路径是真实路径；调用方从符号链接进入项目。
       const real = realpathSync(mkdtempSync(join(work, 'real-')));
       cpSync(fixture, real, { recursive: true });
@@ -753,6 +840,16 @@ if (onMacOS()) {
       expect(gaps(viaAlias)).toEqual(gaps(main));
       expect(viaAlias.identity).toBe(viaReal.identity);
       expect(viaAlias.declarations).toEqual(viaReal.declarations);
+      const found = await probe({
+        root: alias,
+        allow: ['read', 'tool'],
+        env: { HOME: join(alias, 'home') },
+        signal: AbortSignal.timeout(60_000),
+      });
+      expect(found.variants).toEqual([
+        { indexStore: join(alias, STORE), ...DEVICE },
+        { indexStore: join(alias, STORE), ...SIMULATOR },
+      ]);
     }, 60_000);
 
     test('LANG-5 列按 UTF-16 码元，行只按 LF 分，开头的 BOM 不计；LANG-4 键中的名字与路径转义', async () => {
