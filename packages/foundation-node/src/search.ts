@@ -370,6 +370,7 @@ export function openTextIndexes(
               );
             return {
               status: 'ok',
+              // IDX-11：node:sqlite 的行对象原型为 null，复制成普通对象；查询只选出签名中的三列。
               hits: rows.slice(0, limit).map((row) => ({ ...row })),
               exhausted: rows.length <= limit,
             };

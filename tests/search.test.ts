@@ -210,11 +210,17 @@ describe('search', () => {
     expect(ids(vector.search({ vector: unit(0), limit: 5 }))).toEqual(['a', 'b']);
   });
 
-  test('IDX-11 search、list、verify 返回的对象归调用方所有，调用方修改它们不影响之后的结果', () => {
+  test('IDX-11 search、list、verify 返回普通对象，只含签名中的字段，归调用方所有，修改它们不影响之后的结果', () => {
     const connection = open();
     for (const k of kinds(connection)) {
+      // 普通对象：原型为 Object.prototype（node:sqlite 的行对象原型为 null），自有键恰好是签名中的字段。
+      const plain = (value: object, fields: string[]) => {
+        expect(Object.getPrototypeOf(value), k.kind).toBe(Object.prototype);
+        expect(Object.keys(value).sort(), k.kind).toEqual(fields.sort());
+      };
       // 未就绪的结果也归调用方：改掉它，下一次仍是 not-ready。
       const pending = k.all() as { status: string };
+      plain(pending, ['status']);
       pending.status = 'ok';
       expect(k.all(), k.kind).toEqual({ status: 'not-ready' });
       k.put('a', 'r1', 1);
@@ -230,6 +236,30 @@ describe('search', () => {
         verify: k.index.verify(expected),
       });
       const first = results();
+      plain(first.search, ['status', 'hits', 'exhausted']);
+      const hits = first.search.status === 'ok' ? first.search.hits : [];
+      expect(hits, k.kind).toHaveLength(2);
+      for (const hit of hits) {
+        plain(hit, ['id', 'revision', 'score']);
+      }
+      expect(first.list, k.kind).toHaveLength(1);
+      for (const info of first.list) {
+        plain(info, ['id', 'identity', 'ready', 'items']);
+        plain(
+          info.identity,
+          k.kind === 'text'
+            ? ['fields', 'tokenizerVersion']
+            : [
+                'provider',
+                'model',
+                'modelRevision',
+                'dimension',
+                'inputProfile',
+                'projectionVersion',
+              ]
+        );
+      }
+      plain(first.verify, ['missing', 'stale', 'orphan']);
       const before = structuredClone(first);
       // 改掉返回的每一层：结果与其中的命中数组、命中对象，登记信息与其中的身份，核对报告的数组。
       if (first.search.status === 'ok') {

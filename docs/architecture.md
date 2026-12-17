@@ -623,7 +623,7 @@ function openVectorIndexes(connection: SqliteConnection,
 - `IDX-8` `drop` 删除该索引的全部数据与登记，其他索引不受影响。之后用同一身份搜索得到 `not-ready`。
 - `IDX-9` `id` 与 `revision` 不是良构的 UTF-16（`isWellFormed()` 为假）时，`put` 与 `remove` 抛 `TypeError`，不写入。
 - `IDX-10` `name` 与身份在入口校验，不等到第一次写入或搜索才得到 SQLite 的错误。`openTextIndexes`、`openVectorIndexes` 的 `name` 只允许 `[a-z][a-z0-9_]*`，且不能是 SQLite 保留的 `sqlite` 或以 `sqlite_` 开头，否则抛 `TypeError`。全文身份的 `fields` 须为 1 到 999 个互不相同的名字，否则 `use()` 抛 `TypeError`：没有字段时 FTS5 拒绝建表，`bm25()` 最多接受 1,000 个参数（表本身占一个），重复的名字会对应两列。向量身份的 `dimension` 须为正的安全整数，否则 `use()` 抛 `RangeError`。
-- `IDX-11` `search`、`list`、`verify` 返回的对象归调用方所有，调用方修改它们不影响之后的结果。
+- `IDX-11` `search`、`list`、`verify` 返回的对象，包括其中的命中、登记信息与身份，都是普通对象：原型为 `Object.prototype`，只含签名中的字段。它们归调用方所有，调用方修改它们不影响之后的结果。
 
 全文：
 
