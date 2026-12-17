@@ -696,7 +696,13 @@ if (onMacOS()) {
       ]);
     }, 60_000);
 
-    test('LANG-6 reads 只取决于索引与 files 的路径；files 与 scope 的顺序不影响结果', async () => {
+    test('LANG-6 reads 是单元与记录文件，摘要按 /input 的写法；只取决于索引与 files 的路径；files 与 scope 的顺序不影响结果', async () => {
+      for (const part of ['/units/', '/records/']) {
+        expect(main.reads.some((r) => r.path.includes(part))).toBe(true);
+      }
+      for (const r of main.reads) {
+        expect(r.digest).toBe(sha256(readFileSync(join(root, r.path))));
+      }
       const changed = files().map((f) =>
         f.path === 'App/Main.swift' ? { path: f.path, digest: sha256('x') } : f
       );
@@ -823,6 +829,7 @@ if (onMacOS()) {
         { scope: ['App/Main.swift', 'App/Main.swift'] },
         { scope: ['App/Missing.swift'] },
         { files: [{ path: 'App/Main.swift', digest: 'XYZ' as `sha256:${string}` }] },
+        { toolchain: { ...toolchain, digest: 'XYZ' as `sha256:${string}` } },
         { readRoots: [] },
         // 字面上在 readRoots 之内，实际在它之外。
         {
@@ -902,6 +909,17 @@ if (onMacOS()) {
       expect(result.occurrences.map((o) => [o.file, o.targets])).toEqual([
         [nfc, [`${nfc}#cafe()`]],
       ]);
+    }, 60_000);
+
+    test('LANG-7 root 的路径中有 NFD 写法的字符时照常匹配单元，root 给出 NFC 写法也一样', async () => {
+      // 目录名在磁盘上保持创建时的 NFD 写法，单元中的路径也是；与 root 都按 NFC 比较。
+      const dir = mkdtempSync(join(work, 'Cafe\u0301-'));
+      mkdirSync(join(dir, 'N'));
+      writeFileSync(join(dir, 'N/A.swift'), 'func a() -> Int { 1 }\nfunc b() -> Int { a() }\n');
+      buildIndex(dir, work, [{ module: 'N', variants: ['device'], swift: ['N/A.swift'] }]);
+      for (const at of [dir, dir.normalize('NFC')]) {
+        expect(gaps(await adapter.analyze(input({ root: at })))).toEqual({ 'N/A.swift': null });
+      }
     }, 60_000);
 
     test('LANG-7 root 是指向项目的符号链接时照常定位文件，LANG-10 probe 照常找到索引库与变体；LANG-6 身份不随 root 的位置改变', async () => {
@@ -1182,7 +1200,7 @@ if (onMacOS()) {
       expect(found).toEqual(expected.flatMap((pair) => [pair, pair]));
     }, 60_000);
 
-    test('LANG-7 运算符中的 . 只在以 . 开头的运算符里：-.pi 的运算符是 -，..< 与 ... 照常', async () => {
+    test('LANG-7 运算符中的 . 只在以 . 开头的运算符里：-.pi 的运算符是 -，..< 与 ... 照常，..< 后面紧接 . 时不是它', async () => {
       const dir = project(
         {
           'P/Dots.swift':
@@ -1201,6 +1219,12 @@ if (onMacOS()) {
         [3, '..<'],
         [4, '...'],
       ]);
+      // 修改时间不变（同 Git 切换分支），只有名字核对能发现。
+      const path = join(dir, 'P/Dots.swift');
+      const { atime, mtime } = statSync(path);
+      writeFileSync(path, readFileSync(path, 'utf8').replace('0..<2', '0..<.2'));
+      utimesSync(path, atime, mtime);
+      expect(gaps(await adapter.analyze(input({ root: dir })))['P/Dots.swift']).toBe('index-stale');
     }, 60_000);
 
     test('LANG-7 宏展开产生的声明与出现按宏名核对；Objective-C 点语法的赋值按属性名核对 setter', async () => {
