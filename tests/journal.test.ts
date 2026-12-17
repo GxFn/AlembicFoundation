@@ -813,7 +813,8 @@ describe('journal', () => {
     }
   });
 
-  test('JRN-11 只读连接且尚无任务表时读取结果为空，不创建任何文件或表；只读连接不能创建、接管或清理', () => {
+  test('JRN-11 只读连接上的 journal 不建表、不建锁文件，不能创建、接管或清理，尚无任务表时读取结果为空', () => {
+    // delete 日志模式：只读连接读取 WAL 库时 SQLite 自己会建 -wal、-shm（5.10），与 journal 无关。
     const setup = connect('write', 'delete');
     setup.exec('CREATE TABLE other(x)');
     const files = () => readdirSync(dir).map((f) => [f, readFileSync(join(dir, f))]);

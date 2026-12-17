@@ -386,6 +386,8 @@ function sqliteErrorCode(error: unknown): number | undefined;   // 扩展错误�
 
 已知限制：绑定的字符串中的孤立代理项会被 `node:sqlite` 替换为 U+FFFD。以 `write` 打开操作系统层面只读的文件时，需要切换日志模式的会在打开时失败；不需要切换的会打开成功，写入时得到 SQLite 的只读错误（扩展错误码 8）。delete 日志模式下，备份进行中，其他连接（包括本连接）的提交会等待，超过 `busyTimeoutMs` 得到 `BUSY`；同一线程上的提交要等回到事件循环、备份释放读锁后才能完成，所以在备份兑现前必然等满 `busyTimeoutMs`。`read()` 的回调执行期间，其他连接的提交同样会等待。进程在备份途中被杀死时，临时文件留在目标目录。`path` 为空串时打开失败，不提供 SQLite 的临时库。
 
+等待写锁不排队：SQLite 的忙等待是睡眠一段时间后重试，另一连接不停提交时，等待方可能每次重试都撞上对方持有的锁，等满 `busyTimeoutMs` 后得到 `BUSY`（`SQL-8`），即使对方每次只持有很短的时间。只读连接读取 WAL 日志模式的库时，`-wal`、`-shm` 不存在（所有可写连接都已正常关闭）就由 SQLite 建立，关闭后不删除；库所在目录不可写时建不出来，读取抛 SQLite 的只读错误（扩展错误码 1544）。`SQL-1` 说的“不改动数据库文件”不包括这两个文件。
+
 ### 5.11 receipts
 
 运行时只导入 `/sqlite` 的类型，不产生额外依赖。
@@ -713,7 +715,7 @@ function openJournal<S extends JsonValue, E extends JsonValue>(options: {   // J
 - `JRN-8` `events()` 返回 `after` 之后的事件，`next` 是下一次读取应使用的游标。游标早于保留范围或晚于最新序号时返回 `reset`，不返回空列表。
 - `JRN-9` 每条记录最多保留 `maxEvents` 条事件，超出时在同一事务中裁剪最旧的。
 - `JRN-10` `prune()` 只删除本宿主种类、已结束且早于指定时间的记录及其事件，单次不超过 `limit` 条。
-- `JRN-11` 使用只读连接且数据库中尚无任务表时，读取结果为空，不创建任何文件或表。只读连接不创建锁文件，`create()`、`takeOver()`、`prune()` 抛 `TypeError`。
+- `JRN-11` 只读连接上的 journal 不建表、不建锁文件，`create()`、`takeOver()`、`prune()` 抛 `TypeError`。数据库中尚无任务表时，读取结果为空。只读连接读取 WAL 日志模式的库时 SQLite 自己会建立 `-wal`、`-shm`，见 5.10 的已知限制。
 - `JRN-12` 多个 `commit()` 放进同一个外层 `atomic()` 时，一起提交或一起回滚。
 - `JRN-13` `close()` 释放存活标记，不修改任何记录，也不关闭宿主传入的连接。之后的调用得到 `CLOSED`，包括已取得的持有者的 `commit()`。
 - `JRN-14` `key` 与 `host`（包括 `list()` 的 `host`）不是非空的良构字符串（`isWellFormed()` 为假），或 `lockDirectory` 为空串时抛 `TypeError`；`maxEvents`、`limit` 不是正的安全整数，`after` 不是非负的安全整数，`finishedBefore` 不是有限数，或锁文件的绝对路径超过 504 字节时抛 `RangeError`。两者都不写入任何内容，`openJournal` 不建表、不建锁目录。
