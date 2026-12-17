@@ -144,7 +144,7 @@ interface AppleVariant { indexStore: string; target: string; configuration: stri
 
 ## 8 M6b 验收
 
-2026-12-16，macOS arm64，Xcode 27.3（27C47），Node 26.13.1。实验脚本与逐条明细留在实施时的实验目录，不签入。
+2026-12-16，macOS arm64，Xcode 27.3（27C47），Node 26.13.1。实验脚本与逐条明细留在实施时的实验目录，不签入。2026-12-17 变基到 M6a 定稿之后，以最终代码重跑了下文的样例、混编宏切换与真实工程：命中、反例、缺口、声明与出现的计数和快照结论都与下文相同，真实工程的用时与内存是重跑的数字。
 
 **样例。** 替代原型的 baseline 与 challenge 样例原样写成项目，用 swiftc 与 clang（`arm64-apple-ios17.0`，Objective-C 的头文件目录经 `CPATH` 给出，相当于 Xcode 的头文件映射）编译出与 Xcode 布局相同的索引，再以对应的变体分析一次。按行尾的 `// @名字` 标记找到出现：预期的目标声明在 `targets` 中为命中；反例要求标记行上没有项目内的目标。
 
@@ -168,4 +168,4 @@ interface AppleVariant { indexStore: string; target: string; configuration: stri
 - `files` 是工程中全部 206 个 Swift 源文件（不含 5 个 `Package.swift`）。`probe()` 列出两个变体：`arm64-apple-ios` / `Debug-iphoneos` 与 `arm64-apple-ios-simulator` / `Debug-iphonesimulator`。
 - 两个变体都是 150 个文件有记录，56 个记 `index-missing`，后者全部是测试文件，索引中没有它们的单元。没有 `index-stale` 与 `variant-mismatch`。
 - 两个变体的结果中，声明（3854 个，键相同）与出现（9257 个，位置、角色、目标都相同）完全一致，其中 7102 个出现指向系统框架或工程目录之外的第三方包，记 `outside-input`。两次的身份不同：`reads` 各有 150 个单元（互不相同）与 150 个记录，记录有 131 个是同一个文件（记录按内容命名），19 个不同。
-- 用时：每次分析 0.35 至 0.42 秒（读取程序一次运行加宿主解释）。宿主峰值 RSS 从 75 MB 升到 144 至 154 MB，即增加 69 至 79 MB；读取程序读出全部 624 个记录时峰值 RSS 为 11 MB。
+- 用时：每次分析 0.37 至 0.43 秒（读取程序一次运行加宿主解释）。宿主峰值 RSS 从 75 MB 升到 154 至 162 MB，即增加 79 至 87 MB；读取程序读出全部 624 个记录时峰值 RSS 为 11 MB。
