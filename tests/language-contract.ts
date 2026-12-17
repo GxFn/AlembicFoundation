@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   chmodSync,
   cpSync,
   existsSync,
@@ -50,6 +51,7 @@ export interface ContractSubject<V> {
   unsupported: string; // LANG-3：适配器不支持的文件
   excluded: string; // LANG-3、LANG-7：只属于 otherVariant 的文件
   spans: readonly (Site & { role: Role; endColumn: number })[]; // LANG-5：名字的范围，含一处补充平面字符之后的位置
+  change: { file: string; text: string; name: string }; // LANG-6：追加到文件末尾的文字与它新增的声明名
   sites: {
     union: Site; // LANG-4：工具给出两个以上目标
     untyped: Site; // LANG-4：untyped-receiver
@@ -327,6 +329,27 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         sha256(readFileSync(join(copy, read.path)))
       );
       expect(moved.identity).not.toBe(main.identity);
+    });
+
+    test('LANG-6 after a file changes, the resident tool process gives the same result as a fresh one', async () => {
+      const copy = copyProject();
+      const at = () =>
+        input({
+          root: copy,
+          files: digestsOf(copy),
+          readRoots: subject.readRoots.map((r) => join(copy, r)),
+        });
+      const before = await adapter.analyze(at());
+      appendFileSync(join(copy, subject.change.file), subject.change.text);
+      const warm = await adapter.analyze(at());
+      expect(warm.identity).not.toBe(before.identity);
+      expect(warm.declarations.some((d) => d.name === subject.change.name)).toBe(true);
+      const fresh = subject.createAdapter();
+      try {
+        expect(await fresh.analyze(at())).toEqual(warm);
+      } finally {
+        await fresh.close();
+      }
     });
 
     test('LANG-7 only the chosen variant decides which files are analyzed and how names resolve', async () => {

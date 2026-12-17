@@ -30,6 +30,11 @@ languageContract<TypeScriptVariant>({
     env: { NODE_OPTIONS: '--require {root}/trap.cjs' },
     markers: ['TRAP-node-options', 'TRAP-typescript', 'TRAP-plugin'],
   },
+  change: {
+    file: 'src/shapes.ts',
+    text: '\nexport function added(): number {\n  return 1;\n}\n',
+    name: 'added',
+  },
   unsupported: 'notes.md',
   excluded: 'src/excluded/only-other.ts',
   spans: [
