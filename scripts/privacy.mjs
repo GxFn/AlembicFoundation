@@ -37,6 +37,10 @@ for (const file of files) {
     continue; // 跳过二进制文件
   }
   for (const [label, pattern] of rules) {
+    // LICENSE 的版权人是作者指定的姓名，恰与本机用户名相同（plan.md 第 6 节 2026-12-16）。
+    if (file === 'LICENSE' && label === 'user name') {
+      continue;
+    }
     const lines = text.split('\n');
     const at = lines.findIndex((line) => pattern.test(line));
     if (at >= 0) {
