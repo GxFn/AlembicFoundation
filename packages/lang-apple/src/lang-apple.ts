@@ -21,6 +21,7 @@ import type {
 import { openInputRoot } from '@alembic/foundation-node/input';
 import {
   configurationOf,
+  type Dependency,
   dependencyOf,
   interpret,
   type Mention,
@@ -192,18 +193,19 @@ async function runReader(
     // 读取程序提前退出时写入会得到 EPIPE；结果由退出码决定。
     child.stdin.on('error', () => undefined);
     let mentions: Mention[] = [];
-    let unit: Unit | undefined;
+    let deps: Dependency[] = [];
     const take = (row: Row) => {
-      if (row[0] === 'U') {
-        unit = unitOf(row);
-        reading.units.push(unit);
-      } else if (row[0] === 'D') {
-        unit?.deps.push(dependencyOf(row));
+      if (row[0] === 'D') {
+        deps.push(dependencyOf(row));
+      } else if (row[0] === 'U') {
+        reading.units.push(unitOf(row, deps));
+        deps = [];
       } else if (row[0] === 'E') {
         reading.version = row[1];
+        // 记录名取自源文件名，可能含换行，以 NUL 分隔。
         child.stdin.end(
           choose(reading.units)
-            .map((name) => `${name}\n`)
+            .map((name) => `${name}\0`)
             .join('')
         );
       } else if (row[0] === 'O') {

@@ -1,8 +1,9 @@
 // lang-apple 的读取程序（架构 5.17“lang-apple 的约定”）。运行时用 dlopen 加载工具链中的 libIndexStore，
 // 只调用只读的接口；Xcode 不提供头文件，下面的声明按 libIndexStore 导出的 C 接口手写。
 // 用法：apple-index-reader <libIndexStore.dylib> <索引库目录> <宿主的进程号>
-// 输出每行一个 JSON 数组。第一段列出全部非系统单元及其依赖，以 ["E", 格式版本] 结束；随后从标准输入
-// 逐行读入记录名，输出记录中的出现，每个记录以 ["R", 名字, 摘要或 null, 能否解析] 结束。
+// 输出每行一个 JSON 数组。第一段列出全部非系统单元：每个单元先输出各个依赖 ["D", ...]，再输出单元本身
+// ["U", ...]，以 ["E", 格式版本] 结束；随后从标准输入读入以 NUL 分隔的记录名（记录名取自源文件名，
+// 可能含换行），输出记录中的出现，每个记录以 ["R", 名字, 摘要或 null, 是否完整读出] 结束。
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -119,8 +120,9 @@ static bool dependency(void *context, ref d) {
   return true;
 }
 
-// 系统单元（SDK 与工具链中的模块）不输出；其余单元输出摘要、主文件、目标三元组、输出路径与修改时间。
-// 读不出的单元当作不存在；读出之后被替换的单元摘要记 null。
+// 系统单元（SDK 与工具链中的模块）不输出；其余单元输出依赖，再输出摘要、主文件、目标三元组、输出路径、
+// 修改时间与依赖是否读全（LANG-7：libIndexStore 解析到一半出错时为 0）。libIndexStore 打不开的单元
+// 读不出主文件，当作不存在；读出之后被替换的单元摘要记 null。
 static bool unit(void *context, text name) {
   (void)context;
   orphaned();
@@ -137,6 +139,7 @@ static bool unit(void *context, text name) {
     return true;
   }
   if (!unit_system(u)) {
+    bool complete = deps_apply(u, NULL, dependency);
     printf("[\"U\",");
     string(name);
     putchar(',');
@@ -150,8 +153,8 @@ static bool unit(void *context, text name) {
     string(unit_target(u));
     putchar(',');
     string(unit_output(u));
-    printf(",%lld,%ld]\n", (long long)seen.st_mtimespec.tv_sec, seen.st_mtimespec.tv_nsec);
-    deps_apply(u, NULL, dependency);
+    printf(",%lld,%ld,%d]\n", (long long)seen.st_mtimespec.tv_sec, seen.st_mtimespec.tv_nsec,
+           complete);
   }
   unit_dispose(u);
   return true;
@@ -174,8 +177,8 @@ static bool relation(void *context, ref r) {
   return true;
 }
 
-// 隐式的引用（编译器补出的访问器调用等）在源码中没有对应文字，不输出；隐式的声明留给宿主找所属类型。
-// 宏的引用照常输出：宏展开中的调用位置是宏名，宿主核对名字时要用到。
+// 隐式的引用（编译器补出的访问器调用等）在源码中没有对应文字，只在这里过滤；隐式的声明留给宿主找所属类型。
+// 宏的引用照常输出：宏展开中的调用位置是宏名，宿主核对名字时要用到。返回假时 libIndexStore 停止遍历。
 static bool occurrence(void *context, ref o) {
   (void)context;
   ref s = occurrence_symbol(o);
@@ -191,9 +194,9 @@ static bool occurrence(void *context, ref o) {
   symbol(s);
   printf(",[");
   bool first = true;
-  relations_apply(o, &first, relation);
+  bool read = relations_apply(o, &first, relation);
   puts("]]");
-  return true;
+  return read;
 }
 
 static void record(const char *name) {
@@ -205,14 +208,15 @@ static void record(const char *name) {
   bool read = digest(path, hex, &seen);
   ref error = NULL;
   ref r = read ? record_create(store, name, &error) : NULL;
+  // LANG-7：打不开，或遍历出现时解析出错（截断、损坏），都不算完整读出。
+  bool complete = r != NULL && occurrences_apply(r, NULL, occurrence);
   if (r != NULL) {
-    occurrences_apply(r, NULL, occurrence);
     record_dispose(r);
   }
   printf("[\"R\",");
   string(of(name));
   if (read && same(path, &seen)) {
-    printf(",\"%s\",%d]\n", hex, r != NULL);
+    printf(",\"%s\",%d]\n", hex, complete);
   } else {
     puts(",null,0]");
   }
@@ -281,10 +285,7 @@ int main(int argc, char **argv) {
   char *line = NULL;
   size_t size = 0;
   ssize_t n;
-  while ((n = getline(&line, &size, stdin)) > 0) {
-    if (line[n - 1] == '\n') {
-      line[n - 1] = '\0';
-    }
+  while ((n = getdelim(&line, &size, '\0', stdin)) > 0) {
     orphaned();
     record(line);
   }

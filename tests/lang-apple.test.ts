@@ -1,11 +1,12 @@
 // lang-apple 的测试：共用的契约套件，以及读取编译索引特有的规则（架构 5.17“lang-apple 的约定”）。
 // 样例索引用 Xcode 的 swiftc 与 clang 现场生成，只能在 macOS 上运行。
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -36,6 +37,7 @@ import {
 import { digestsOf, languageContract } from './language-contract.ts';
 
 const fixture = join(import.meta.dirname, 'fixtures/lang-apple');
+const READER = join(import.meta.dirname, '../packages/lang-apple/dist/apple-index-reader');
 const sha256 = (data: Uint8Array | string) =>
   `sha256:${createHash('sha256').update(data).digest('hex')}` as const;
 const place = (variant: AppleVariant, root: string) => ({
@@ -155,6 +157,26 @@ if (onMacOS()) {
       buildIndex(dir, work);
       return dir;
     };
+    // 另建一个只有 files 的项目并编出索引。
+    const project = (sources: Record<string, string | Uint8Array>, targets: IndexTarget[]) => {
+      const dir = mkdtempSync(join(work, 'extra-'));
+      for (const [path, content] of Object.entries(sources)) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), content);
+      }
+      buildIndex(dir, work, targets);
+      return dir;
+    };
+    // 直接运行读取程序：先列出单元，再读 names 中的记录。只取完整的行（崩溃时最后一行可能不完整）。
+    const rawReader = (store: string, names: readonly string[] = []) =>
+      spawnSync(READER, [toolchain.executable as string, store, String(process.pid)], {
+        input: names.map((name) => `${name}\0`).join(''),
+        encoding: 'utf8',
+        maxBuffer: 1 << 28,
+      })
+        .stdout.split('\n')
+        .slice(0, -1)
+        .map((line) => JSON.parse(line));
     const gaps = (result: AnalysisResult) =>
       Object.fromEntries(result.coverage.map((c) => [c.path, c.gap ?? null]));
     const at = (result: AnalysisResult, file: string, line: number, column: number) =>
@@ -432,6 +454,75 @@ if (onMacOS()) {
           writeFileSync(path, original);
         }
       }
+    }, 60_000);
+
+    test('LANG-7 截断的记录都不算完整读出：读取程序对每一种长度都报告读不全', () => {
+      const record = main.reads.find((r) => /\/records\/..\/Main\.swift-/.test(r.path));
+      const bytes = readFileSync(join(root, (record as FileDigest).path));
+      const store = mkdtempSync(join(work, 'truncated-'));
+      mkdirSync(join(store, 'v5/units'), { recursive: true });
+      mkdirSync(join(store, 'v5/records/ZZ'), { recursive: true });
+      const names: string[] = [];
+      for (let length = 1; length <= bytes.length; length++) {
+        names.push(`${length}-ZZ`);
+        writeFileSync(join(store, 'v5/records/ZZ', `${length}-ZZ`), bytes.subarray(0, length));
+      }
+      const complete = rawReader(store, names)
+        .filter((row) => row[0] === 'R')
+        .map(([, name, , whole]) => [name, whole]);
+      expect(complete).toEqual(names.map((name, i) => [name, i === bytes.length - 1 ? 1 : 0]));
+    });
+
+    test('LANG-7 依赖没读全的单元不可用：主文件记 index-stale', async () => {
+      const dir = copy();
+      const store = join(dir, STORE);
+      const main = join(dir, 'App/Main.swift');
+      const [, name] = rawReader(store).find(
+        (row) => row[0] === 'U' && row[3] === main && row[4].endsWith('ios17.0')
+      );
+      const path = join(store, 'v5/units', name);
+      const original = readFileSync(path);
+      // 逐个字节翻转最低位，找一处读得出主文件、但解析依赖到一半出错的损坏（有的损坏让 libIndexStore
+      // 崩溃，读取程序没有输出，跳过）。要试几百次，在只有这一个单元的索引库中找，不每次列出整个索引库。
+      const lone = mkdtempSync(join(work, 'unit-'));
+      mkdirSync(join(lone, 'v5/units'), { recursive: true });
+      let found: Buffer | undefined;
+      for (let i = 4; i < original.length && found === undefined; i++) {
+        const bytes = Buffer.from(original);
+        bytes[i] = (bytes[i] as number) ^ 1;
+        writeFileSync(join(lone, 'v5/units', name), bytes);
+        const unit = rawReader(lone).find((row) => row[0] === 'U' && row[1] === name);
+        found = unit?.[3] === main && unit?.[8] === 0 ? bytes : undefined;
+      }
+      expect(found).toBeDefined();
+      writeFileSync(path, found as Buffer);
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)['App/Main.swift']).toBe('index-stale');
+      expect(result.occurrences.filter((o) => o.file === 'App/Main.swift')).toEqual([]);
+    }, 60_000);
+
+    test('LANG-7 文件名含换行与制表符：记录名照常传给读取程序，输出照常转义', async () => {
+      const sources = {
+        'N/new\nline.swift': 'func lined() -> Int { 1 }\nfunc useLined() -> Int { lined() }\n',
+        'N/objc\nline.m':
+          'int linedC(void) { return 1; }\nint useLinedC(void) { return linedC(); }\n',
+        'N/tab\there.swift': 'func tabbed() -> Int { lined() }\n',
+      };
+      const dir = project(sources, [
+        { module: 'N', variants: ['device'], swift: ['N/new\nline.swift', 'N/tab\there.swift'] },
+        { module: 'N', variants: ['device'], clang: [{ file: 'N/objc\nline.m' }] },
+      ]);
+      const result = await adapter.analyze(input({ root: dir }));
+      expect(gaps(result)).toEqual({
+        'N/new\nline.swift': null,
+        'N/objc\nline.m': null,
+        'N/tab\there.swift': null,
+      });
+      expect(result.occurrences.map((o) => [o.file, o.targets])).toEqual([
+        ['N/new\nline.swift', ['N/new\nline.swift#lined()']],
+        ['N/objc\nline.m', ['N/objc\nline.m#linedC']],
+        ['N/tab\there.swift', ['N/new\nline.swift#lined()']],
+      ]);
     }, 60_000);
 
     test('LANG-6 reads 只取决于索引与 files 的路径；files 与 scope 的顺序不影响结果', async () => {

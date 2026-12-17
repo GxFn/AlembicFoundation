@@ -22,6 +22,7 @@ export interface Unit {
   output: string;
   time: bigint; // 单元文件的修改时间，纳秒
   deps: Dependency[];
+  complete: boolean; // 依赖是否读全：libIndexStore 解析到一半出错时为假
 }
 interface IndexSymbol {
   kind: number;
@@ -41,7 +42,7 @@ export interface Mention {
   relations: Relation[];
 }
 type SymbolRow = [number, number, number, number, string, string];
-type UnitRow = ['U', string, string | null, string, string, string, number, number];
+type UnitRow = ['U', string, string | null, string, string, string, number, number, number];
 type DependencyRow = ['D', number, number, string, string];
 type MentionRow = ['O', number, number, number, ...SymbolRow, [number, ...SymbolRow][]];
 // 读取程序输出的一行，格式见 native/apple-index-reader.c。
@@ -59,14 +60,18 @@ const symbolOf = ([kind, subkind, language, , name, usr]: SymbolRow): IndexSymbo
   name,
   usr,
 });
-export const unitOf = ([, name, digest, main, target, output, s, ns]: UnitRow): Unit => ({
+export const unitOf = (
+  [, name, digest, main, target, output, s, ns, complete]: UnitRow,
+  deps: Dependency[]
+): Unit => ({
   name,
   digest,
   main,
   target,
   output,
   time: BigInt(s) * 1_000_000_000n + BigInt(ns),
-  deps: [],
+  deps,
+  complete: complete === 1,
 });
 export const dependencyOf = ([, kind, system, name, path]: DependencyRow): Dependency => ({
   kind,
@@ -249,9 +254,12 @@ export function plan(
     if (source.bytes === undefined || source.time === undefined) {
       continue;
     }
-    // 头文件只看不比它旧的单元给出的记录；主文件只能有一个单元。
+    // 头文件只看不比它旧的单元给出的记录；主文件只能有一个单元。读取途中被替换或依赖没读全的单元
+    // 不可用，与过期一样（LANG-7）。
     const { time } = source;
-    const fresh = found.filter((e) => e.unit.digest !== null && e.unit.time >= time);
+    const fresh = found.filter(
+      (e) => e.unit.digest !== null && e.unit.complete && e.unit.time >= time
+    );
     const names = new Set(fresh.map((e) => e.record));
     if (found.length === 0) {
       gaps.set(path, 'index-missing');
@@ -456,8 +464,9 @@ function declarationsOf(
   return { entries, implicit, enclosing };
 }
 
+// 隐式的引用已由读取程序过滤；隐式的声明不是出现。
 const roleOf = (m: Mention): Role | undefined => {
-  if (m.roles & IMPLICIT) {
+  if (m.roles & (DECLARATION | DEFINITION)) {
     return undefined;
   }
   if (m.symbol.kind === MODULE) {
