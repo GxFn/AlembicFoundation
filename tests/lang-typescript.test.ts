@@ -201,6 +201,18 @@ describe('@alembic/lang-typescript specifics', () => {
     });
   });
 
+  test('LANG-4 a member declared only as a type, or as abstract, has no body even inside a function', () => {
+    expect(occurrence(30, 16)?.targets).toEqual(['src/main.ts#emit@23:32']);
+    expect(occurrence(27, 18)?.targets).toEqual(['src/main.ts#read@25:13']);
+    for (const key of ['src/main.ts#emit@23:32', 'src/main.ts#read@25:13']) {
+      expect(result.declarations.find((d) => d.key === key)).toMatchObject({
+        kind: 'property',
+        container: 'src/main.ts#relay',
+        body: false,
+      });
+    }
+  });
+
   test('LANG-4 an occurrence carries its enclosing declaration and a member call its receiver type', () => {
     expect(occurrence(9, 8)).toMatchObject({
       from: 'src/main.ts#main',

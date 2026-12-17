@@ -179,6 +179,21 @@ const declared = (node: ts.Node) =>
   ts.canHaveModifiers(node) &&
   (ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword) ?? false);
 
+// 有无实现体（5.17），结构声明与按需登记的声明共用：函数类看有没有函数体；环境上下文中的
+// 声明、类型成员、接口、类型别名、带 declare 的声明与抽象属性没有。
+const hasBody = (node: ts.Node, ambient: boolean) =>
+  ts.isFunctionLike(node)
+    ? 'body' in node && node.body !== undefined
+    : !ambient &&
+      !ts.isTypeElement(node) &&
+      !ts.isInterfaceDeclaration(node) &&
+      !ts.isTypeAliasDeclaration(node) &&
+      !declared(node) &&
+      !(
+        ts.isPropertyDeclaration(node) &&
+        (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Abstract) !== 0
+      );
+
 type Signed =
   | ts.FunctionDeclaration
   | ts.MethodDeclaration
@@ -280,7 +295,7 @@ interface Parent {
   key?: string;
   prefix: string;
 }
-type Fields = Pick<Declaration, 'body'> & { signature?: string; exported?: boolean };
+type Fields = { signature?: string; exported?: boolean };
 
 async function analyze(request: Request): Promise<Reply> {
   const base = resolve(request.root);
@@ -588,7 +603,8 @@ async function analyze(request: Request): Promise<Reply> {
       name: string,
       kind: DeclarationKind,
       parent: Parent,
-      fields: Fields
+      ambient: boolean,
+      fields: Fields = {}
     ) => {
       const prefix = parent.prefix === '' ? name : `${parent.prefix}.${name}`;
       const count = (counts.get(prefix) ?? 0) + 1;
@@ -596,24 +612,25 @@ async function analyze(request: Request): Promise<Reply> {
       const key = `${path}#${prefix}${count > 1 ? `~${count}` : ''}`;
       const span = spanOf(file, node.getStart(file), node.end);
       const container = parent.key === undefined ? {} : { container: parent.key };
-      map.set(node, { key, name, kind, file: path, span, ...container, ...fields });
+      const body = hasBody(node, ambient);
+      map.set(node, { key, name, kind, file: path, span, ...container, ...fields, body });
       return { key, prefix };
     };
     const flag = (exports: Set<ts.Node> | undefined, node: ts.Node) =>
       exports === undefined ? {} : { exported: exports.has(node) };
     const signature = (node: Signed) => ({ signature: signatureOf(node, text) });
 
-    const literal = (object: ts.ObjectLiteralExpression, parent: Parent) => {
+    const literal = (object: ts.ObjectLiteralExpression, parent: Parent, ambient: boolean) => {
       for (const p of object.properties) {
         if (ts.isMethodDeclaration(p)) {
-          add(p, label(p.name, file), 'method', parent, { body: true, ...signature(p) });
+          add(p, label(p.name, file), 'method', parent, ambient, signature(p));
         } else if (ts.isAccessor(p)) {
-          add(p, label(p.name, file), 'property', parent, { body: true });
+          add(p, label(p.name, file), 'property', parent, ambient);
         } else if (ts.isPropertyAssignment(p)) {
-          const inner = add(p, label(p.name, file), 'property', parent, { body: true });
+          const inner = add(p, label(p.name, file), 'property', parent, ambient);
           const value = unwrap(p.initializer);
           if (ts.isObjectLiteralExpression(value)) {
-            literal(value, inner);
+            literal(value, inner, ambient);
           }
         }
       }
@@ -626,14 +643,11 @@ async function analyze(request: Request): Promise<Reply> {
       exports: Set<ts.Node> | undefined
     ) => {
       if (ts.isIdentifier(name)) {
-        const inner = add(node, name.text, 'variable', parent, {
-          body: !ambient,
-          ...flag(exports, node),
-        });
+        const inner = add(node, name.text, 'variable', parent, ambient, flag(exports, node));
         const value =
           ts.isVariableDeclaration(node) && node.initializer && unwrap(node.initializer);
         if (value && ts.isObjectLiteralExpression(value)) {
-          literal(value, inner);
+          literal(value, inner, ambient);
         }
       } else {
         for (const element of name.elements) {
@@ -643,12 +657,16 @@ async function analyze(request: Request): Promise<Reply> {
         }
       }
     };
-    const typeMembers = (members: ts.NodeArray<ts.TypeElement>, parent: Parent) => {
+    const typeMembers = (
+      members: ts.NodeArray<ts.TypeElement>,
+      parent: Parent,
+      ambient: boolean
+    ) => {
       for (const m of members) {
         if (ts.isMethodSignature(m)) {
-          add(m, label(m.name, file), 'method', parent, { body: false, ...signature(m) });
+          add(m, label(m.name, file), 'method', parent, ambient, signature(m));
         } else if (ts.isPropertySignature(m) || ts.isAccessor(m)) {
-          add(m, label(m.name, file), 'property', parent, { body: false });
+          add(m, label(m.name, file), 'property', parent, ambient);
         }
       }
     };
@@ -659,25 +677,16 @@ async function analyze(request: Request): Promise<Reply> {
     ) => {
       for (const m of members) {
         if (ts.isMethodDeclaration(m)) {
-          const fields = { body: m.body !== undefined, ...signature(m) };
-          add(m, label(m.name, file), 'method', parent, fields);
+          add(m, label(m.name, file), 'method', parent, ambient, signature(m));
         } else if (ts.isConstructorDeclaration(m)) {
-          add(m, 'constructor', 'constructor', parent, {
-            body: m.body !== undefined,
-            ...signature(m),
-          });
+          add(m, 'constructor', 'constructor', parent, ambient, signature(m));
           for (const p of m.parameters) {
             if (ts.isParameterPropertyDeclaration(p, m)) {
-              add(p, label(p.name, file), 'property', parent, { body: !ambient });
+              add(p, label(p.name, file), 'property', parent, ambient);
             }
           }
-        } else if (ts.isPropertyDeclaration(m)) {
-          const abstract = ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Abstract;
-          add(m, label(m.name, file), 'property', parent, {
-            body: !ambient && !abstract && !declared(m),
-          });
-        } else if (ts.isAccessor(m)) {
-          add(m, label(m.name, file), 'property', parent, { body: m.body !== undefined });
+        } else if (ts.isPropertyDeclaration(m) || ts.isAccessor(m)) {
+          add(m, label(m.name, file), 'property', parent, ambient);
         }
       }
     };
@@ -690,25 +699,22 @@ async function analyze(request: Request): Promise<Reply> {
       for (const s of list) {
         const ambient = outerAmbient || declared(s);
         if (ts.isFunctionDeclaration(s)) {
-          const fields = { body: s.body !== undefined, ...signature(s), ...flag(exports, s) };
-          add(s, s.name?.text ?? 'default', 'function', parent, fields);
+          const fields = { ...signature(s), ...flag(exports, s) };
+          add(s, s.name?.text ?? 'default', 'function', parent, ambient, fields);
         } else if (ts.isClassDeclaration(s)) {
-          const fields = { body: !ambient, ...flag(exports, s) };
-          classMembers(
-            s.members,
-            add(s, s.name?.text ?? 'default', 'class', parent, fields),
-            ambient
-          );
+          const name = s.name?.text ?? 'default';
+          const inner = add(s, name, 'class', parent, ambient, flag(exports, s));
+          classMembers(s.members, inner, ambient);
         } else if (ts.isInterfaceDeclaration(s)) {
-          const fields = { body: false, ...flag(exports, s) };
-          typeMembers(s.members, add(s, s.name.text, 'interface', parent, fields));
+          const inner = add(s, s.name.text, 'interface', parent, ambient, flag(exports, s));
+          typeMembers(s.members, inner, ambient);
         } else if (ts.isTypeAliasDeclaration(s)) {
-          const inner = add(s, s.name.text, 'type', parent, { body: false, ...flag(exports, s) });
+          const inner = add(s, s.name.text, 'type', parent, ambient, flag(exports, s));
           if (ts.isTypeLiteralNode(s.type)) {
-            typeMembers(s.type.members, inner);
+            typeMembers(s.type.members, inner, ambient);
           }
         } else if (ts.isEnumDeclaration(s)) {
-          add(s, s.name.text, 'enum', parent, { body: !ambient, ...flag(exports, s) });
+          add(s, s.name.text, 'enum', parent, ambient, flag(exports, s));
         } else if (ts.isModuleDeclaration(s)) {
           namespace(s, parent, ambient, exports);
         } else if (ts.isVariableStatement(s)) {
@@ -724,10 +730,7 @@ async function analyze(request: Request): Promise<Reply> {
       ambient: boolean,
       exports: Set<ts.Node> | undefined
     ) => {
-      const inner = add(node, node.name.text, 'module', parent, {
-        body: !ambient,
-        ...flag(exports, node),
-      });
+      const inner = add(node, node.name.text, 'module', parent, ambient, flag(exports, node));
       const own = exportsOf(node);
       if (node.body && ts.isModuleDeclaration(node.body)) {
         namespace(node.body, inner, ambient, own);
@@ -786,9 +789,7 @@ async function analyze(request: Request): Promise<Reply> {
       span: spanOf(file, node.getStart(file), node.end),
       ...(container ? { container: container.key } : {}),
       ...(signed(node) ? { signature: signatureOf(node, file.text) } : {}),
-      body: ts.isFunctionLike(node)
-        ? 'body' in node && node.body !== undefined
-        : kind !== 'interface' && kind !== 'type' && !file.isDeclarationFile,
+      body: hasBody(node, file.isDeclarationFile),
     };
     extra.set(node, declaration);
     const list = extras.get(path) ?? [];

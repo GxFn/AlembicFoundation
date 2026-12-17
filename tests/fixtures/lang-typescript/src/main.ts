@@ -19,3 +19,13 @@ export function main(flag: boolean, input: any): number {
   /* 😀 */ total([shape]);
   return total([] as Shape[], 2);
 }
+
+export function relay(source: { emit: () => number }): number {
+  abstract class Meter {
+    abstract read: () => number;
+    twice(): number {
+      return this.read() * 2;
+    }
+  }
+  return source.emit();
+}
