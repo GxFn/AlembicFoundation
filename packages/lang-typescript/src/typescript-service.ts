@@ -36,6 +36,15 @@ declare module 'typescript' {
     },
     realpath: (path: string) => string
   ): string[];
+  // 第 4 个参数是未公开的内部标志，见 receiverText。
+  interface TypeChecker {
+    typeToTypeNode(
+      type: ts.Type,
+      enclosingDeclaration: ts.Node | undefined,
+      flags: ts.NodeBuilderFlags | undefined,
+      internalFlags: number
+    ): ts.TypeNode | undefined;
+  }
 }
 
 export interface Request {
@@ -826,7 +835,7 @@ async function analyze(request: Request): Promise<Reply> {
       }
       const type = receiver && checker.getTypeAtLocation(receiver);
       if (type && role === 'call') {
-        occurrence.receiver = checker.typeToString(type);
+        occurrence.receiver = receiverText(checker, type, at);
       }
       // LANG-4：工具给出的目标有在输入之外的，targets 只留输入内的，同时标 outside-input。
       if (outside) {
@@ -956,6 +965,24 @@ async function analyze(request: Request): Promise<Reply> {
     (a, b) => order(a.file, b.file) || bySpan(a.span, b.span) || order(a.role, b.role)
   );
   return reply(declarations, occurrences, new Set(emitted));
+}
+
+// LANG-6：接收者类型按 checker.typeToString 的写法（同样的标志，去掉注释，长度达到 320 时截成
+// 317 个字符加 ...），但在出现的位置生成，结果不含 root 与 readRoots 的绝对路径。typeToString
+// 不带模块解析的宿主，模块类型（命名空间导入、await import() 的值、typeof import）写成模块文件
+// 的绝对路径；传入出现的位置也只解决一部分（AlembicCore 快照仍有 27 处），且会给名字加上限定。
+// 内部标志 DoNotIncludeSymbolChain（4，未公开，typescript 按精确版本锁定）让检查器带上模块
+// 解析的宿主，模块写成相对出现位置的导入路径，名字仍不加限定。
+const printer = ts.createPrinter({ removeComments: true });
+function receiverText(checker: ts.TypeChecker, type: ts.Type, at: ts.Node) {
+  const flags =
+    ts.NodeBuilderFlags.AllowUniqueESSymbolType |
+    ts.NodeBuilderFlags.UseAliasDefinedOutsideCurrentScope |
+    ts.NodeBuilderFlags.IgnoreErrors;
+  // 带 IgnoreErrors 时总能生成（typeToString 同样如此假定）。
+  const node = checker.typeToTypeNode(type, at, flags, 4) as ts.TypeNode;
+  const text = printer.printNode(ts.EmitHint.Unspecified, node, at.getSourceFile());
+  return text.length >= 320 ? `${text.slice(0, 317)}...` : text;
 }
 
 // 5.17：宿主死亡后没有人接收结果。创建程序与遍历文件都是同步的，处理不了 IPC 断开的事件，

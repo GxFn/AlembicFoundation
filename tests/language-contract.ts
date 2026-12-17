@@ -12,7 +12,9 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -416,6 +418,22 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(sorted(main.reads, (a, b) => byText(a.path, b.path))).toBe(true);
       expect(new Set(main.declarations.map((d) => d.key)).size).toBe(main.declarations.length);
     }, 60_000);
+
+    test('LANG-6 结果不随 root 的位置变化（换一层目录的副本、经符号链接到达），不含 root 与 readRoots 的绝对路径', async () => {
+      const deeper = join(temp('alembic-lang-'), 'a', 'b');
+      cpSync(subject.project, deeper, { recursive: true });
+      const link = join(temp('alembic-lang-'), 'link');
+      symlinkSync(root, link);
+      for (const at of [deeper, link]) {
+        const readRoots = subject.readRoots.map((r) => join(at, r));
+        expect(await adapter.analyze(input({ root: at, readRoots }))).toEqual(main);
+      }
+      const text = JSON.stringify(main);
+      const absolute = [root, ...subject.readRoots.map((r) => join(root, r))];
+      for (const path of [...absolute, ...absolute.map((p) => realpathSync(p))]) {
+        expect(text.includes(path), path).toBe(false);
+      }
+    });
 
     test('LANG-6 身份随 files 与 reads 的摘要、变体和 scope 改变', async () => {
       const identities = new Set([main.identity]);

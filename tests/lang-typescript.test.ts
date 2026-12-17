@@ -102,9 +102,9 @@ describe('lang-typescript 专有约定', () => {
     cpSync(project, dir, { recursive: true });
     return dir;
   };
-  const occurrence = (line: number, column: number) =>
+  const occurrence = (line: number, column: number, file = 'src/main.ts') =>
     result.occurrences.find(
-      (o) => o.file === 'src/main.ts' && o.span.startLine === line && o.span.startColumn === column
+      (o) => o.file === file && o.span.startLine === line && o.span.startColumn === column
     );
 
   beforeAll(async () => {
@@ -305,6 +305,42 @@ describe('lang-typescript 专有约定', () => {
     expect(occurrence(33, 47)).toMatchObject({ role: 'import', from: 'src/main.ts#either' });
   });
 
+  test('LANG-6 模块类型的接收者写成相对出现位置的导入路径，不含绝对路径', () => {
+    const at = (line: number, column: number) => occurrence(line, column, 'src/modules.ts');
+    // 命名空间导入、await import() 的值、typeof import 作为类型参数；后两者在出现的位置没有
+    // 可用的别名。
+    expect(at(7, 16)?.receiver).toBe('typeof import("./shapes.js")');
+    expect(at(7, 39)?.receiver).toBe('typeof import("./main.js")');
+    expect(at(7, 62)?.receiver).toBe('Map<string, typeof import("./lib-a/util.js")>');
+    expect(at(7, 72)?.receiver).toBe('typeof import("./lib-a/util.js") | undefined');
+    // 构造没有接收者，被构造的类经命名空间访问也如此。
+    expect(at(6, 28)).toMatchObject({
+      role: 'construct',
+      targets: ['src/shapes.ts#Circle.constructor'],
+    });
+    expect(at(6, 28)?.receiver).toBeUndefined();
+  });
+
+  test('LANG-6 接收者类型与 typeToString 一样，达到 320 个字符时截成 317 个字符加 ...', async () => {
+    const dir = copy();
+    const name = 'p'.repeat(400);
+    writeFileSync(
+      join(dir, 'src/wide.ts'),
+      `export function wide(value: { ${name}(): number }): number {\n  return value.${name}();\n}\n`
+    );
+    const wide = await adapter.analyze(
+      input({
+        root: dir,
+        files: digestsOf(dir),
+        readRoots: [join(dir, 'node_modules')],
+        scope: ['src/wide.ts'],
+      })
+    );
+    const call = wide.occurrences.find((o) => o.role === 'call');
+    // 完整的文字是 `{ ${name}(): number; }`，414 个字符。
+    expect(call?.receiver).toBe(`{ ${name.slice(0, 315)}...`);
+  });
+
   test('LANG-6 本包的运行代码改变时身份改变，版本号不变也如此', async () => {
     // 把构建好的包复制到临时目录，依赖经符号链接取本仓库的 node_modules。
     const dir = temp();
@@ -358,15 +394,6 @@ describe('lang-typescript 专有约定', () => {
     expect(exported('src/shapes.ts#Util.twice')).toBe(true);
     expect(exported('src/shapes.ts#Circle.area')).toBeUndefined();
     expect(exported('src/main.ts#local@13:11')).toBeUndefined();
-  });
-
-  test('LANG-6 经符号链接到达的 root 得到相同结果', async () => {
-    const link = join(temp(), 'link');
-    symlinkSync(root, link);
-    const linked = await adapter.analyze(
-      input({ root: link, readRoots: [join(link, 'node_modules')] })
-    );
-    expect(linked).toEqual(result);
   });
 
   test('LANG-6 files 之外的 tsconfig 在 root 内读取并记入 reads', async () => {
