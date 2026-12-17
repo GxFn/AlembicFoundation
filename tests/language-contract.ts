@@ -54,6 +54,7 @@ export interface ContractSubject<V> {
   change: { file: string; text: string; name: string }; // LANG-6：追加到文件末尾的文字与它新增的声明名
   sites: {
     union: Site; // LANG-4：工具给出两个以上目标
+    partial: Site; // LANG-4：工具给出的目标一部分在 files 之外
     untyped: Site; // LANG-4：untyped-receiver
     outside: Site; // LANG-4：outside-input
     unknown: Site; // LANG-4：no-target
@@ -238,9 +239,12 @@ export function languageContract<V>(subject: ContractSubject<V>) {
       expect(result.occurrences).toEqual([]);
     });
 
-    test('LANG-4 目标是工具的原始回答，目标为空时总带 unresolved', () => {
+    test('LANG-4 目标是工具给出的 files 内的目标，为空或另有 files 之外的目标时带 unresolved', () => {
       expect(at(main, subject.sites.union).targets.length).toBeGreaterThanOrEqual(2);
       expect(at(main, subject.sites.union).unresolved).toBeUndefined();
+      const partial = at(main, subject.sites.partial);
+      expect(partial.targets.length).toBeGreaterThan(0);
+      expect(partial.unresolved).toBe('outside-input');
       expect(at(main, subject.sites.untyped)).toMatchObject({
         targets: [],
         unresolved: 'untyped-receiver',
@@ -254,7 +258,11 @@ export function languageContract<V>(subject: ContractSubject<V>) {
         unresolved: 'no-target',
       });
       for (const o of main.occurrences) {
-        expect(o.targets.length === 0, JSON.stringify(o)).toBe(o.unresolved !== undefined);
+        if (o.targets.length === 0) {
+          expect(o.unresolved, JSON.stringify(o)).toBeDefined();
+        } else if (o.unresolved !== undefined) {
+          expect(o.unresolved, JSON.stringify(o)).toBe('outside-input');
+        }
       }
     });
 

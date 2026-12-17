@@ -29,3 +29,7 @@ export function relay(source: { emit: () => number }): number {
   }
   return source.emit();
 }
+
+export function either(shape: Circle | import('dep').Gauge): number {
+  return shape.area();
+}

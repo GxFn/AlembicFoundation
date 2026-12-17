@@ -795,7 +795,7 @@ interface Occurrence {
   role: Role; file: string; span: Span;
   from?: string;                      // 包围它的声明，缺省表示文件级
   targets: readonly string[];         // 工具给出的全部目标
-  unresolved?: Unresolved;            // targets 为空时必填
+  unresolved?: Unresolved;            // targets 为空时必填；非空时出现表示还有输入之外的目标
   dynamic?: boolean;                  // 工具标为动态派发
   receiver?: string;                  // 工具给出的接收者类型
 }
@@ -834,7 +834,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 - `LANG-1` `probe()` 与 `analyze()` 只写 `privateDir` 和系统临时目录，项目目录前后完全一致。
 - `LANG-2` 没有 `project-code` 授权时，不启动项目内的解释器，不加载项目 `node_modules` 里的编译器，不求值构建清单。
 - `LANG-3` `files` 中每个文件在 `coverage` 中恰好出现一次。`roles` 中没有列出的角色表示未知，不表示没有。
-- `LANG-4` `targets` 是工具的原始输出，不按可信度过滤，不去重。为空时必须带 `unresolved`。
+- `LANG-4` `targets` 是工具给出的目标中位于 `files` 之内的部分，不按可信度过滤，不去重。为空时必须带 `unresolved`；非空时带 `unresolved`（只可能是 `outside-input`）表示工具还给了 `files` 之外的目标。
 - `LANG-5` 行从 1 起，列从 0 起按 UTF-16 码元。出现的 `span` 是工具解析的名字所在的范围：调用与构造为被调名字，导入为模块说明符，基类为类型名。文件内容与摘要不一致时，该文件记为 `input-changed`，不输出它的记录。
 - `LANG-6` `identity` 由适配器版本、工具链、`variant`、`files` 与 `reads` 的摘要计算。身份相同则结果相同，各数组按固定顺序排列。
 - `LANG-7` 编译索引只使用与 `variant` 匹配的单元。单元比源文件旧，或索引记录的位置上不是该符号的名称时，该文件记为 `index-stale`，不输出它的记录。
@@ -858,7 +858,7 @@ function probe(input: ProbeInput): Promise<ProbeResult<TypeScriptVariant>>;
 - **哪些文件有记录（`LANG-3`）。** `.ts`、`.tsx`、`.mts`、`.cts`（含声明文件）输出记录，这些文件的 `declarations` 为真，`roles` 为全部四种。`.js`、`.jsx`、`.mjs`、`.cjs`、`.json` 按 tsconfig 照常作为编译器的输入，但记 `unsupported-language`，其他扩展名同样如此。不在所选 tsconfig 的程序中的文件记 `variant-mismatch`；tsconfig 或 `extends` 链中的配置读不到时全部文件记 `variant-mismatch`，其余配置错误（如未知选项）不影响分析。文件超过 V8 的字符串长度上限（`buffer.constants.MAX_STRING_LENGTH`）记 `too-large`；解析抛错（如嵌套过深）记 `parse-failed`；遍历某个文件时编译器抛错只把这个文件记 `tool-failed`；建程序或检查器时抛错全部记 `tool-failed`。`scope` 只限制输出哪些文件的记录，`coverage` 仍列出全部 `files`，范围外的文件 `declarations` 为假、`roles` 为空。
 - **声明与键。** 文件本身是 `module`，键与名字都是路径，`span` 是整个文件。文件、模块与命名空间层的声明及其成员（类、接口与类型字面量的成员，构造参数属性，以对象字面量为初值的变量的成员）是结构声明，键为 `路径#限定名`，限定名以 `.` 连接；同一限定名重复出现（重载、`get` 与 `set`、声明合并）时，按源码顺序从第二个起加 `~2`、`~3`；匿名的默认导出名为 `default`。其他声明（函数体内的声明、参数、无法归属的匿名函数）只在作为本次输出的某个出现的目标时才输出，键为 `路径#名字@行:列`，行列是名字的起点，规则同 `LANG-5`，没有名字的为 `<anonymous>`。匿名函数、类表达式、函数类型与调用签名归属于直接以它为初值或类型的声明。`container` 是外层结构声明的键；`exported` 只对模块文件与命名空间中的声明给出；`signature` 只对函数、方法与构造函数给出，是源码中从类型参数或参数表到返回类型的文字，空白合并为一个空格；`body` 对函数、方法、构造函数与访问器看有没有函数体；带 `declare` 的声明、声明文件与 `declare` 命名空间中的声明、抽象成员、接口、类型别名，以及接口与类型字面量的成员为假；其余为真。按需输出的声明用同一规则。
 - **出现。** `call`：调用（含 `super(...)`）、标签模板、不带调用的装饰器、非内置的 JSX 元素（首字母大写或带点）；`construct`：`new`；`import`：`import`、`export ... from`、`import x = require(...)`、动态 `import()` 与 `import('...')` 类型；`base`：`extends` 与 `implements` 中的每个类型。`span` 按 `LANG-5`：`a.b.c()` 为 `c`，`new X()` 为 `X`，模块说明符不含引号，`extends a.B` 为 `B`；被调表达式没有名字时（如 `f()()`）为整个被调表达式。`from` 是外层结构声明的键。成员调用的 `receiver` 是接收者类型的文字（`typeToString`）。TypeScript 不标动态派发，不输出 `dynamic`。
-- **目标（`LANG-4`）。** 接收者是联合或交叉类型、成员有多个根符号时，目标是每个根符号的全部声明；否则取检查器解析出的签名所在的声明，没有时取符号的全部声明（例如没有显式构造函数的 `new C()` 得到类 `C`）。**重载调用只得到解析出的那个重载签名，不含实现体**，实现签名对调用方不可见。不在本次分析的文件中的目标（`readRoots` 里的声明、自带的 lib）不输出；一个都不剩时记 `outside-input`，接收者类型为 `any` 时记 `untyped-receiver`，其余记 `no-target`。下标不是字面量的调用（`a[k]()`）没有目标。
+- **目标（`LANG-4`）。** 接收者是联合或交叉类型、成员有多个根符号时，目标是每个根符号的全部声明；否则取检查器解析出的签名所在的声明，没有时取符号的全部声明（例如没有显式构造函数的 `new C()` 得到类 `C`）。**重载调用只得到解析出的那个重载签名，不含实现体**，实现签名对调用方不可见。不在本次分析的文件中的目标（`readRoots` 里的声明、自带的 lib）不输出，并记 `outside-input`，其余目标照常输出；工具没有给出任何目标时，接收者类型为 `any` 记 `untyped-receiver`，其余记 `no-target`。下标不是字面量的调用（`a[k]()`）没有目标。
 - **身份（`LANG-6`）。** `identity` 是以下内容的 JSON 的 sha256：适配器 `id` 与版本，工具链，tsconfig，按路径排序的 `files` 与 `reads` 摘要，排序后的 `scope`（未给时为 `null`）。`scope` 改变输出的记录，所以计入身份。
 
 已知限制：子进程意外退出时的全部 `tool-failed` 结果与正常结果身份相同，宿主不应缓存含 `tool-failed` 的结果；`include`、`exclude` 的匹配用到 TypeScript 未公开的 `ts.matchFiles`，升级 `typescript` 时须确认它仍在；`readRoots` 中指向其外的符号链接视为不存在，TypeScript 把 `node_modules` 中包的路径换成真实路径时，换回调用方给出的写法后再记入 `reads`；JS、JSX 文件只作为编译器的输入，不输出记录；空闲子进程保留上次分析的语法树（含绑定结果，按 TypeScript 文档注册表的编译设置键复用），直到下次分析或关闭。

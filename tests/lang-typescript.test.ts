@@ -54,6 +54,7 @@ languageContract<TypeScriptVariant>({
   ],
   sites: {
     union: { file: 'src/main.ts', line: 9, column: 8 },
+    partial: { file: 'src/main.ts', line: 34, column: 15 },
     untyped: { file: 'src/main.ts', line: 10, column: 8 },
     outside: { file: 'src/main.ts', line: 11, column: 2 },
     unknown: { file: 'src/main.ts', line: 12, column: 2 },
@@ -258,11 +259,15 @@ describe('lang-typescript 专有约定', () => {
     });
     expect(occurrence(17, 6)).toMatchObject({ receiver: '{ run(): string; }' });
     expect(occurrence(16, 2)?.receiver).toBeUndefined();
-    const imports = result.occurrences.filter((o) => o.role === 'import');
-    expect(imports.length).toBeGreaterThan(0);
-    for (const o of imports) {
+    // 文件顶层的 import 语句没有外层声明；类型位置的 import('...') 属于所在的声明。
+    const statements = result.occurrences.filter(
+      (o) => o.role === 'import' && o.file === 'src/main.ts' && o.span.startLine <= 3
+    );
+    expect(statements).toHaveLength(3);
+    for (const o of statements) {
       expect(o.from).toBeUndefined();
     }
+    expect(occurrence(33, 47)).toMatchObject({ role: 'import', from: 'src/main.ts#either' });
   });
 
   test('LANG-6 键：文件为路径，声明为 路径#限定名，同名依次加 ~N', () => {

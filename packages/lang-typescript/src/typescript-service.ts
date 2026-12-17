@@ -827,12 +827,12 @@ async function analyze(request: Request): Promise<Reply> {
       if (type && role === 'call') {
         occurrence.receiver = checker.typeToString(type);
       }
-      if (targets.length === 0) {
-        occurrence.unresolved = outside
-          ? 'outside-input'
-          : type && type.flags & ts.TypeFlags.Any
-            ? 'untyped-receiver'
-            : 'no-target';
+      // LANG-4：工具给出的目标有在输入之外的，targets 只留输入内的，同时标 outside-input。
+      if (outside) {
+        occurrence.unresolved = 'outside-input';
+      } else if (targets.length === 0) {
+        occurrence.unresolved =
+          type && type.flags & ts.TypeFlags.Any ? 'untyped-receiver' : 'no-target';
       }
       list.push(occurrence);
     };
