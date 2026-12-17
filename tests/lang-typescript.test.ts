@@ -118,8 +118,7 @@ describe('lang-typescript 专有约定', () => {
     temps.push(dir);
     return dir;
   };
-  const copy = () => {
-    const dir = temp();
+  const copy = (dir = temp()) => {
     cpSync(project, dir, { recursive: true });
     return dir;
   };
@@ -520,6 +519,14 @@ describe('lang-typescript 专有约定', () => {
       expect(o.from).toBeUndefined();
     }
     expect(occurrence(33, 47)).toMatchObject({ role: 'import', from: 'src/main.ts#either' });
+  });
+
+  test('LANG-6 项目复制到更深的目录后，分析结果连同 reads 和 identity 完全相同', async () => {
+    const deeper = copy(join(temp(), 'nested'));
+    const copied = await adapter.analyze(
+      input({ root: deeper, readRoots: [join(deeper, 'node_modules')] })
+    );
+    expect(copied).toEqual(result);
   });
 
   test('LANG-6 模块类型的接收者写成相对出现位置的导入路径，不含绝对路径', () => {
